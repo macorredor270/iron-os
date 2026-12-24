@@ -152,10 +152,10 @@ fn is_name_char(byte: u8) -> bool {
 
 fn variable<'a>(env: &'a [String], name: &str) -> &'a str {
     for entry in env {
-        if let Some((key, value)) = entry.split_once('=') {
-            if key == name {
-                return value;
-            }
+        if let Some((key, value)) = entry.split_once('=')
+            && key == name
+        {
+            return value;
         }
     }
     ""
@@ -706,15 +706,11 @@ fn child_exec(
     }
     let _ = sys::close(barrier_read);
 
-    if index > 0 {
-        if sys::dup2(pipes[index - 1].0, 0).is_err() {
-            sys::exit_group(126);
-        }
+    if index > 0 && sys::dup2(pipes[index - 1].0, 0).is_err() {
+        sys::exit_group(126);
     }
-    if index + 1 < pipeline.commands.len() {
-        if sys::dup2(pipes[index].1, 1).is_err() {
-            sys::exit_group(126);
-        }
+    if index + 1 < pipeline.commands.len() && sys::dup2(pipes[index].1, 1).is_err() {
+        sys::exit_group(126);
     }
 
     let command = &pipeline.commands[index];
@@ -836,7 +832,7 @@ fn next_job_id(jobs: &[Job]) -> usize {
 fn wait_job(job: &mut Job) -> Result<bool, i64> {
     while let Some(&pid) = job.pids.first() {
         match sys::waitpid(pid, WUNTRACED | WCONTINUED) {
-            Ok((_, status)) if status == 0xffff => {
+            Ok((_, 0xffff)) => {
                 job.stopped = false;
             }
             Ok((_, status)) if status & 0xff == 0x7f => {
@@ -869,17 +865,16 @@ fn foreground_job(
         jobs.push(job);
         return Err(error);
     }
-    if job.stopped {
-        if let Some(modes) = job.terminal_modes {
-            if let Err(error) = sys::tcsetattr(0, &modes) {
-                let _ = sys::tcsetpgrp(0, shell_pgid);
-                if let Some(shell_modes) = shell_modes.as_ref() {
-                    let _ = sys::tcsetattr(0, shell_modes);
-                }
-                jobs.push(job);
-                return Err(error);
-            }
+    if job.stopped
+        && let Some(modes) = job.terminal_modes
+        && let Err(error) = sys::tcsetattr(0, &modes)
+    {
+        let _ = sys::tcsetpgrp(0, shell_pgid);
+        if let Some(shell_modes) = shell_modes.as_ref() {
+            let _ = sys::tcsetattr(0, shell_modes);
         }
+        jobs.push(job);
+        return Err(error);
     }
     // Always resume after foregrounding. A fresh WUNTRACED event may not yet
     // have reached reap_jobs, so `job.stopped` can lag the kernel's state.
@@ -925,7 +920,7 @@ fn reap_jobs(jobs: &mut Vec<Job>) {
             let pid = jobs[index].pids[child];
             match sys::waitpid(pid, WNOHANG | WUNTRACED | WCONTINUED) {
                 Ok((0, _)) | Err(sys::EINTR) => child += 1,
-                Ok((_, status)) if status == 0xffff => {
+                Ok((_, 0xffff)) => {
                     if jobs[index].stopped {
                         jobs[index].stopped = false;
                         write(
@@ -1011,7 +1006,7 @@ fn run_pipeline(
                     diagnostic(&format!("setpgid: {}", sys::strerror(error)));
                     let _ = sys::kill(pid as isize, sys::SIGTERM);
                     for &child in &children {
-                        let _ = sys::kill(child, sys::SIGTERM as usize);
+                        let _ = sys::kill(child, sys::SIGTERM);
                     }
                     for child in children
                         .iter()
@@ -1160,8 +1155,9 @@ fn run_item(
     last_status: &mut i32,
     positional: &[String],
 ) -> i32 {
-    if pipeline.commands.len() == 1 && !pipeline.background {
-        if let Some(result) = builtin(
+    if pipeline.commands.len() == 1
+        && !pipeline.background
+        && let Some(result) = builtin(
             &pipeline.commands[0],
             env,
             shell_pgid,
@@ -1169,14 +1165,14 @@ fn run_item(
             jobs,
             last_status,
             positional,
-        ) {
-            return if result { 0 } else { 1 };
-        }
+        )
+    {
+        return if result { 0 } else { 1 };
     }
     match run_pipeline(pipeline, env, shell_pgid, shell_modes, jobs) {
         Ok(status) => status,
         Err(error) => {
-            diagnostic(&sys::strerror(error).to_string());
+            diagnostic(sys::strerror(error));
             1
         }
     }
@@ -1293,27 +1289,30 @@ fn execute(
 
 const INCOMPLETE: &str = "incomplete command";
 
+/// Statements, each with what joins it to the next.
+type Block = Vec<(Item, Connector)>;
+
 /// A control-flow statement. Simple commands keep their original source text
 /// so expansion happens when the statement runs, not when it is parsed.
 enum Item {
     Simple(String),
     If {
-        branches: Vec<(Vec<(Item, Connector)>, Vec<(Item, Connector)>)>,
-        otherwise: Option<Vec<(Item, Connector)>>,
+        branches: Vec<(Block, Block)>,
+        otherwise: Option<Block>,
     },
     While {
-        condition: Vec<(Item, Connector)>,
-        body: Vec<(Item, Connector)>,
+        condition: Block,
+        body: Block,
         until: bool,
     },
     For {
         name: String,
         words: String,
-        body: Vec<(Item, Connector)>,
+        body: Block,
     },
     Case {
         word: String,
-        arms: Vec<(Vec<String>, Vec<(Item, Connector)>)>,
+        arms: Vec<(Vec<String>, Block)>,
     },
     Break,
     Continue,
@@ -1512,7 +1511,7 @@ impl Parser {
         }
     }
 
-    fn parse_program(&mut self) -> Result<Vec<(Item, Connector)>, &'static str> {
+    fn parse_program(&mut self) -> Result<Block, &'static str> {
         let program = self.parse_list(&[])?;
         if !self.eof() {
             return Err("unexpected token");
@@ -1520,7 +1519,7 @@ impl Parser {
         Ok(program)
     }
 
-    fn parse_list(&mut self, stop: &[&str]) -> Result<Vec<(Item, Connector)>, &'static str> {
+    fn parse_list(&mut self, stop: &[&str]) -> Result<Block, &'static str> {
         let mut statements = Vec::new();
         loop {
             self.skip_separators();
@@ -1735,7 +1734,7 @@ impl Parser {
     }
 }
 
-fn parse_program(text: &str) -> Result<Vec<(Item, Connector)>, &'static str> {
+fn parse_program(text: &str) -> Result<Block, &'static str> {
     let mut parser = Parser {
         tokens: lex_raw(text)?,
         index: 0,

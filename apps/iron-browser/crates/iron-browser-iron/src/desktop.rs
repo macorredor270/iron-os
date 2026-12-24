@@ -48,10 +48,10 @@ struct Shell {
 
 impl Shell {
     fn close(&mut self) {
-        if let Some(fd) = self.input.take() {
-            if !self.pty {
-                close_fd(fd);
-            }
+        if let Some(fd) = self.input.take()
+            && !self.pty
+        {
+            close_fd(fd);
         }
         close_fd(self.output);
     }
@@ -443,7 +443,7 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
             let mut buf = [0u8; 256];
             let n = sys::read(m, &mut buf).unwrap_or(0);
             let (mut dx, mut dy) = (0i32, 0i32);
-            for p in buf[..n].chunks_exact(4) {
+            for p in buf[..n].as_chunks::<4>().0 {
                 dx += p[1] as i32 - if p[0] & 0x10 != 0 { 256 } else { 0 };
                 dy += p[2] as i32 - if p[0] & 0x20 != 0 { 256 } else { 0 };
                 let wheel = p[3] as i8 as i32;

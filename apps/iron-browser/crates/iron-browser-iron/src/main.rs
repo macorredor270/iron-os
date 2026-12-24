@@ -234,7 +234,7 @@ impl Loader for VfsLoader {
         let fetches = self.fetches.waits().filter(|w| w.0 >= 0);
         let mut fds: Vec<sys::PollFd> = fetches
             .map(|(fd, write)| sys::PollFd {
-                fd: fd as i32,
+                fd,
                 events: if write { sys::POLLOUT } else { sys::POLLIN },
                 revents: 0,
             })

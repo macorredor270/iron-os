@@ -68,13 +68,13 @@ impl Console {
             return;
         }
         let cursor = usize::from(self.text.cursor());
-        for index in 0..CELLS {
+        for (index, drawn) in self.drawn.iter_mut().enumerate() {
             // SAFETY: inside `SHADOW`.
             let cell = unsafe { (&raw const SHADOW).cast::<u16>().add(index).read_volatile() };
             let value = u32::from(cell) | (u32::from(index == cursor) << 16);
-            if self.drawn[index] != value {
+            if *drawn != value {
                 screen.draw(index, cell, index == cursor);
-                self.drawn[index] = value;
+                *drawn = value;
             }
         }
     }

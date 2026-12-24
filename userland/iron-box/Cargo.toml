@@ -37,3 +37,4 @@ iron-core = { path = "../../kernel", features = ["alloc"] }
 # Clippy style lints this crate deliberately does not follow, and why.
 [lints.clippy]
 if_same_then_else = "allow" # separate branches return the same errno for different documented reasons
+unnecessary_cast = "allow" # `Timespec` fields are 32 bits wide on i386

@@ -23,7 +23,6 @@ mod nr {
     pub const SENDTO: usize = 44;
     pub const RECVFROM: usize = 45;
     pub const GETRANDOM: usize = 318;
-    pub const CLOCK_GETTIME: usize = 228;
 }
 #[cfg(target_arch = "x86")]
 mod nr {
@@ -33,7 +32,6 @@ mod nr {
     pub const SENDTO: usize = 369;
     pub const RECVFROM: usize = 371;
     pub const GETRANDOM: usize = 355;
-    pub const CLOCK_GETTIME: usize = 403; // clock_gettime64
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -43,7 +41,6 @@ mod nr {
     pub const SENDTO: usize = 206;
     pub const RECVFROM: usize = 207;
     pub const GETRANDOM: usize = 278;
-    pub const CLOCK_GETTIME: usize = 113;
 }
 
 pub const ROOTS_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
@@ -205,20 +202,6 @@ fn read_text(path: &str) -> Option<String> {
     String::from_utf8(data).ok()
 }
 
-/// Resolves `host`: one A and one AAAA query sent together (3 tries). Once
-/// the A answer is in, AAAA gets only a short extra wait.
-/// Names looked up over DNS are cached for their TTL.
-pub fn resolve(cache: &mut dns::Cache, host: &str) -> Result<Vec<IpAddr>, String> {
-    match start_lookup(cache, host) {
-        Started::Done(result) => result,
-        Started::Wait(mut lookup) => loop {
-            if let Some(result) = lookup.step(cache, true) {
-                break result;
-            }
-        },
-    }
-}
-
 enum Started {
     Done(Result<Vec<IpAddr>, String>),
     Wait(Box<Lookup>),
@@ -239,6 +222,9 @@ struct Lookup {
     now: Option<i64>,
 }
 
+/// Resolves `host`: one A and one AAAA query sent together (3 tries). Once
+/// the A answer is in, AAAA gets only a short extra wait.
+/// Names looked up over DNS are cached for their TTL.
 fn start_lookup(cache: &mut dns::Cache, host: &str) -> Started {
     if let Some(ip) = dns::parse_ipv4(host) {
         return Started::Done(Ok(Vec::from([IpAddr::from(ip)])));
@@ -323,19 +309,14 @@ impl Lookup {
         Ok(())
     }
 
-    /// Takes at most one datagram, waiting for it only if `block`.
-    fn step(&mut self, cache: &mut dns::Cache, block: bool) -> Option<Result<Vec<IpAddr>, String>> {
+    /// Takes at most one datagram, without waiting for it.
+    fn step(&mut self, cache: &mut dns::Cache) -> Option<Result<Vec<IpAddr>, String>> {
         let mut fds = [sys::PollFd {
             fd: self.sock.0 as i32,
             events: sys::POLLIN,
             revents: 0,
         }];
-        let wait = if block {
-            self.until.saturating_sub(millis())
-        } else {
-            0
-        };
-        if sys::ppoll(&mut fds, Some(wait)).unwrap_or(0) > 0 {
+        if sys::ppoll(&mut fds, Some(0)).unwrap_or(0) > 0 {
             let mut buf = [0u8; 1500];
             // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments
             // refer to live buffers sized as the syscall expects.
@@ -519,7 +500,7 @@ impl Dial {
 
     fn step(&mut self) -> Result<Option<Sock>, String> {
         if let Some(lookup) = &mut self.lookup {
-            let Some(addrs) = lookup.step(&mut self.cache.borrow_mut(), false) else {
+            let Some(addrs) = lookup.step(&mut self.cache.borrow_mut()) else {
                 return Ok(None);
             };
             self.addrs = addrs?;

@@ -168,7 +168,7 @@ impl Screen {
             self.bytes.clear();
             for r in row..end {
                 let src = &canvas.pixels[(r * canvas.width + x) * 3..(r * canvas.width + x1) * 3];
-                for px in src.chunks_exact(3) {
+                for px in src.as_chunks::<3>().0 {
                     self.bytes.extend_from_slice(&[px[2], px[1], px[0], 0]);
                 }
             }
@@ -269,7 +269,7 @@ pub fn run(start: &str, loader: &mut crate::VfsLoader) -> Result<i32, String> {
             let mut buf = [0u8; 256];
             let n = sys::read(m, &mut buf).unwrap_or(0);
             let (mut dx, mut dy) = (0i32, 0i32);
-            for p in buf[..n].chunks_exact(4) {
+            for p in buf[..n].as_chunks::<4>().0 {
                 dx += p[1] as i32 - if p[0] & 0x10 != 0 { 256 } else { 0 };
                 dy += p[2] as i32 - if p[0] & 0x20 != 0 { 256 } else { 0 };
                 let wheel = p[3] as i8 as i32;

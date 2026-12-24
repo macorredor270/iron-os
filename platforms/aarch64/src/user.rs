@@ -389,8 +389,8 @@ impl Platform for Aarch64Platform {
         }
         // uc_mcontext: fault_address, regs[31], sp, pc, pstate.
         let mcontext = uc + 176;
-        for index in 0..31 {
-            put(mcontext + 8 + index * 8, regs.words[index]);
+        for (index, word) in regs.words[..31].iter().enumerate() {
+            put(mcontext + 8 + index * 8, *word);
         }
         put(mcontext + 8 + 31 * 8, regs.words[REG_SP_EL0]);
         put(mcontext + 8 + 32 * 8, regs.words[REG_ELR]);

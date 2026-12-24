@@ -228,10 +228,9 @@ pub fn init(hz: u64) {
     enable_sse();
     let cpuid1 = core::arch::x86_64::__cpuid(1);
     let has_avx = (cpuid1.ecx & (1 << 28)) != 0 && (cpuid1.ecx & (1 << 27)) != 0;
-    let (sw, prep): (
-        unsafe fn(*mut usize, usize),
-        fn(usize, fn(usize), usize) -> usize,
-    ) = if has_avx {
+    type Switch = unsafe fn(*mut usize, usize);
+    type Prepare = fn(usize, fn(usize), usize) -> usize;
+    let (sw, prep): (Switch, Prepare) = if has_avx {
         (switch_xsave, prepare_xsave)
     } else {
         (switch, prepare)

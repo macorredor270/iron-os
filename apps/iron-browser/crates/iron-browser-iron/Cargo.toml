@@ -16,3 +16,6 @@ iron-browser-core = { path = "../iron-browser-core" }
 iron-desktop = { path = "../iron-desktop" }
 iron-net = { path = "../iron-net" }
 iron-rt = { path = "../../../../userland/iron-rt" }
+
+[lints.clippy]
+unnecessary_cast = "allow" # `Timespec` fields are 32 bits wide on i386

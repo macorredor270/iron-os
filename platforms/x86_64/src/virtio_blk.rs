@@ -365,7 +365,7 @@ fn request(
     data: Option<&mut [u8]>,
 ) -> Result<(), &'static str> {
     let length = data.as_ref().map_or(0usize, |bytes| bytes.len());
-    if length % SECTOR_SIZE != 0 || length > 4096 {
+    if !length.is_multiple_of(SECTOR_SIZE) || length > 4096 {
         return Err("virtio-blk request length is not whole sectors");
     }
     if kind == VIRTIO_BLK_T_FLUSH {

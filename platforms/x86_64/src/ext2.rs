@@ -485,12 +485,12 @@ impl Ext2 {
     }
 
     fn block_bitmap_checksum(&self, bitmap: &[u8]) -> u32 {
-        let length = ((self.blocks_per_group as usize) + 7) / 8;
+        let length = (self.blocks_per_group as usize).div_ceil(8);
         crc32c(self.csum_seed, &bitmap[..length.min(bitmap.len())])
     }
 
     fn inode_bitmap_checksum(&self, bitmap: &[u8]) -> u32 {
-        let length = ((self.inodes_per_group as usize) + 7) / 8;
+        let length = (self.inodes_per_group as usize).div_ceil(8);
         crc32c(self.csum_seed, &bitmap[..length.min(bitmap.len())])
     }
 
@@ -835,10 +835,10 @@ impl Ext2 {
             return Err("ext4 journal superblock magic mismatch");
         }
         let journal_block_size = be32_at(&superblock, 12)? as usize;
-        let maxlen = be32_at(&superblock, 16)? as u32;
-        let first = be32_at(&superblock, 20)? as u32;
+        let maxlen = be32_at(&superblock, 16)?;
+        let first = be32_at(&superblock, 20)?;
         let mut sequence = be32_at(&superblock, 24)?;
-        let start = be32_at(&superblock, 28)? as u32;
+        let start = be32_at(&superblock, 28)?;
         let incompat = be32_at(&superblock, 40)?;
         let ro_compat = be32_at(&superblock, 44)?;
         if journal_block_size != self.block_size
@@ -983,7 +983,7 @@ impl Ext2 {
             if value < 1 {
                 return false;
             }
-            while value % base == 0 {
+            while value.is_multiple_of(base) {
                 value /= base;
             }
             value == 1
@@ -1596,6 +1596,7 @@ impl Ext2 {
         Ok(self.extent_map(inode, logical)?.map(|(block, _)| block))
     }
 
+    #[allow(clippy::type_complexity)] // (node, its block, depth)
     /// Nodes from the inode root down to the leaf that covers `logical`.
     fn extent_path(
         &self,
@@ -3703,15 +3704,15 @@ impl Ext2 {
                 self.journal()?.ok_or("the journal could not be created")?
             }
         };
-        if let Some(header) = self.read_journal_header(&journal)? {
-            if header.state == JOURNAL_COMMITTED {
-                let payload = self.read_journal_payload(&journal, &header)?;
-                if crc32(&payload) != header.crc {
-                    return Err("journal record checksum mismatch");
-                }
-                self.apply_record(&header, &payload)?;
-                self.flush()?;
+        if let Some(header) = self.read_journal_header(&journal)?
+            && header.state == JOURNAL_COMMITTED
+        {
+            let payload = self.read_journal_payload(&journal, &header)?;
+            if crc32(&payload) != header.crc {
+                return Err("journal record checksum mismatch");
             }
+            self.apply_record(&header, &payload)?;
+            self.flush()?;
         }
         self.write_journal_header(
             &journal,

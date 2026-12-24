@@ -349,7 +349,7 @@ pub fn enable_console_interrupts() -> Result<u32, &'static str> {
 
 /// Routes the virtio-mmio network interrupt (GIC SPI from the Device Tree).
 pub fn enable_network_irq(id: u32) -> Result<(), &'static str> {
-    if id < 32 || id >= 1020 {
+    if !(32..1020).contains(&id) {
         return Err("network interrupt is not an SPI");
     }
     let gicd = GICD.load(Ordering::Relaxed);
