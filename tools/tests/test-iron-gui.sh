@@ -85,10 +85,10 @@ run_case() {
         [[ "$(size_of "$dir/$shot.ppm")" == 1024x768 ]] || { echo "FAIL [$arch]: $shot frame is $(size_of "$dir/$shot.ppm")"; ok=0; }
     done
     # The home page's search icon is an inline SVG drawn in #8b909a: its
-    # pixels prove images are decoded and painted inside IRON OS.
+    # pixels, at its place, prove images are decoded and painted inside IRON OS.
     local icon
-    icon="$(magick "$dir/start.ppm" -fill black +opaque '#8b909a' -fill white -opaque '#8b909a' -format '%[fx:round(mean*w*h)]' info: 2>/dev/null || echo 0)"
-    if (( icon < 60 )); then
+    icon="$(magick "$dir/start.ppm" -crop 24x24+173+271 +repage -fill black +opaque '#8b909a' -fill white -opaque '#8b909a' -format '%[fx:round(mean*w*h)]' info: 2>/dev/null || echo 0)"
+    if (( icon < 40 )); then
         echo "FAIL [$arch]: the SVG search icon is not on the home page ($icon pixels)"
         ok=0
     fi
