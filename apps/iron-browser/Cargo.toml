@@ -54,3 +54,7 @@ opt-level = 3
 # Interpreter speed matters as much as for JavaScript.
 [profile.release.package.iron-wasm]
 opt-level = 3
+
+# Video has to keep up with its frame rate.
+[profile.release.package.iron-video]
+opt-level = 3

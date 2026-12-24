@@ -3,6 +3,13 @@ use super::*;
 // libvpx-vp9 output (IVF) of synthetic patterns: odd size, and two tile columns.
 const SMALL: &[u8] = include_bytes!("../tests/small-65x37.ivf");
 const WIDE: &[u8] = include_bytes!("../tests/tiles-530x18.ivf");
+// Two passes with alternate reference frames.
+const ALTREF: &[u8] = include_bytes!("../tests/altref-66x38.ivf");
+const LOSSLESS: &[u8] = include_bytes!("../tests/lossless-34x18.ivf");
+// Inter frames that change size every eight frames.
+const SCALED: &[u8] = include_bytes!("../tests/scaled-80x48.ivf");
+// Segments with their own quantizer, filter level, skip and reference.
+const SEGMENTS: &[u8] = include_bytes!("../tests/segments-80x48.ivf");
 
 fn packets(ivf: &[u8]) -> Vec<&[u8]> {
     let mut rest = &ivf[32..];
@@ -34,20 +41,24 @@ fn hash(stream: &[u8]) -> u64 {
 fn matches_the_reference_output() {
     assert_eq!(hash(SMALL), 0xd511_d647_bd7a_e96c);
     assert_eq!(hash(WIDE), 0x5948_fe2a_2d6b_f730);
+    assert_eq!(hash(ALTREF), 0xb9ce_d03c_809d_69ac);
+    assert_eq!(hash(LOSSLESS), 0xd570_6b5e_cfb3_5e13);
+    assert_eq!(hash(SCALED), 0x084b_e4c6_d840_3c04);
+    assert_eq!(hash(SEGMENTS), 0xd0d1_15a2_bff2_f0ac);
 }
 
 #[test]
 fn damaged_input_never_panics() {
     let mut decoder = Decoder::new();
-    for packet in packets(SMALL) {
-        for end in 0..=packet.len() {
+    for packet in [SMALL, ALTREF, SCALED].into_iter().flat_map(packets) {
+        let n = packet.len();
+        for end in (0..n.min(48)).chain((48..=n).step_by(41)) {
             let _ = decoder.decode(&packet[..end]);
         }
         let mut bytes = packet.to_vec();
         // Bit flips over the headers, the superframe index and the tile data.
-        let n = bytes.len();
         for i in (0..n.min(48))
-            .chain((48..n).step_by(17))
+            .chain((48..n).step_by(97))
             .chain(n.saturating_sub(34)..n)
         {
             for bit in 0..8 {
