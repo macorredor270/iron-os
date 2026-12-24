@@ -26,6 +26,7 @@ pub mod scrollers;
 mod settings;
 pub mod tabs;
 pub mod text;
+mod webgl;
 pub mod websocket;
 
 pub use chrome::{Bar, CHROME_HEIGHT, chrome_items};

@@ -12,5 +12,7 @@ iron-layout = { path = "../iron-layout" }
 iron-font = { path = "../iron-font" }
 iron-paint = { path = "../iron-paint" }
 iron-image = { path = "../iron-image" }
+iron-gl = { path = "../iron-gl" }
 iron-js = { path = "../iron-js" }
 iron-media = { path = "../iron-media" }
+iron-video = { path = "../iron-video" }

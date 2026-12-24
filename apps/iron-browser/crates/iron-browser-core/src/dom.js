@@ -1649,9 +1649,16 @@
   reflect(HTMLScriptElement, 'url', 'src');
   reflect(HTMLScriptElement, 'text', 'type charset crossOrigin integrity referrerPolicy fetchPriority event htmlFor:for');
   reflect(HTMLScriptElement, 'flag', 'defer noModule');
+  var webgl, evaluate = w.eval;
   var HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', {
-    getContext: function getContext(kind) {
-      if (String(kind) !== '2d') return null;
+    getContext: function getContext(kind, attributes) {
+      // WebGL is evaluated only for the pages that ask for it.
+      if (String(kind) === 'webgl' || String(kind) === 'experimental-webgl') {
+        if (this.$context) return null;
+        if (!webgl) webgl = evaluate(dom.gl('source'))(w, dom.gl);
+        return this.$gl || (this.$gl = webgl(this, attributes));
+      }
+      if (String(kind) !== '2d' || this.$gl) return null;
       if (!this.$context) this.$context = new CanvasRenderingContext2D(this);
       return this.$context;
     },
@@ -1673,7 +1680,7 @@
   reflect(HTMLCanvasElement, 150, 'height');
 
   function pngOf(canvas) {
-    canvas.getContext('2d').$check();
+    if (!canvas.$gl) canvas.getContext('2d').$check();
     var bytes = dom.canvas.call(canvas, 'png');
     if (bytes === false) throw new DOMException('The canvas holds cross-origin pixels.', 'SecurityError');
     return bytes;

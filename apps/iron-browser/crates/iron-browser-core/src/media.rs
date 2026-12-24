@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use iron_dom::NodeId;
 use iron_image::Image;
 use iron_js::{Engine, Object, Value};
-use iron_media::{Buffer, Container, Player, TrackKind, VideoDecoder};
+use iron_media::{Buffer, Container, Picture, Player, TrackKind, VideoDecoder};
 
 /// Bytes of samples all the buffers of a page hold together.
 const QUOTA: usize = 96 << 20;
@@ -31,7 +31,36 @@ fn video_decoder(codec: &str) -> Option<Box<dyn VideoDecoder>> {
     #[cfg(test)]
     return Some(Box::new(tests::Fake(0)));
     #[cfg(not(test))]
-    None
+    Some(Box::new(Vp9(iron_video::Decoder::new())))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct Vp9(iron_video::Decoder);
+
+impl VideoDecoder for Vp9 {
+    fn decode(&mut self, packet: &[u8]) -> Result<Vec<Picture>, ()> {
+        let frames = self.0.decode(packet).map_err(|_| ())?;
+        Ok(frames
+            .iter()
+            .map(|frame| {
+                let mut rgba = Vec::new();
+                frame.to_rgba(&mut rgba);
+                Picture {
+                    width: frame.width as u32,
+                    height: frame.height as u32,
+                    rgba,
+                }
+            })
+            .collect())
+    }
+
+    fn skip(&mut self, packet: &[u8]) -> Result<(), ()> {
+        self.0.decode(packet).map(|_| ()).map_err(|_| ())
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
 }
 
 struct Slot {
