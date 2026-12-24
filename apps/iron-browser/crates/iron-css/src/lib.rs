@@ -37,7 +37,8 @@ mod vars;
 pub use animation::{Easing, Keyframes, Timing, animate, needs_layout, transition};
 pub use background::{BackgroundImage, BackgroundLayer, BackgroundSize, Gradient, Layers, Shape};
 pub use cascade::{
-    ADOPTS, StyleMap, cascade, cascade_of, cascade_sized, cascade_with, collect_author_css,
+    ADOPTS, RuleCache, StyleMap, cascade, cascade_cached, cascade_of, cascade_sized, cascade_with,
+    collect_author_css,
 };
 pub use color::{Color, parse_color};
 pub use grid::{MAX_AREA_NAMES, MAX_AREAS, MAX_TRACKS};

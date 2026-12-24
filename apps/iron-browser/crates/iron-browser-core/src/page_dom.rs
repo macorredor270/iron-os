@@ -51,7 +51,7 @@ pub(crate) struct Host {
     /// The fonts loaded for the page.
     fonts: Rc<iron_font::FontBook>,
     /// The page's sheets, parsed, with the text they came from.
-    sheets: Option<(String, [Stylesheet; 2])>,
+    sheets: Option<(String, [Stylesheet; 2], iron_css::RuleCache)>,
     /// Sizes of the boxes that `@container` asks for, in the last layout.
     containers: BTreeMap<usize, (i32, i32)>,
     /// Pictures of the canvases that have a context, by node.
@@ -1604,11 +1604,11 @@ fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, Style
     crate::forms::present_widgets(&mut dom, &forms, &|_| true, None);
     flatten_shadows(&mut dom);
     let css = iron_css::collect_author_css(&dom);
-    if host.sheets.as_ref().is_none_or(|(text, _)| *text != css) {
+    if host.sheets.as_ref().is_none_or(|(text, ..)| *text != css) {
         let sheets = [iron_css::USER_AGENT_CSS, &css].map(iron_css::parse_stylesheet);
-        host.sheets = Some((css, sheets));
+        host.sheets = Some((css, sheets, Default::default()));
     }
-    let (_, [agent, author]) = host.sheets.as_ref()?;
+    let (_, [agent, author], cache) = host.sheets.as_mut()?;
     let author = core::slice::from_ref(author);
     let env = iron_css::Environment {
         width: host.view.width,
@@ -1618,7 +1618,7 @@ fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, Style
     let sizes = &host.containers;
     let styles = match only {
         Some(id) => iron_css::cascade_of(&dom, agent, author, &env, sizes, id),
-        None => iron_css::cascade_sized(&dom, agent, author, &env, sizes),
+        None => iron_css::cascade_cached(&dom, agent, author, &env, sizes, cache),
     };
     Some((dom, styles))
 }
@@ -1632,7 +1632,7 @@ fn lay_out(host: &mut Host) -> Option<()> {
     // `width` and `height` measures nothing.
     let images = &iron_layout::no_images;
     let layout = if geometry.styles.uses_containers() {
-        let (_, [agent, author]) = host.sheets.as_ref()?;
+        let (_, [agent, author], _) = host.sheets.as_ref()?;
         let author = core::slice::from_ref(author);
         let made = core::mem::take(&mut geometry.styles);
         let (styles, layout) = crate::lay_out(

@@ -2565,4 +2565,25 @@ mod external_tests {
         let out = first_element(&dom, Document::ROOT, "p").unwrap();
         assert_eq!(dom.text_content(out), "hola");
     }
+
+    #[test]
+    fn a_measure_after_a_change_uses_the_kept_rules() {
+        let mut dom = iron_html::parse(
+            "<style>.a{width:10px}.b{width:30px}</style><div id=d class=a></div><script>\
+             var d = document.getElementById('d'), first = d.offsetWidth; d.className = 'b';\
+             d.textContent = first + ' ' + d.offsetWidth</script>",
+        )
+        .unwrap();
+        let report = run_page(&mut dom, "http://iron.test/", &mut Silent);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(dom.dump().contains("10 30"), "{}", dom.dump());
+    }
+
+    struct Silent;
+
+    impl Loader for Silent {
+        fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+            Err(String::from("no files"))
+        }
+    }
 }
