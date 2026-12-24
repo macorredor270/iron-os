@@ -1630,3 +1630,34 @@ fn reds(b: &LayoutBox, out: &mut Vec<Rect>) {
         reds(c, out);
     }
 }
+
+#[test]
+fn a_block_item_is_no_narrower_than_the_scroller_inside_it() {
+    let base = "display:flex;flex-direction:column;overflow:auto";
+    let list = "<ul style='padding:0;margin:0;display:flex;flex-direction:column'>\
+                <li style='width:110px;height:20px'></li></ul>";
+    let plain = "<div style='width:110px;height:20px'></div>";
+    let mut bad = Vec::new();
+    for extra in [
+        "",
+        "height:300px",
+        "max-height:100px",
+        "justify-content:space-between",
+        "position:relative;z-index:250",
+        "height:100vh;box-sizing:border-box",
+    ] {
+        for inner in [plain, list] {
+            let html = alloc::format!(
+                "<style>body{{margin:0}}</style><div style='display:flex;width:0;height:0'><div>\
+                 <nav style='{base};{extra}'>{inner}</nav></div></div>"
+            );
+            let l = run_sans(&html, 400);
+            let item = &body(&l).children[0].children[0];
+            let got = (item.margin_box().w, item.children[0].margin_box().w);
+            if got != (110, 110) {
+                bad.push(alloc::format!("{got:?} {extra} {}", inner.len()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

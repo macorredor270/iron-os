@@ -576,11 +576,20 @@ pub(super) fn column_cross(
         return w;
     }
     let align = s.align_self.unwrap_or(container.flex.align);
-    if align == Align::Stretch && !it.auto[1] && !it.auto[3] && !columns {
+    let stretched = align == Align::Stretch && !it.auto[1] && !it.auto[3] && !columns;
+    // A trial for the widths the container wants has no room of its own to
+    // stretch into: the item brings its content's.
+    let trial = ctx.measuring.get() > 0 && (width <= 1 || width >= UNBOUNDED);
+    if stretched && !trial {
         return room.max(0);
     }
-    let (_, max) = content_widths(ctx, it.node, s.clone(), it.content, depth + 1);
-    (max - it.edges.0).min(room).max(0)
+    let (min, max) = content_widths(ctx, it.node, s.clone(), it.content, depth + 1);
+    let fit = (max - it.edges.0).min(room).max(0);
+    if stretched {
+        fit.max(min - it.edges.0)
+    } else {
+        fit
+    }
 }
 
 /// Where the first line of text in a box sits, in page coordinates.
