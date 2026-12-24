@@ -371,10 +371,10 @@ mod tests {
             }
         );
         // Background and red glyph pixels are present.
-        assert_eq!(page.canvas.pixel(8, 24), [0, 0, 128]);
+        assert_eq!(page.canvas.pixel(80, 25), [0, 0, 128]);
         assert!(page.canvas.pixels.chunks(3).any(|px| px == [255, 0, 0]));
-        // The canvas grows to the document height (8 + 16 + 20 + 16 + 8).
-        assert_eq!(page.canvas.height, 68);
+        // The canvas grows to the document height (16 + 19 + 16).
+        assert_eq!(page.canvas.height, 51);
     }
 
     #[test]
