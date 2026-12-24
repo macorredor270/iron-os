@@ -43,7 +43,7 @@ Hacia los programas ofrece una **interfaz compatible con Linux**: implementa una
 
 **Gráficos** — framebuffer (`/dev/fb0`), ratón (`/dev/input/mice`) y un escritorio propio, `iron-desktop`, con ventanas, terminales que ejecutan `/bin/sh` y el navegador.
 
-**IRON Browser** — motor de navegador propio: HTML, CSS (hojas externas, layout de bloque y en línea, tablas, flexbox, floats, posicionamiento, `inline-block` y esquinas redondeadas), tipografía proporcional suavizada propia (IRON Sans), controles de formulario reales, imágenes PNG, JPEG, GIF, SVG y WebP, TLS 1.3, HTTP y DNS. Abre webs HTTPS reales dentro de IRON OS y en Linux. Su motor JavaScript propio, `iron-js`, ejecuta los scripts de las páginas: eventos del DOM, timers, promesas, `fetch`/`XMLHttpRequest` (GET, POST, PUT, PATCH y DELETE) y módulos ES con imports enlazados.
+**IRON Browser** — motor de navegador propio: HTML, CSS (hojas externas, layout de bloque y en línea, tablas, flexbox, floats, posicionamiento, `inline-block` y esquinas redondeadas), tipografías de cada página (TTF, OTF, WOFF y la mayoría de WOFF2) y una propia suavizada (IRON Sans), controles de formulario reales, imágenes PNG, JPEG, GIF, SVG y WebP, TLS 1.3 y 1.2, HTTP y DNS. Abre webs HTTPS reales dentro de IRON OS y en Linux. Su motor JavaScript propio, `iron-js`, ejecuta los scripts de las páginas: eventos del DOM, timers, promesas, `fetch`/`XMLHttpRequest` (GET, POST, PUT, PATCH y DELETE) y módulos ES con imports enlazados.
 
 Todo esto lo comprueban tests unitarios y escenarios en QEMU en las tres arquitecturas (`tools/test-all.sh`).
 

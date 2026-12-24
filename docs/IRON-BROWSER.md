@@ -288,7 +288,7 @@ Decisiones: el PNG se escribe con bloques deflate *stored* (sin compresión), co
 | Compila para IRON OS | ✅ x86-64, x86-32 y AArch64 (ELF estático, sin `PT_INTERP`) |
 | Se ejecuta dentro de IRON OS/QEMU | ✅ x86-64, x86-32 y AArch64: `--self-test`, lectura de ficheros del VFS y navegación HTTPS real |
 | Tiene interfaz | ✅ ventana gráfica con ratón en IRON OS (`--window`) y cliente X11 propio en Linux, además del modo texto a pantalla completa |
-| Tiene red/HTTPS | ✅ TLS 1.3, HTTP/1.1 y DNS propios en Linux y en IRON OS (B5) |
+| Tiene red/HTTPS | ✅ TLS 1.3 y 1.2, HTTP/1.1 y DNS propios en Linux y en IRON OS (B5) |
 | Tiene JavaScript | 🔄 el motor propio `iron-js` está integrado: `<script>` en línea, externo y módulos, bindings DOM, event loop, temporizadores, `fetch`/XHR, cookies y CORS simple. Faltan la superficie DOM/Web APIs completa y el pipeline de medios (B4/B6 abiertos) |
 
 ### Modo texto interactivo (adelanto de B2 y B7 sobre la consola)
@@ -302,13 +302,13 @@ Escribir `iron-browser` en IRON OS (desde `run iron-browser` en el terminal del 
 - En Linux, el mismo navegador se abre en el terminal (modo raw mediante `stty`) al ejecutar `iron-browser` sin opciones.
 - `tools/tests/test-iron-browser.sh` arranca IRON OS en QEMU, abre `iron-browser`, pulsa `Tab` y `Enter` para entrar en `iron://demo`, sale con `q` y comprueba las pantallas en el log serie (x86-64 y x86-32).
 
-### Limitaciones de B1
+### Limitaciones actuales
 
-- HTML: no implementa el algoritmo completo de HTML5 (tablas, reconstrucción de formato, foster parenting, SVG/MathML, templates), y sólo reconoce un conjunto pequeño de entidades con nombre.
-- CSS: sin pseudo-clases, atributos, `text-transform`, `line-height`, fuentes, unidades `pt`/`vh`, `inline-block` real, flexbox, grid, floats ni posicionamiento. Los bordes con cualquier estilo visible se dibujan sólidos; `rgba` con alfa distinto de cero es opaco.
-- Layout: los márgenes padre/hijo no colapsan; las alturas en porcentaje se tratan como `auto`; los elementos inline aportan estilo de texto y fondo, pero no padding ni borde; no hay imágenes; el anidamiento de bloques se limita a 64 niveles.
-- Texto: fuente monoespaciada de escala entera, ASCII más `¡¿·©`, vocales acentuadas y `ñ`; el resto de caracteres se dibuja como una caja vacía.
-- Límites: 1 MiB por documento, 65 536 nodos, lienzo de hasta 4096×4096 píxeles.
+- Tipografías: las WOFF2 que usan el diccionario estático de Brotli (RFC 7932) no se abren y se ven en IRON Sans.
+- CSS: `content` con imágenes o contadores, `@counter-style`, corte de línea de chino y japonés, y desplazamiento de cajas interiores.
+- JavaScript: sin WebAssembly, `SharedArrayBuffer`, service workers ni `canvas`. El almacenamiento dura lo que la página.
+- Multimedia: sin reproducción de vídeo ni audio; los `iframe` están vacíos.
+- Red: sin HTTP/2 ni comprobación previa de CORS.
 
 ### Cómo ejecutarlo
 
@@ -324,13 +324,12 @@ Desde la raíz del repositorio, `cargo` hereda `target = x86_64-unknown-none` de
 
 ### B5 en curso — red propia (Linux)
 
-`crates/iron-net` (`no_std` + `alloc`) contiene toda la red por encima de TCP, escrita desde cero: hashes SHA-2, HMAC/HKDF, X25519, AES-GCM, ChaCha20-Poly1305, RSA (PKCS #1 v1.5 y PSS), ECDSA P-256/P-384, DER/X.509, cliente TLS 1.3, HTTP/1.1, URLs y cookies. La plataforma sólo aporta la conexión TCP, números aleatorios y la hora (trait `Platform`).
+`crates/iron-net` (`no_std` + `alloc`) contiene toda la red por encima de TCP, escrita desde cero: hashes SHA-2, HMAC/HKDF, X25519, AES-GCM, ChaCha20-Poly1305, RSA (PKCS #1 v1.5 y PSS), ECDSA P-256/P-384, DER/X.509, cliente TLS 1.3 y 1.2, HTTP/1.1, URLs y cookies. La plataforma sólo aporta la conexión TCP, números aleatorios y la hora (trait `Platform`).
 
 - Probado con los vectores de RFC 8439, 7748, 5869, 4231, FIPS 180-4/197, GCM y el programa de claves de RFC 8448; además, todas las raíces autofirmadas del sistema (71 RSA y 38 ECDSA) verifican su propia firma.
-- En Linux, `iron-browser` abre webs reales por HTTPS (Wikipedia, GitHub, Google…) y busca: cualquier texto que no sea una dirección va a DuckDuckGo Lite, que funciona sin JavaScript. `!g`, `!b` y `!w` buscan en Google, Bing y Wikipedia. Las raíces de confianza se leen de `/etc/ssl/certs/ca-certificates.crt`.
-- Google: el consentimiento de cookies de la UE es un formulario normal y funciona; la búsqueda de Google responde «Tu navegador ya no es compatible» a navegadores sin JavaScript. No se cambia el User-Agent para hacerse pasar por otro navegador: hará falta el motor JavaScript propio (B4).
-- DuckDuckGo HTML puede responder con un desafío antibots (imágenes); IRON Browser no intenta saltárselo.
-- Limitaciones: sólo X25519 (sin HelloRetryRequest a P-256), sin reanudación de sesión, sin HTTP/2, sin compresión, sin caché, sin CSS externo ni imágenes.
+- En Linux, `iron-browser` abre webs reales por HTTPS (Wikipedia, GitHub, Google…) y busca: cualquier texto que no sea una dirección va a Brave Search; `!d`, `!g`, `!b` y `!w` buscan en otros. Las raíces de confianza se leen de `/etc/ssl/certs/ca-certificates.crt`.
+- Google y DuckDuckGo pueden responder con un desafío antibots; IRON Browser lo muestra y no intenta saltárselo. Su User-Agent lleva las palabras de compatibilidad de Chrome y termina en `IRON-Browser`.
+- Limitaciones: sólo X25519 (sin HelloRetryRequest a P-256) y sin reanudación de sesión.
 - `iron-browser --fetch <url>` muestra estado HTTP, seguridad (suite, certificado y emisor), tamaño y título.
 
 ### Siguiente tarea

@@ -78,9 +78,9 @@ IRON Browser is a browser engine written from scratch in Rust. It does not use C
 
 - HTML, DOM, CSS cascade and external stylesheets
 - Block, inline, table, grid, flex and positioned layout
-- Own antialiased proportional font, IRON Sans
+- Web fonts (TrueType, OpenType, WOFF, most WOFF2) and an own antialiased typeface, IRON Sans
 - Native form controls, SVG, PNG, JPEG, GIF and WebP rendering
-- Own HTTP/HTTPS stack, DNS, URL handling and TLS 1.3
+- Own HTTP/HTTPS stack, DNS, URL handling and TLS 1.3/1.2
 - Own JavaScript engine: ES modules, promises, DOM bindings, timers, `fetch`/XHR, cookies and simple CORS
 
 ## Quick start
