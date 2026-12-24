@@ -196,16 +196,23 @@ impl<'a> LineBuilder<'a> {
     fn finish_line(&mut self) {
         let fragments = core::mem::take(&mut self.fragments);
         self.strut = false;
+        // A box sits on the baseline, or its middle a quarter of the font
+        // size (half an x-height) above it.
+        let lift = self.empty.px / 4;
+        let rise = |f: &TextFragment, on_baseline: i32| match f.style.middle {
+            true => f.rect.h / 2 + lift,
+            false => on_baseline,
+        };
         let (ascent, descent) = if fragments.is_empty() {
             (self.empty.ascent(), self.empty.descent())
         } else {
             fragments.iter().fold((0, 0), |(a, d), f| {
                 if let Some(i) = f.inline_box {
-                    let up = self.box_ascent[i];
+                    let up = rise(f, self.box_ascent[i]);
                     (a.max(up), d.max(f.rect.h - up))
                 } else if f.image.is_some() {
-                    // Images sit on the baseline.
-                    (a.max(f.rect.h), d)
+                    let up = rise(f, f.rect.h);
+                    (a.max(up), d.max(f.rect.h - up))
                 } else {
                     (a.max(f.style.ascent()), d.max(f.style.descent()))
                 }
@@ -235,9 +242,9 @@ impl<'a> LineBuilder<'a> {
         for f in &mut fragments {
             f.rect.x += shift;
             f.rect.y = if let Some(i) = f.inline_box {
-                ascent - self.box_ascent[i]
+                ascent - rise(f, self.box_ascent[i])
             } else if f.image.is_some() {
-                ascent - f.rect.h
+                ascent - rise(f, f.rect.h)
             } else {
                 ascent - f.style.ascent()
             };
@@ -555,6 +562,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         link: paint.link,
         owner: paint.owner,
         shift: paint.shift,
+        middle: style.vertical_align == VerticalAlign::Middle,
     }
 }
 
