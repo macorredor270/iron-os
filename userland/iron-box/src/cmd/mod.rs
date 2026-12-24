@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod files;
+pub mod live;
 pub mod regex;
 pub mod system;
 pub mod text;

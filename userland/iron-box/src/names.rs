@@ -48,6 +48,10 @@ macro_rules! tool_table {
             ("diferencias","diff",archive::diff,"compara por líneas"), ("cruzar","join",archive::join,"une por un campo común"),
             ("empaquetar","tar",archive::tar,"crea y extrae archivos tar"), ("comprimir","gzip",archive::gzip,"comprime con gzip"),
             ("descomprimir","gunzip",archive::gzip,"descomprime gzip"), ("vercomprimido","zcat",archive::gzip,"muestra un gzip"),
+            ("paginar","less",live::less,"lee página a página"), ("vigilar","watch",live::watch,"repite una orden"),
+            ("procesos","ps",live::ps,"lista procesos"), ("monitor","top",live::top,"procesos en vivo"),
+            ("matartodos","killall",live::killall,"señal por nombre"), ("discos","df",live::df,"espacio de los discos"),
+            ("sincronizar","sync",live::sync,"escribe lo pendiente"),
             ("ayuda","ayuda",system::ayuda,"esta lista"),
         }
     };
