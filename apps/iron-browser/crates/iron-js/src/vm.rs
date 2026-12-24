@@ -4300,6 +4300,10 @@ impl Engine {
         let iterator = self.make_iter(source)?;
         if let Some(Object::Iterator(IterState::Array(array, 0, Part::Values))) =
             self.heap.get(iterator)
+            // A view out of bounds is left to the steps, which throw.
+            && !matches!(self.heap.get(*array), Some(Object::Typed(view))
+                if crate::typed::attached_view(self, &Value::Object(*array)).is_err()
+                    && view.kind != crate::typed::Kind::View)
             && let Some(elements) = self.heap.array_elements(*array)
         {
             return Ok(elements);
