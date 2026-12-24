@@ -303,6 +303,48 @@ pub(super) fn queue_thread_signal(
     0
 }
 
+/// `rt_sigsuspend`: waits with a temporary mask until a handler is entered,
+/// whose return restores the caller's own mask.
+pub(super) fn suspend_until_signal(
+    context: &mut Context,
+    regs: &mut UserRegs,
+    sys: Sys,
+    args: [u64; 6],
+) -> i64 {
+    const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+    let mut mask = [0u8; 8];
+    if args[1] != 8 {
+        return -EINVAL;
+    }
+    if !context.copy_from_user(args[0], &mut mask) {
+        return -EFAULT;
+    }
+    let caller_mask = context.process.signals.blocked;
+    context.process.signals.blocked = u64::from_le_bytes(mask) & !UNBLOCKABLE;
+    platform().set_syscall_return(regs, -EINTR);
+    let pid = context.process.pid;
+    loop {
+        sched::wait_until_interruptible(
+            process_state_channel(),
+            || false,
+            || {
+                PROC_TABLE.lock().has_unblocked_signals(
+                    pid,
+                    context.process.signals.blocked,
+                    context.process.signals.ignored_mask(),
+                )
+            },
+        );
+        // The result 0 keeps SA_RESTART from restarting this call.
+        if deliver_pending(context, regs, 0, sys, args) {
+            if let Some(frame) = context.signal_frames.last_mut() {
+                frame.blocked_mask = caller_mask;
+            }
+            return -EINTR;
+        }
+    }
+}
+
 /// Delivers one pending signal before returning to user mode. Caught handlers
 /// use a kernel-owned register frame plus an ABI return trampoline; SA_SIGINFO
 /// and alternate stacks remain unsupported.
@@ -343,7 +385,18 @@ pub(super) fn deliver_pending(
                 let restart =
                     syscall_result == -EINTR && platform().restart_syscall(regs, sys, args);
                 let pid = context.process.pid;
-                if PROC_TABLE.lock().stop(pid, signal) {
+                let (stopped, parent) = {
+                    let mut table = PROC_TABLE.lock();
+                    let stopped = table.stop(pid, signal);
+                    let parent = if stopped {
+                        table.notify_parent(pid, 5) // CLD_STOPPED
+                    } else {
+                        None
+                    };
+                    (stopped, parent)
+                };
+                if stopped {
+                    super::wake_parent(parent);
                     // Notify wait4(WUNTRACED), then sleep until SIGCONT or
                     // SIGKILL changes the process state and wakes this task.
                     sched::wake(wait_channel());

@@ -79,10 +79,12 @@ pub enum Sys {
     EpollPwait,
     RtSigaction,
     RtSigprocmask,
+    RtSigsuspend,
     Sigaltstack,
     ClockGettime,
     ClockGetres,
     Gettimeofday,
+    Time,
     /// i386 `clock_getres_time64`: 64-bit `timespec` on a 32-bit ABI.
     ClockGetres64,
     /// i386 `clock_gettime64`: 64-bit `timespec` on a 32-bit ABI.
@@ -146,6 +148,10 @@ pub enum Sys {
     Fchmodat,
     Umask,
     Fsync,
+    Statfs,
+    Fstatfs,
+    Statfs64,
+    Fstatfs64,
     Utimensat,
     // Time and timer foundation (H9), restored after an interrupted edit.
     Nanosleep,
@@ -974,6 +980,12 @@ pub fn dispatch(
         }
         // Everything lives in memory: nothing to flush.
         Sys::Fsync => 0,
+        Sys::Statfs => files::statfs(process, user, args[0], args[1]),
+        Sys::Fstatfs => files::fstatfs(process, user, args[0], args[1]),
+        // i386 passes the size of its structure before the buffer.
+        Sys::Statfs64 | Sys::Fstatfs64 if args[1] != 84 => -EINVAL,
+        Sys::Statfs64 => files::statfs(process, user, args[0], args[2]),
+        Sys::Fstatfs64 => files::fstatfs(process, user, args[0], args[2]),
         Sys::Utimensat => files::utimensat(process, user, args[0], args[1], args[3]),
         Sys::Exit | Sys::ExitGroup => {
             let code = args[0] as i32 & 0xff;
@@ -1866,6 +1878,17 @@ pub fn dispatch(
             }
             0
         }
+        Sys::Time => {
+            let Some(now) = crate::rtc::now_ns(user.uptime_ns()) else {
+                return Outcome::Return(-EINVAL);
+            };
+            let seconds = (now / 1_000_000_000) as i64;
+            let word = user.word();
+            if args[0] != 0 && !user.copy_to_user(args[0], &seconds.to_le_bytes()[..word]) {
+                return Outcome::Return(-EFAULT);
+            }
+            seconds
+        }
         Sys::Nanosleep => {
             let requested = match read_timespec_ms(user, args[0], false) {
                 Ok(Some(ms)) => ms,
@@ -2134,6 +2157,7 @@ pub fn dispatch(
         | Sys::Tgkill
         | Sys::RtSigreturn
         | Sys::Arch(_)
+        | Sys::RtSigsuspend
         | Sys::Unknown(_) => -ENOSYS,
     };
     Outcome::Return(result)

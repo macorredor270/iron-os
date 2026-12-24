@@ -337,6 +337,15 @@ fn process_table_waits_and_reparents_orphans() {
             },
         }))
     );
+    // The exit queued SIGCHLD (CLD_EXITED) at the parent, which ignores it by default.
+    let default_ignored = linux::SignalState::default().ignored_mask();
+    assert!(!t.has_unblocked_signals(10, 0, default_ignored));
+    let queued = t.take_unblocked_signals(10, 0);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(
+        (queued[0].0, queued[0].1.code, queued[0].1.pid),
+        (17, 1, 11)
+    );
     // Looking at the zombie does not consume it; only a successful wait reaps it.
     assert_eq!(t.find_waitable(10, 10, 11), Ok(Some((11, 7 << 8, 2))));
     assert_eq!(t.reap(10, 11), Some(2));

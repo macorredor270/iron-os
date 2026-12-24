@@ -1406,6 +1406,18 @@ fn identity_time_and_exit() {
         call(&mut p, &mut user, Sys::Fstat, [9, 0x40_0200, 0, 0, 0, 0]),
         -EBADF
     );
+    // fstatfs: 120 bytes on 64-bit, in 4 KiB blocks.
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Fstatfs, [1, 0x40_0200, 0, 0, 0, 0]),
+        0
+    );
+    let mut block = [0u8; 8];
+    user.copy_from_user(0x40_0200 + 8, &mut block);
+    assert_eq!(u64::from_le_bytes(block), 4096);
+    assert_eq!(
+        call(&mut p, &mut user, Sys::Fstatfs, [9, 0x40_0200, 0, 0, 0, 0]),
+        -EBADF
+    );
     // prlimit64(0, RLIMIT_STACK, NULL, &old)
     assert_eq!(
         call(

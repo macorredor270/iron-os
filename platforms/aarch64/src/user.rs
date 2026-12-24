@@ -123,6 +123,7 @@ fn map_number(number: u64) -> Sys {
         132 => Sys::Sigaltstack,
         134 => Sys::RtSigaction,
         135 => Sys::RtSigprocmask,
+        133 => Sys::RtSigsuspend,
         139 => Sys::RtSigreturn,
         154 => Sys::Setpgid,
         155 => Sys::Getpgid,
@@ -206,6 +207,9 @@ fn map_number(number: u64) -> Sys {
         68 => Sys::Pwrite64,
         82 => Sys::Fsync,
         83 => Sys::Fsync,
+        81 => Sys::Fsync, // sync
+        43 => Sys::Statfs,
+        44 => Sys::Fstatfs,
         88 => Sys::Utimensat,
         166 => Sys::Umask,
         276 => Sys::Renameat2,

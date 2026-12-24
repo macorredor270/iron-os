@@ -766,6 +766,53 @@ fn check_signals() {
         fail("pending signal was not delivered on unblock");
     }
 
+    // rt_sigsuspend opens the mask only while it waits: a child signals its
+    // sleeping parent, whose own mask is back after the handler.
+    sys::sigprocmask(0, Some(&requested), None)
+        .unwrap_or_else(|_| fail("rt_sigprocmask block failed"));
+    SIGNAL_SEEN.store(0, Ordering::SeqCst);
+    let parent = sys::getpid() as isize;
+    let child = sys::fork().unwrap_or_else(|_| fail("sigsuspend child fork failed"));
+    if child == 0 {
+        let _ = sys::nanosleep(0, 20_000_000);
+        let _ = sys::kill(parent, sys::SIGUSR1);
+        sys::exit(0);
+    }
+    if sys::sigsuspend(0) != Err(sys::EINTR) || SIGNAL_SEEN.load(Ordering::SeqCst) != sys::SIGUSR1 {
+        fail("rt_sigsuspend did not wait for the handler");
+    }
+    sys::sigprocmask(2, None, Some(&mut current))
+        .unwrap_or_else(|_| fail("rt_sigprocmask query failed"));
+    if current != requested {
+        fail("rt_sigsuspend did not restore the mask");
+    }
+    sys::sigprocmask(1, Some(&requested), None)
+        .unwrap_or_else(|_| fail("rt_sigprocmask unblock failed"));
+    sys::waitpid(child, 0).unwrap_or_else(|_| fail("sigsuspend child waitpid failed"));
+
+    // An exiting child raises SIGCHLD and stays waitable.
+    let sigchld = 1u64 << (sys::SIGCHLD - 1);
+    sys::sigaction(
+        sys::SIGCHLD,
+        check_signal_handler as *const () as usize,
+        sys::SA_RESTART,
+    )
+    .unwrap_or_else(|_| fail("SIGCHLD handler install failed"));
+    sys::sigprocmask(0, Some(&sigchld), None)
+        .unwrap_or_else(|_| fail("rt_sigprocmask block failed"));
+    SIGNAL_SEEN.store(0, Ordering::SeqCst);
+    let child = sys::fork().unwrap_or_else(|_| fail("SIGCHLD child fork failed"));
+    if child == 0 {
+        sys::exit(0);
+    }
+    if sys::sigsuspend(0) != Err(sys::EINTR) || SIGNAL_SEEN.load(Ordering::SeqCst) != sys::SIGCHLD {
+        fail("child exit did not raise SIGCHLD");
+    }
+    sys::sigprocmask(1, Some(&sigchld), None)
+        .unwrap_or_else(|_| fail("rt_sigprocmask unblock failed"));
+    sys::waitpid(child, 0).unwrap_or_else(|_| fail("SIGCHLD child waitpid failed"));
+    sys::sigaction(sys::SIGCHLD, 0, 0).unwrap_or_else(|_| fail("SIGCHLD reset failed"));
+
     // A process-directed signal must wake and terminate a different process;
     // wait4 must expose the signal number as the child's wait status.
     let child = sys::fork().unwrap_or_else(|_| fail("signal child fork failed"));

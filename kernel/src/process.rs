@@ -1129,6 +1129,13 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
                 exec: true,
             };
         }
+        Sys::RtSigsuspend => {
+            let value = suspend_until_signal(context, regs, sys, args);
+            return SyscallResult {
+                value,
+                exec: value == -EINTR,
+            };
+        }
         Sys::Fork => {
             let value = sys_fork_clone(context, regs, [0; 6]);
             return complete_syscall(context, regs, sys, args, value);
@@ -1264,6 +1271,13 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
     }
 }
 
+/// Wakes a parent whose SIGCHLD was just queued.
+fn wake_parent(thread: Option<sched::ThreadId>) {
+    if let Some(thread) = thread.filter(|&thread| thread != 0) {
+        sched::wake_thread(thread);
+    }
+}
+
 /// Ends the current process: frees its address space, records exit status,
 /// reparents orphans, wakes waiters, and terminates the kernel thread.
 fn finish(code: i32, wait_status: i32) -> ! {
@@ -1311,7 +1325,8 @@ fn finish(code: i32, wait_status: i32) -> ! {
             majflt: accounting.2,
         };
         if pid == tgid {
-            PROC_TABLE.lock().mark_exit(pid, code, wait_status, usage);
+            let parent = PROC_TABLE.lock().mark_exit(pid, code, wait_status, usage);
+            wake_parent(parent);
         } else {
             // A non-leader thread leaves the group; the leader's zombie entry
             // stays waitable until every thread has gone.
@@ -1348,7 +1363,7 @@ pub(super) fn finish_group(code: i32, wait_status: i32) -> ! {
             // The group leader may be blocked; record its exit now so a parent
             // waiting in `wait4` is released as soon as the threads are gone.
             let (user_ticks, system_ticks) = sched::thread_usage(sched::current_id());
-            PROC_TABLE.lock().mark_exit(
+            let parent = PROC_TABLE.lock().mark_exit(
                 tgid,
                 code,
                 wait_status,
@@ -1358,6 +1373,7 @@ pub(super) fn finish_group(code: i32, wait_status: i32) -> ! {
                     ..RUsage::default()
                 },
             );
+            wake_parent(parent);
         }
     }
     finish(code, wait_status)
@@ -1393,9 +1409,10 @@ fn fail_pid(pid: u32, message: &str, code: i32) {
     log("[process] ");
     log(message);
     log("\n");
-    PROC_TABLE
+    let parent = PROC_TABLE
         .lock()
         .mark_exit(pid, code, (code & 0xff) << 8, RUsage::default());
+    wake_parent(parent);
     sched::wake(wait_channel());
 }
 

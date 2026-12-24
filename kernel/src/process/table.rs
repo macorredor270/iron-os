@@ -456,7 +456,7 @@ impl ProcTable {
                         !((1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21));
                 }
                 entry.pending_signals |= 1u64 << 17;
-                entry.pending_info[16] = linux::SignalInfo { signal: 17, ..info };
+                entry.pending_info[17] = linux::SignalInfo { signal: 18, ..info };
                 tids.push(entry.thread_id);
             } else if matches!(entry.state, ProcState::Running)
                 || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
@@ -536,7 +536,7 @@ impl ProcTable {
                         !((1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21));
                 }
                 entry.pending_signals |= 1u64 << 17;
-                entry.pending_info[16] = linux::SignalInfo { signal: 17, ..info };
+                entry.pending_info[17] = linux::SignalInfo { signal: 18, ..info };
                 tids.push(entry.thread_id);
             } else if matches!(entry.state, ProcState::Running)
                 || (signal == 9 && matches!(entry.state, ProcState::Stopped { .. }))
@@ -769,7 +769,33 @@ impl ProcTable {
         })
     }
 
-    pub(super) fn mark_exit(&mut self, pid: u32, exit_code: i32, wait_status: i32, rusage: RUsage) {
+    /// Queues SIGCHLD at the parent of `pid` and returns its thread to wake.
+    /// shortcut: SA_NOCLDSTOP is not consulted and si_status is not reported,
+    /// until a program needs them.
+    pub(super) fn notify_parent(&mut self, pid: u32, code: i32) -> Option<ThreadId> {
+        let child = self.entries.iter().find(|entry| entry.pid == pid)?;
+        let (ppid, uid) = (child.ppid, child.cred.ruid);
+        let parent = self.entries.iter_mut().find(|entry| {
+            ppid != 0 && entry.pid == ppid && !matches!(entry.state, ProcState::Zombie { .. })
+        })?;
+        parent.pending_signals |= 1u64 << (17 - 1);
+        parent.pending_info[17 - 1] = linux::SignalInfo {
+            signal: 17,
+            code,
+            pid,
+            uid,
+        };
+        Some(parent.thread_id)
+    }
+
+    /// Records an exit. Returns the parent thread to wake for its SIGCHLD.
+    pub(super) fn mark_exit(
+        &mut self,
+        pid: u32,
+        exit_code: i32,
+        wait_status: i32,
+        rusage: RUsage,
+    ) -> Option<ThreadId> {
         for child in self.entries.iter_mut() {
             if child.ppid == pid {
                 child.ppid = 0;
@@ -794,8 +820,12 @@ impl ProcTable {
                     wait_status,
                     rusage,
                 };
+                // CLD_EXITED or CLD_KILLED.
+                let code = if wait_status & 0x7f == 0 { 1 } else { 2 };
+                return self.notify_parent(pid, code);
             }
         }
+        None
     }
 
     fn matches(entry: &ProcEntry, ppid: u32, pgid: u32, target: i32) -> bool {

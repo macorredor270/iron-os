@@ -167,6 +167,7 @@ mod nr {
     pub const WAIT4: usize = 61;
     pub const RT_SIGACTION: usize = 13;
     pub const RT_SIGPROCMASK: usize = 14;
+    pub const RT_SIGSUSPEND: usize = 130;
     pub const SIGALTSTACK: usize = 131;
     pub const KILL: usize = 62;
     pub const TKILL: usize = 200;
@@ -244,6 +245,7 @@ mod nr {
     pub const KILL: usize = 37;
     pub const RT_SIGACTION: usize = 174;
     pub const RT_SIGPROCMASK: usize = 175;
+    pub const RT_SIGSUSPEND: usize = 179;
     pub const SIGALTSTACK: usize = 186;
     pub const TKILL: usize = 238;
     pub const FUTEX: usize = 240;
@@ -355,6 +357,7 @@ mod nr {
     pub const TGKILL: usize = 131;
     pub const RT_SIGACTION: usize = 134;
     pub const RT_SIGPROCMASK: usize = 135;
+    pub const RT_SIGSUSPEND: usize = 133;
     pub const SIGALTSTACK: usize = 132;
 }
 
@@ -610,6 +613,12 @@ pub fn sigprocmask(how: usize, set: Option<&u64>, old_set: Option<&mut u64>) -> 
     // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
     // live buffers sized as the syscall expects.
     check(unsafe { syscall4(nr::RT_SIGPROCMASK, how, set_ptr, old_ptr, 8) }).map(|_| ())
+}
+
+/// Waits with `mask` until a handler has run; always returns an error (`EINTR`).
+pub fn sigsuspend(mask: u64) -> Result<(), i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; the mask outlives the call.
+    check(unsafe { syscall2(nr::RT_SIGSUSPEND, &mask as *const u64 as usize, 8) }).map(|_| ())
 }
 
 pub fn kill(pid: isize, signal: usize) -> Result<(), i64> {
