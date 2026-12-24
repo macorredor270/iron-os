@@ -379,11 +379,30 @@ fn names_under<'a>(doc: &Document, roots: impl Iterator<Item = &'a usize>) -> Na
 
 /// The elements of `new` to style again, each with all under it. `None` when
 /// that cannot be told: everything is.
+/// Whether `new` holds everything matching reads in `old`.
+fn unchanged(old: &Document, new: &Document) -> bool {
+    core::ptr::eq(old, new)
+        || old.len() == new.len()
+            && old.quirks == new.quirks
+            && (0..new.len()).map(NodeId).all(|n| {
+                old.parent(n) == new.parent(n)
+                    && old.children(n) == new.children(n)
+                    && old.tree(n) == new.tree(n)
+                    && old.hosted(n) == new.hosted(n)
+                    && old.is_defined(n) == new.is_defined(n)
+                    && old.node(n).kind == new.node(n).kind
+            })
+}
+
 pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<bool>, Vec<bool>)> {
     let has = !deps.has.is_empty();
     // `dirty` elements are styled again; all that is under `deep` ones too.
     let mut dirty = alloc::vec![false; new.len()];
     let mut deep = alloc::vec![false; new.len()];
+    // Nothing changed: nothing to style again, shadow trees or not.
+    if unchanged(old, new) {
+        return Some((dirty, deep));
+    }
     for node in new.descendants(Document::ROOT) {
         // Shadow trees move elements around and bring rules of their own.
         if new.hosted(node) != 0 || old.len() > node.0 && old.hosted(node) != 0 {
@@ -653,5 +672,40 @@ mod tests {
             }
         }
         assert!(reused > 10_000, "{reused}");
+    }
+
+    #[test]
+    fn an_unchanged_document_with_a_shadow_tree_is_reused() {
+        let sheet = [parse_stylesheet(
+            "div{container-type:inline-size;--g:1px} p{margin:var(--g)} p:first-child{color:red} \
+             @container (min-width:300px){p{width:5px}} div:has(> p) + span{height:2px}",
+        )];
+        let agent = parse_stylesheet(USER_AGENT_CSS);
+        let env = Environment {
+            width: 800,
+            height: 600,
+            reduced_motion: false,
+        };
+        let mut dom = Document::new();
+        let html = dom.append_element(Document::ROOT, "html", Vec::new());
+        let div = dom.append_element(html, "div", Vec::new());
+        let p = dom.append_element(div, "p", Vec::new());
+        dom.append_element(html, "span", Vec::new());
+        dom.set_hosted(div, 1);
+        dom.set_tree(p, 1);
+        let mut cache = RuleCache::default();
+        let mut sizes = BTreeMap::new();
+        let mut map = crate::cascade_cached(&dom, &agent, &sheet, &env, &sizes, &mut cache);
+        for width in [100, 400, 400] {
+            sizes.insert(div.0, (width, 10));
+            let copy = dom.clone();
+            let previous = Some((&copy, &map));
+            let next =
+                crate::cascade_after(&dom, &agent, &sheet, &env, &sizes, previous, &mut cache);
+            let full = crate::cascade_sized(&dom, &agent, &sheet, &env, &sizes);
+            assert_same(&dom, &next, &full, &format!("{width}"));
+            assert!(next.reused > 0);
+            map = next;
+        }
     }
 }
