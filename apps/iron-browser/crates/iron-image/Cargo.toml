@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+iron-font = { path = "../iron-font" }
 
 # Clippy style lints this crate deliberately does not follow, and why.
 [lints.clippy]
