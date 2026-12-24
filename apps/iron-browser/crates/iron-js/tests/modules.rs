@@ -554,3 +554,18 @@ fn using_in_loop_heads() {
         if (log.join() !== 'a,-a,b,-b,0,1,-c,,u') throw new Error(log.join());";
     Engine::new(Limits::default()).eval(source).unwrap();
 }
+
+#[test]
+fn proxies_keep_no_ordinary_property() {
+    // A property kept on the proxy itself would be read ahead of the target's.
+    let source = "const t = {}, p = new Proxy(t, {}), child = Object.create(p);
+        p.a = 1; Reflect.set({}, 'b', 1, p); Object.defineProperty(p, 'c', { value: 1, writable: true, configurable: true });
+        p[0] = 1; child.d = 1; p.__proto__ = null;
+        t.a = t.b = t.c = t[0] = 2;
+        if ([p.a, p.b, p.c, p[0], p.d].join() !== '2,2,2,2,') throw new Error([p.a, p.b, p.c, p[0], p.d].join());
+        class W { #x; set y(v) {} get #g() { return 0 } set #s(v) {} static read(o) { return o.#s } }
+        let threw = false;
+        try { W.read(new W()) } catch (e) { threw = e instanceof TypeError }
+        if (!threw) throw new Error('read a private setter');";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}

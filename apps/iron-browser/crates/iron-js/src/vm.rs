@@ -2841,6 +2841,8 @@ impl Engine {
             Some((_, Slot::Accessor(Some(getter)))) => {
                 self.call_value(getter, receiver.clone(), Vec::new())
             }
+            // A private accessor with no getter cannot be read.
+            Some(_) if key.starts_with("@@#") => Err(type_error("no private getter")),
             Some(_) => Ok(Value::Undefined),
             None => match self.last_proxy(id).filter(|_| !key.starts_with("@@#")) {
                 Some(proxy) => {
