@@ -99,3 +99,14 @@ fn accessor_elements_run_when_copied_and_the_last_index_is_a_name() {
     );
     assert_eq!(out, "042,1,1");
 }
+
+#[test]
+fn lazy_prelude_sections_look_like_methods() {
+    let out = text(
+        "var d = Object.getOwnPropertyDescriptor(Promise, 'all');
+         var s = new Set([1]); var u = s.union(new Set([2]));
+         Iterator.zip = 5;
+         [typeof d.value, d.writable, d.enumerable, u.size, Iterator.zip, typeof globalThis['@@section']].join()",
+    );
+    assert_eq!(out, "function,true,false,2,5,undefined");
+}
