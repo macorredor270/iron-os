@@ -78,9 +78,11 @@ impl Kind {
     fn encode(self, value: &Value, heap: &crate::value::Heap) -> Result<[u8; 8], JsError> {
         let mut raw = [0; 8];
         if matches!(self, Kind::I64 | Kind::U64) {
-            let Value::BigInt(big) = value else {
+            // ToBigInt: unlike `BigInt()`, it refuses a Number.
+            if let Value::Number(_) = value {
                 return Err(JsError::new("TypeError: a BigInt is required", 0, 0));
-            };
+            }
+            let big = crate::bigint::to_big(heap, value)?;
             return Ok(big.low_u64().to_le_bytes());
         }
         let number = value.to_number(heap)?;
