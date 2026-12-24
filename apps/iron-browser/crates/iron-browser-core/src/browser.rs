@@ -898,9 +898,9 @@ fn plain_text_page(path: &str, data: &[u8]) -> String {
     )
 }
 
-/// `<meta http-equiv="refresh" content="N; url=…">` with a short delay.
-/// A favicon: any picture the decoders know, also a PNG inside an `.ico`.
-// shortcut: the bitmap kind of `.ico` keeps the letter; `iron-image` has no BMP.
+/// A favicon: any picture the decoders know, also inside an `.ico`.
+// shortcut: of the bitmap kind of `.ico` only 24 and 32 bits; palettes keep
+// the letter.
 fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
     let number = |at: usize| {
         let bytes = data.get(at..at + 4)?;
@@ -908,11 +908,23 @@ fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
     };
     let data = if data.starts_with(&[0, 0, 1, 0]) {
         let count = usize::from(*data.get(4)?).min(16);
-        (0..count).find_map(|i| {
+        let entry = |i: usize| {
             let (len, at) = (number(14 + 16 * i)?, number(18 + 16 * i)?);
-            let entry = data.get(at..at.checked_add(len)?)?;
-            entry.starts_with(b"\x89PNG").then_some(entry)
-        })?
+            data.get(at..at.checked_add(len)?)
+        };
+        let png = (0..count)
+            .filter_map(entry)
+            .find(|e| e.starts_with(b"\x89PNG"));
+        match png {
+            Some(png) => png,
+            None => {
+                return (0..count)
+                    .filter_map(entry)
+                    .filter_map(decode_dib)
+                    .max_by_key(|i| i.width)
+                    .map(Rc::new);
+            }
+        }
     } else {
         data
     };
@@ -924,6 +936,54 @@ fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
     Some(Rc::new(image))
 }
 
+/// An uncompressed 24 or 32 bit bitmap as `.ico` files hold them: a header
+/// that says twice the height, the colors from the bottom row up and then one
+/// bit per pixel that says which are see-through.
+fn decode_dib(data: &[u8]) -> Option<Image> {
+    let short = |at: usize| Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?));
+    let long = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let header = long(0)? as usize;
+    let (width, doubled) = (long(4)? as usize, long(8)? as usize);
+    let (bits, height) = (usize::from(short(14)?), doubled / 2);
+    if !(40..=124).contains(&header)
+        || !(1..=256).contains(&width)
+        || !(1..=256).contains(&height)
+        || !matches!(bits, 24 | 32)
+        || long(16)? != 0
+        || long(32)? != 0
+    {
+        return None;
+    }
+    let row = (width * bits).div_ceil(32) * 4;
+    let mask_row = width.div_ceil(32) * 4;
+    let colors = data.get(header..header + row * height)?;
+    // Some leave the mask out.
+    let mask = data.get(header + row * height..header + (row + mask_row) * height);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for line in colors.chunks_exact(row).rev() {
+        for p in line[..width * bits / 8].chunks_exact(bits / 8) {
+            rgba.extend([p[2], p[1], p[0], p.get(3).copied().unwrap_or(255)]);
+        }
+    }
+    // With 32 bits the fourth byte rules, unless nobody wrote it.
+    if bits == 24 || rgba.chunks_exact(4).all(|p| p[3] == 0) {
+        for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % width, i / width);
+            let clear = mask
+                .is_some_and(|m| m[(height - 1 - y) * mask_row + x / 8] & (0x80 >> (x % 8)) != 0);
+            p[3] = if clear { 0 } else { 255 };
+        }
+    }
+    Some(Image {
+        width,
+        height,
+        rgba,
+        density: 1,
+        vector: None,
+    })
+}
+
+/// `<meta http-equiv="refresh" content="N; url=…">` with a short delay.
 fn meta_refresh(dom: &Document) -> Option<String> {
     for id in dom.descendants(Document::ROOT) {
         let Some(e) = dom.element(id) else { continue };
@@ -3063,6 +3123,25 @@ fn partitioned(page: &str, resource: &str) -> String {
 mod tests {
     use super::*;
     use alloc::collections::BTreeMap;
+
+    #[test]
+    fn an_icon_bitmap_is_read_and_a_short_one_refused() {
+        // 2x1 at 24 bits: blue, red; the mask hides the second.
+        let mut dib = Vec::new();
+        for v in [40u32, 2, 2] {
+            dib.extend(v.to_le_bytes());
+        }
+        dib.extend([1, 0, 24, 0]);
+        dib.resize(40, 0);
+        dib.extend([255, 0, 0, 0, 0, 255, 0, 0]);
+        dib.extend([0x40, 0, 0, 0]);
+        let image = decode_dib(&dib).unwrap();
+        assert_eq!(image.rgba, [0, 0, 255, 255, 255, 0, 0, 0]);
+        assert!(decode_dib(&dib[..46]).is_none());
+        dib[4] = 0;
+        dib[5] = 8;
+        assert!(decode_dib(&dib).is_none());
+    }
 
     struct Files(BTreeMap<String, Vec<u8>>);
 
