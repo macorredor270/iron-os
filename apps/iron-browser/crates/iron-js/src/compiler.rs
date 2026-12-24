@@ -3416,6 +3416,17 @@ impl Compiler {
         if let Some(stub) = self.defer_function(function) {
             return Ok(stub);
         }
+        // The parser may have let its body go; here it is needed after all.
+        let whole;
+        let function = if function.lazy.is_some() {
+            let span = function.span.clone();
+            let mut again = crate::parser::parse_lazy(&self.source, span, self.strict, self.stack)?;
+            again.lazy = None;
+            whole = again;
+            &whole
+        } else {
+            function
+        };
         let mut name = self.pending_name.take().or_else(|| function.name.clone());
         if name.as_deref() == Some("*default*") {
             name = Some(String::from("default"));
