@@ -26,14 +26,21 @@ pub(crate) struct Deps {
     sibling: Names,
     /// Names in `:nth-child(… of …)`: they count siblings on both sides.
     of: Names,
-    /// Names inside `:has()`.
-    has: Names,
-    /// Some `:has()` depends on more than names.
-    has_any: bool,
-    /// One name of each compound with a `:has()`.
-    anchors: Names,
-    /// One of them asks no name: any element may be its subject.
-    anchor_any: bool,
+    has: BTreeSet<Has>,
+}
+
+/// One `:has()`, as far as a change can reach it.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Has {
+    /// A name of its subject or of an element the subject is inside; `None`
+    /// when there is none: any element may be the subject.
+    anchor: Option<(u8, String)>,
+    /// The names inside.
+    names: Names,
+    /// It depends on more than names.
+    any: bool,
+    /// It looks at siblings, so the subject may come before the change.
+    sideways: bool,
 }
 
 fn lower(name: &str) -> String {
@@ -107,10 +114,19 @@ impl Deps {
         self.add_inside(selector, None);
     }
 
-    /// `outer` names the element that the rightmost compound is on.
+    /// `outer` names the element that the rightmost compound is on, or one
+    /// that element is inside.
     fn add_inside(&mut self, selector: &Selector, outer: Option<(u8, String)>) {
         for (i, (how, c)) in selector.parts.iter().enumerate() {
-            let own = key(c).or_else(|| outer.clone().filter(|_| i == 0));
+            // Its own name, else that of the nearest compound it is inside of.
+            let above = || {
+                let up = selector.parts[i + 1..].iter();
+                up.take_while(|(how, _)| matches!(how, Combinator::Descendant | Combinator::Child))
+                    .find_map(|(_, c)| key(c))
+            };
+            let own = key(c)
+                .or_else(above)
+                .or_else(|| outer.clone().filter(|_| i == 0));
             if i > 0 && matches!(how, Combinator::Next | Combinator::Later) {
                 self.structural = true;
                 names(c, &mut self.sibling);
@@ -125,15 +141,16 @@ impl Deps {
                         }
                     }
                     PseudoClass::Has(list) => {
-                        match &own {
-                            Some(key) => {
-                                self.anchors.insert(key.clone());
-                            }
-                            None => self.anchor_any = true,
-                        }
-                        for (how, s) in list {
-                            self.has_any |= matches!(how, Combinator::Next | Combinator::Later);
-                            self.inside_has(s);
+                        for (how, inner) in list {
+                            let sideways = matches!(how, Combinator::Next | Combinator::Later);
+                            let mut has = Has {
+                                anchor: own.clone(),
+                                names: Names::new(),
+                                any: sideways,
+                                sideways,
+                            };
+                            has.look_at(inner);
+                            self.has.insert(has);
                         }
                     }
                     _ => {}
@@ -145,19 +162,22 @@ impl Deps {
             }
         }
     }
+}
 
-    fn inside_has(&mut self, selector: &Selector) {
+impl Has {
+    fn look_at(&mut self, selector: &Selector) {
         for (i, (how, c)) in selector.parts.iter().enumerate() {
-            self.has_any |= i > 0 && matches!(how, Combinator::Next | Combinator::Later);
-            self.has_any |= c.tag.is_none()
-                && c.ids.is_empty()
-                && c.classes.is_empty()
-                && c.attributes.is_empty();
-            self.has_any |= c
-                .pseudos
-                .iter()
-                .any(|p| matches!(p, PseudoClass::Empty | PseudoClass::Nth { .. }));
-            names(c, &mut self.has);
+            let sideways = i > 0 && matches!(how, Combinator::Next | Combinator::Later);
+            self.sideways |= sideways;
+            self.any |= sideways
+                || c.tag.is_none()
+                    && c.ids.is_empty()
+                    && c.classes.is_empty()
+                    && c.attributes.is_empty()
+                || c.pseudos
+                    .iter()
+                    .any(|p| matches!(p, PseudoClass::Empty | PseudoClass::Nth { .. }));
+            names(c, &mut self.names);
         }
     }
 }
@@ -213,24 +233,38 @@ fn same_subtree(old: &Document, a: NodeId, new: &Document, b: NodeId) -> bool {
             .all(|(&a, &b)| same_subtree(old, a, new, b))
 }
 
-/// Marks what a `:has()` may answer differently for after a change at `node`:
-/// those above it and their earlier siblings. `false` when that is anything.
-fn mark_subjects(new: &Document, node: NodeId, deps: &Deps, dirty: &mut [bool]) -> bool {
-    if deps.anchor_any {
+/// Marks what may answer differently after a change at `node` to a `:has()`
+/// that `hit` picks: its subjects above the change, or before one of those.
+/// `false` when that is anything.
+fn mark_subjects(
+    new: &Document,
+    node: NodeId,
+    deps: &Deps,
+    dirty: &mut [bool],
+    hit: impl Fn(&Has) -> bool,
+) -> bool {
+    let hits: Vec<&Has> = deps.has.iter().filter(|h| hit(h)).collect();
+    if hits.is_empty() {
+        return true;
+    }
+    if hits.iter().any(|h| h.anchor.is_none()) {
         return false;
     }
     // Without building its names: this runs for every sibling up the tree.
-    let anchor = |n: NodeId| {
+    let anchor = |n: NodeId, sideways_only: bool| {
         new.element(n).is_some_and(|e| {
-            deps.anchors.iter().any(|(kind, name)| match *kind {
-                TAG => e.tag.eq_ignore_ascii_case(name),
-                CLASS => (e.attr("class").unwrap_or("").split_ascii_whitespace())
-                    .any(|c| c.eq_ignore_ascii_case(name)),
-                ID => e.id().is_some_and(|id| id.eq_ignore_ascii_case(name)),
-                _ => (e.attributes.iter()).any(|a| a.name.eq_ignore_ascii_case(name)),
-            })
+            let hits = hits.iter().filter(|h| h.sideways || !sideways_only);
+            hits.filter_map(|h| h.anchor.as_ref())
+                .any(|(kind, name)| match *kind {
+                    TAG => e.tag.eq_ignore_ascii_case(name),
+                    CLASS => (e.attr("class").unwrap_or("").split_ascii_whitespace())
+                        .any(|c| c.eq_ignore_ascii_case(name)),
+                    ID => e.id().is_some_and(|id| id.eq_ignore_ascii_case(name)),
+                    _ => (e.attributes.iter()).any(|a| a.name.eq_ignore_ascii_case(name)),
+                })
         })
     };
+    let sideways = hits.iter().any(|h| h.sideways);
     let mut at = Some(node);
     while let Some(n) = at {
         at = new.parent(n);
@@ -238,8 +272,10 @@ fn mark_subjects(new: &Document, node: NodeId, deps: &Deps, dirty: &mut [bool]) 
         // Later siblings of a subject hang on it through `+` and `~`.
         let mut after = false;
         for c in elements(new, parent) {
-            // Earlier siblings only when some `:has()` looks sideways.
-            let subject = anchor(c) && (c == n || deps.has_any && !after);
+            let subject = match c == n {
+                true => anchor(c, false),
+                false => sideways && !after && anchor(c, true),
+            };
             if subject {
                 dirty[c.0] = true;
                 if deps.structural {
@@ -254,19 +290,18 @@ fn mark_subjects(new: &Document, node: NodeId, deps: &Deps, dirty: &mut [bool]) 
     true
 }
 
-/// Whether an element of the subtree at `root` is one `:has()` may ask about.
-fn asked(doc: &Document, root: NodeId, has: &Names) -> bool {
-    !has.is_empty()
-        && doc.descendants(root).into_iter().any(|n| {
-            doc.element(n)
-                .is_some_and(|e| !own_names(e).is_disjoint(has))
-        })
+/// The names of the elements in the subtrees at `roots`.
+fn names_under<'a>(doc: &Document, roots: impl Iterator<Item = &'a usize>) -> Names {
+    let all = roots.flat_map(|&n| doc.descendants(NodeId(n)));
+    all.filter_map(|n| doc.element(n))
+        .flat_map(own_names)
+        .collect()
 }
 
 /// The elements of `new` to style again, each with all under it. `None` when
 /// that cannot be told: everything is.
 pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<Vec<bool>> {
-    let has = deps.has_any || !deps.has.is_empty();
+    let has = !deps.has.is_empty();
     let mut dirty = alloc::vec![false; new.len()];
     for node in new.descendants(Document::ROOT) {
         // Shadow trees move elements around and bring rules of their own.
@@ -289,7 +324,8 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<Vec<b
         {
             dirty[node.0] = true;
             let names = changed(was, is);
-            if has && !names.is_disjoint(&deps.has) && !mark_subjects(new, node, deps, &mut dirty) {
+            let hit = |h: &Has| !names.is_disjoint(&h.names);
+            if !mark_subjects(new, node, deps, &mut dirty, hit) {
                 return None;
             }
             if let Some(parent) = new.parent(node) {
@@ -315,19 +351,16 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<Vec<b
             if has {
                 let before: BTreeSet<usize> = elements(old, node).map(|c| c.0).collect();
                 let after: BTreeSet<usize> = elements(new, node).map(|c| c.0).collect();
-                let gone = before.difference(&after);
-                let came = after.difference(&before);
-                if (deps.has_any
-                    || gone.into_iter().any(|&c| asked(old, NodeId(c), &deps.has))
-                    || came.into_iter().any(|&c| asked(new, NodeId(c), &deps.has)))
-                    && !mark_subjects(new, node, deps, &mut dirty)
-                {
+                let mut moved = names_under(old, before.difference(&after));
+                moved.extend(names_under(new, after.difference(&before)));
+                let hit = |h: &Has| h.any || !moved.is_disjoint(&h.names);
+                if !mark_subjects(new, node, deps, &mut dirty, hit) {
                     return None;
                 }
             }
         }
-        if (deps.empty || deps.has_any) && is_empty(old, node) != is_empty(new, node) {
-            if deps.has_any && !mark_subjects(new, node, deps, &mut dirty) {
+        if (deps.empty || has) && is_empty(old, node) != is_empty(new, node) {
+            if !mark_subjects(new, node, deps, &mut dirty, |h| h.any) {
                 return None;
             }
             dirty[node.0] = true;
@@ -467,7 +500,8 @@ mod tests {
              ol{counter-reset:n} li{counter-increment:n} li::after{content:counter(n)}",
             "div{container-type:inline-size} .a{width:10cqw} @container (min-width:300px){.b{color:red}}",
             ".a:has(.e){border:2px solid} ul:not(:has(> li)) p{width:2px} .d:has(~ .b) span{color:red} \
-             p:is(.c:has(span)){height:3px} .b:has(:empty) + p{width:9px}",
+             p:is(.c:has(span)){height:3px} .b:has(:empty) + p{width:9px} \
+             .c > :has(.e){margin-top:2px} #x :has(~ span) p{height:6px}",
         ];
         let agent = parse_stylesheet(USER_AGENT_CSS);
         let env = Environment {
