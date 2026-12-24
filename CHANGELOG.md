@@ -17,6 +17,7 @@ All notable changes to IRON OS. Dates are UTC.
 - **IRON Browser: las peticiones de una página ya no paran sus scripts**, que siguen mientras llegan las respuestas. En el escritorio, cada ventana del navegador tiene sus propias peticiones y WebSocket: navegar o cerrar una no corta los de las demás.
 - **IRON Browser: máscaras SVG** (`<mask>`, por luz o por transparencia).
 - **IRON Browser: `outline`, `isolation`** y capas para `translate`, `scale` y `rotate`; los espacios junto a código en línea miden lo que deben y las curvas SVG grandes salen lisas.
+- **IRON Browser: iconos SVG de toda la página** (antes se paraba en el 64) y las cajas absolutas en línea sin posición se quedan en su sitio.
 - **`statx` en las tres arquitecturas.** La glibc de 32 bits lo usa para todo `stat`; sin él, `opendir` fallaba y el programa se cerraba.
 - **Kernel x86-32: AVX** para los programas de usuario, como en x86-64; los programas enlazados con una glibc que lo exige ya no mueren.
 - **Teclado:** una ráfaga de atajos con Super ya no pierde el aviso de tecla soltada (cola de 64 bytes en vez de 16).

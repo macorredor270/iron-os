@@ -33,9 +33,9 @@ pub(super) struct LineBuilder<'a> {
     hi: i32,
     /// Opening edges that go wherever the next word goes.
     lead: Vec<Edge>,
-    /// The area covered by each positioned inline.
     /// `x` and line top of each [`Inline::Static`] met.
     statics: Vec<((NodeId, Option<bool>), i32, i32)>,
+    /// The area covered by each positioned inline.
     anchors: Vec<(NodeId, Rect)>,
     /// Inline elements with top or bottom borders still open: where each
     /// starts on this line.
