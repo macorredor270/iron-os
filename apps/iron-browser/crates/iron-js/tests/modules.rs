@@ -290,3 +290,60 @@ fn for_of_returns_the_iterator_however_it_is_left() {
     ";
     Engine::new(Limits::default()).eval(source).unwrap();
 }
+
+/// Long enough to be compiled only when first called.
+#[test]
+fn a_function_compiled_on_its_first_call_sees_what_it_would_have() {
+    let pad = "/* ................................................................ \
+               ........................................................................ \
+               ........................................................................ */";
+    let source = "
+        var g = 'g';
+        (function () {
+            let a = 1; const c = 2; var v = 3; let late;
+            function outer(x = a) {
+                PAD
+                var own = function named(n) { PAD return n ? named(n - 1) : [x, c, v, g, late] };
+                return own(1);
+            }
+            late = 'late';
+            if (String(outer()) !== '1,2,3,g,late') throw 'captured ' + outer();
+            function write() { PAD c = 5 }
+            try { write(); throw 'const' } catch (e) { if (!(e instanceof TypeError)) throw e }
+            function early() { PAD return tdz }
+            try { early(); throw 'tdz' } catch (e) { if (!(e instanceof ReferenceError)) throw e }
+            let tdz = 1;
+            var fs = [];
+            for (let i = 0; i < 3; i++) fs.push(function () { PAD return i + a });
+            if (fs.map(f => f()).join() !== '1,2,3') throw 'loop';
+            function* gen(p, q = 2, ...r) { PAD yield p + q + r.length + v }
+            if (gen.length !== 1 || gen.name !== 'gen' || gen(1).next().value !== 6) throw 'gen';
+            function self() { PAD return [this, arguments.length, self] }
+            if (self(1, 2)[1] !== 2 || self()[2] !== self || !String(self).startsWith('function self() {')) throw 'self';
+        })();
+    "
+    .replace("PAD", pad);
+    Engine::new(Limits::default()).eval(&source).unwrap();
+    for bad in [
+        "break",
+        "continue",
+        "1 = 2",
+        "let a; let a",
+        "a?.b = 1",
+        "++1",
+        "for (var in x);",
+        "x: break y",
+        "s: { continue s }",
+        "switch (1) { case 1: continue }",
+    ] {
+        let source = alloc_source(bad, pad);
+        assert!(
+            Engine::new(Limits::default()).eval(&source).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+fn alloc_source(bad: &str, pad: &str) -> String {
+    format!("function never_called() {{ {pad} {bad} }}")
+}
