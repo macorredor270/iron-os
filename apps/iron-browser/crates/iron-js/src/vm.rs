@@ -2454,7 +2454,7 @@ impl Engine {
             return Ok(value.clone());
         }
         if let Value::Str(name) = key
-            && let Some(value) = match object {
+            && let Some(found) = match object {
                 Value::Object(id) => self.heap.fast_get(*id, name),
                 // A method of a primitive string.
                 Value::Str(_) if name.starts_with(|c: char| c.is_ascii_lowercase()) => {
@@ -2466,6 +2466,13 @@ impl Engine {
                 _ => None,
             }
         {
+            let value = match found {
+                Slot::Data(value) => value,
+                Slot::Accessor(Some(getter)) => {
+                    self.call_value(getter, object.clone(), Vec::new())?
+                }
+                Slot::Accessor(None) => Value::Undefined,
+            };
             if value == Value::Undefined {
                 self.push_missing(Some(object.clone()), name.clone());
             }
