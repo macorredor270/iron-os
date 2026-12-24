@@ -423,7 +423,8 @@ impl RuleIndex<'_, '_> {
                 out.extend_from_slice(bucket);
             }
         }
-        out.sort_unstable();
+        // Each bucket is in order already, which the stable sort makes use of.
+        out.sort();
         out.dedup();
         out
     }
