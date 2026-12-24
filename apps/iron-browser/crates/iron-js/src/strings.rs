@@ -1108,7 +1108,14 @@ fn is_regexp(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
 
 fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let called = engine.new_target.is_none();
-    let pattern = argument(args, 0);
+    let (pattern, flags) = (argument(args, 0), argument(args, 1));
+    let alike = is_regexp(engine, &pattern)?;
+    if alike && called && flags == Value::Undefined {
+        let made_by = engine.read(&pattern, "constructor")?;
+        if made_by == Value::Object(engine.legacy.constructor) {
+            return Ok(pattern);
+        }
+    }
     let known = match &pattern {
         Value::Object(id) => match engine.heap().get(*id) {
             Some(Object::RegExp { regex, .. }) => Some(regex.clone()),
@@ -1116,20 +1123,30 @@ fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         },
         _ => None,
     };
-    let flags = argument(args, 1);
-    if known.is_some() && called && flags == Value::Undefined {
-        return Ok(pattern);
-    }
-    let source = match (&known, &pattern) {
-        (Some(regex), _) => String::from(regex.source()),
-        (None, Value::Undefined) => String::new(),
-        (None, value) => engine.text_of(value)?,
+    let (source, flags) = match &known {
+        Some(regex) => (
+            Value::str(regex.source()),
+            match flags {
+                Value::Undefined => Value::str(regex.flags()),
+                flags => flags,
+            },
+        ),
+        // Something that says it is a pattern hands over its parts.
+        None if alike => {
+            let source = engine.read(&pattern, "source")?;
+            let flags = match flags {
+                Value::Undefined => engine.read(&pattern, "flags")?,
+                flags => flags,
+            };
+            (source, flags)
+        }
+        None => (pattern, flags),
     };
-    let flags = match (&known, &flags) {
-        (Some(regex), Value::Undefined) => String::from(regex.flags()),
-        (None, Value::Undefined) => String::new(),
-        (_, value) => engine.text_of(value)?,
+    let mut text = |value: &Value| match value {
+        Value::Undefined => Ok(String::new()),
+        value => engine.text_of(value),
     };
+    let (source, flags) = (text(&source)?, text(&flags)?);
     engine.make_regex(&source, &flags)
 }
 
