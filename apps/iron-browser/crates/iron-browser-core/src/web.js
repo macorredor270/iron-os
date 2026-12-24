@@ -516,6 +516,11 @@
   }
   URLSearchParams.prototype[iterator] = URLSearchParams.prototype.entries;
 
+  // shortcut: iron-js returns the primitive from `Object(symbol)`, so core-js
+  // took every Symbol for broken and replaced iteration and URL with its own.
+  // Delete this once the engine boxes symbols.
+  Object.defineProperty(Symbol, Symbol.hasInstance, { value: function (v) { return typeof v === 'symbol'; } });
+
   // An internationalized label as `xn--` (RFC 3492).
   // shortcut: no IDNA mapping or normalization beyond lower case.
   function punycode(label) {
