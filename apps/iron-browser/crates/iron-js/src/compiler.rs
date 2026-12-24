@@ -433,7 +433,7 @@ impl Compiler {
                 }
             }
             Stmt::For { init, body, .. } => {
-                if let Some(ForInit::Var(declaration)) = init
+                if let Some(ForInit::Var(declaration)) = init.as_deref()
                     && declaration.kind == VarKind::Var
                 {
                     for declarator in &declaration.decls {
@@ -441,7 +441,7 @@ impl Compiler {
                     }
                 }
                 let outer = blocked.len();
-                if let Some(ForInit::Var(d)) = init
+                if let Some(ForInit::Var(d)) = init.as_deref()
                     && d.kind != VarKind::Var
                 {
                     d.decls
@@ -452,7 +452,7 @@ impl Compiler {
                 blocked.truncate(outer);
             }
             Stmt::ForInOf { left, body, .. } => {
-                if let ForInit::Var(declaration) = left
+                if let ForInit::Var(declaration) = &**left
                     && declaration.kind == VarKind::Var
                 {
                     for declarator in &declaration.decls {
@@ -460,7 +460,7 @@ impl Compiler {
                     }
                 }
                 let outer = blocked.len();
-                if let ForInit::Var(d) = left
+                if let ForInit::Var(d) = &**left
                     && d.kind != VarKind::Var
                 {
                     d.decls
@@ -1073,13 +1073,18 @@ impl Compiler {
                 closures,
             } => {
                 let let_head = *closures
-                    && matches!(init, Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var);
+                    && matches!(init.as_deref(), Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var);
                 if let_head {
-                    return self.for_let_loop(init, test, update, body);
+                    return self.for_let_loop(
+                        init.as_deref(),
+                        test.as_deref(),
+                        update.as_deref(),
+                        body,
+                    );
                 }
                 self.push_block();
                 if let Some(init) = init {
-                    match init {
+                    match &**init {
                         ForInit::Var(declaration) => self.var_declaration(declaration)?,
                         ForInit::Expr(expr) => {
                             self.expression(expr)?;
@@ -1134,7 +1139,7 @@ impl Compiler {
                 closures,
             } => {
                 if *closures
-                    && let ForInit::Var(declaration) = left
+                    && let ForInit::Var(declaration) = &**left
                     && declaration.kind != VarKind::Var
                 {
                     self.for_in_of_let(declaration, right, *of, body)
@@ -1341,9 +1346,9 @@ impl Compiler {
     /// closures created in the body keep that iteration's value.
     fn for_let_loop(
         &mut self,
-        init: &Option<ForInit>,
-        test: &Option<Expr>,
-        update: &Option<Expr>,
+        init: Option<&ForInit>,
+        test: Option<&Expr>,
+        update: Option<&Expr>,
         body: &Stmt,
     ) -> Result<(), JsError> {
         let spec_index = self.chunk.loop_envs.len() as u32;
