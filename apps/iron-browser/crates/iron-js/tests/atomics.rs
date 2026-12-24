@@ -381,3 +381,16 @@ fn array_methods_on_long_array_likes() {
         "9007199254740991,1,9007199254740990,x,9007199254740989,9007199254740989,true,true,RangeError"
     );
 }
+
+#[test]
+fn a_second_script_shares_the_global_declarations() {
+    let mut engine = Engine::new(Limits::default());
+    engine.define_native("script", |engine, _, args| {
+        let source = args[0].to_js_string(engine.heap());
+        engine.eval_script(&source)
+    });
+    let value = engine
+        .eval("let a = 1; script('a = 2; let b = 3'); [a, b].join()")
+        .unwrap();
+    assert_eq!(value.to_js_string(engine.heap()), "2,3");
+}

@@ -118,8 +118,11 @@ impl Test<'_> {
                 includes.push("doneprintHandle.js".to_string());
             }
             includes.extend(list(&self.meta, "includes:"));
-            // The one host hook the engine can honour.
-            harness.push_str("var $262 = { detachArrayBuffer: function (b) { b.transfer() } };\n");
+            // The host hooks the engine can honour.
+            harness.push_str(
+                "var $262 = { detachArrayBuffer: function (b) { b.transfer() }, \
+                 evalScript: $evalScript };\n",
+            );
             for name in includes {
                 let file = self.root.join("harness").join(&name);
                 harness
@@ -131,6 +134,10 @@ impl Test<'_> {
             max_steps: 200_000_000,
             max_memory: 600_000,
             ..iron_js::Limits::default()
+        });
+        engine.define_native("$evalScript", |engine, _, args| {
+            let source = args.first().map(|v| v.to_js_string(engine.heap()));
+            engine.eval_script(&source.unwrap_or_default())
         });
         let name = self.path.to_string_lossy();
         engine
