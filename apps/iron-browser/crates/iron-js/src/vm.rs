@@ -1632,6 +1632,31 @@ impl Engine {
                     }
                 }
                 Op::This => frame.push(frame.env.get(0)),
+                Op::Undefined => frame.push(Value::Undefined),
+                Op::GetLocal(slot) => {
+                    let value = frame.env.get(slot);
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::Not => {
+                    let truth = frame.stack.last().is_some_and(Value::truthy);
+                    frame.replace_top(Value::Bool(!truth));
+                }
+                Op::StrictEq | Op::StrictNe => {
+                    let right = frame.pop();
+                    let equal = frame
+                        .stack
+                        .last()
+                        .is_some_and(|left| strict_equals(left, &right));
+                    let truth = equal == (*at == Op::StrictEq);
+                    frame.replace_top(Value::Bool(truth));
+                }
+                Op::JumpIfTrue(offset) => {
+                    if frame.stack.last().is_some_and(Value::truthy) {
+                        self.jump(frame, offset)?;
+                    }
+                }
                 Op::Dup => frame.push(frame.top()),
                 Op::Call(count) => {
                     let args = self.arguments_from(frame, count);
@@ -1740,7 +1765,6 @@ impl Engine {
     #[inline(never)]
     fn rare(&mut self, chunk: &Rc<Chunk>, frame: &mut Frame, at: &Op) -> Result<Exit, Unwind> {
         match *at {
-            Op::Undefined => frame.push(Value::Undefined),
             Op::Null => frame.push(Value::Null),
             Op::True => frame.push(Value::Bool(true)),
             Op::False => frame.push(Value::Bool(false)),
@@ -1751,12 +1775,6 @@ impl Engine {
             }
 
             // ------------------------------------------------- variables
-            Op::GetLocal(slot) => {
-                let value = frame.env.get(slot);
-                self.check_tdz(chunk, frame.ip, &value)?;
-                frame.push(value);
-            }
-            Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
             Op::TdzCheck(index) => {
                 if matches!(frame.stack.last(), Some(Value::Tdz)) {
                     return Err(uninitialised(&text(chunk, index)?));
@@ -2038,11 +2056,6 @@ impl Engine {
                 frame.push(value);
             }
 
-            Op::JumpIfTrue(offset) => {
-                if frame.stack.last().is_some_and(Value::truthy) {
-                    self.jump(frame, offset)?;
-                }
-            }
             Op::JumpIfNullish(offset) => {
                 if frame.stack.last().is_none_or(Value::is_nullish) {
                     self.jump(frame, offset)?;
@@ -2167,11 +2180,6 @@ impl Engine {
                     self.operator(frame, *at)?;
                 }
             }
-            Op::StrictEq | Op::StrictNe => {
-                let (right, left) = (frame.pop(), frame.pop());
-                let equal = strict_equals(&left, &right);
-                frame.push(Value::Bool(equal == (*at == Op::StrictEq)));
-            }
             Op::Eq | Op::Ne => {
                 let (right, left) = (frame.pop(), frame.pop());
                 let equal = self.equals(left, right)?;
@@ -2224,10 +2232,6 @@ impl Engine {
                     _ => Value::str(&self.text_of(&value)?),
                 };
                 frame.push(value);
-            }
-            Op::Not => {
-                let value = frame.pop();
-                frame.push(Value::Bool(!value.truthy()));
             }
             Op::Typeof => {
                 let value = frame.pop();
