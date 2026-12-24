@@ -193,3 +193,21 @@ fn time_strings_carry_no_date() {
     );
     assert_eq!(out, "true,PT0S");
 }
+
+#[test]
+fn typed_fields_follow_redefinitions() {
+    let out = text(
+        "var buffer = new ArrayBuffer(8), t = new Uint8Array(buffer, 2), seen = [];
+         function read() { seen.push(t.length, t.byteOffset, t['byteLength']) }
+         read(); buffer.transfer(); read();
+         var u = new Int8Array(3), shared = Object.getPrototypeOf(Int8Array.prototype);
+         function length() { seen.push(u.length) }
+         length();
+         Object.defineProperty(Int8Array.prototype, 'length', { value: 7, configurable: true });
+         length(); delete Int8Array.prototype.length;
+         Object.defineProperty(shared, 'length', { value: 8, configurable: true }); length();
+         Object.defineProperty(shared, 'length', { get: () => 9, configurable: true }); length();
+         seen.join()",
+    );
+    assert_eq!(out, "6,2,6,0,0,0,3,7,8,9");
+}
