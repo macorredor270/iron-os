@@ -108,6 +108,8 @@ pub struct VfsLoader {
     /// The URL the client is partitioned for.
     top: String,
     /// Console row for progress messages (interactive mode).
+    /// The bits of the active tab in every request id.
+    scope: u32,
     status_row: Option<usize>,
 }
 
@@ -159,12 +161,29 @@ impl VfsLoader {
     fn new(status_row: Option<usize>) -> Self {
         Self {
             client: None,
+            scope: 0,
             status_row,
             sockets: Vec::new(),
             fetches: Default::default(),
             top: String::new(),
         }
     }
+}
+
+const SETTINGS: &str = "/etc/iron/browser.conf";
+const SETTINGS_NEW: &str = "/etc/iron/browser.conf.new";
+
+/// Writes a private file beside the old one and renames it over it.
+fn save_settings(text: &str) -> Result<(), &'static str> {
+    // Both may already be as wanted.
+    let _ = sys::mkdirat(sys::AT_FDCWD, "/etc/iron", 0o755);
+    let _ = sys::unlinkat(sys::AT_FDCWD, SETTINGS_NEW, false);
+    let flags = sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC;
+    let fd = sys::openat(sys::AT_FDCWD, SETTINGS_NEW, flags, 0o600).map_err(sys::strerror)?;
+    let written = sys::write_all(fd, text.as_bytes());
+    let _ = sys::close(fd);
+    written.map_err(sys::strerror)?;
+    sys::renameat(sys::AT_FDCWD, SETTINGS_NEW, sys::AT_FDCWD, SETTINGS).map_err(sys::strerror)
 }
 
 /// What the browser gets for a response.
@@ -191,6 +210,31 @@ fn fetched(r: iron_net::http::Response) -> Result<browser::Fetched, String> {
 impl Loader for VfsLoader {
     fn load(&mut self, path: &str) -> Result<Vec<u8>, String> {
         read_file(path)
+    }
+
+    fn scope(&mut self, tab: u32) -> bool {
+        // Engines number their requests from 0; the tab goes above them.
+        self.scope = tab << 20;
+        true
+    }
+
+    fn stored(&mut self) -> Option<String> {
+        String::from_utf8(read_file(SETTINGS).ok()?).ok()
+    }
+
+    fn store(&mut self, text: &str) {
+        if let Err(e) = save_settings(text) {
+            self.progress(&format!("No se pueden guardar los ajustes: {e}"));
+        }
+    }
+
+    fn has_cookies(&mut self) -> bool {
+        true
+    }
+
+    fn clear_cookies(&mut self) {
+        let client = self.client.get_or_insert_with(net::client);
+        client.cookies = Default::default();
     }
 
     fn list(&mut self, path: &str) -> Option<Vec<browser::DirEntry>> {
@@ -243,6 +287,7 @@ impl Loader for VfsLoader {
     }
 
     fn start_fetch(&mut self, id: u32, url: &str) -> Option<Result<browser::Fetched, String>> {
+        let id = id ^ self.scope;
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,
             Err(e) => return Some(Err(e)),
@@ -258,6 +303,7 @@ impl Loader for VfsLoader {
         url: &str,
         post: &browser::Post,
     ) -> Option<Result<browser::Fetched, String>> {
+        let id = id ^ self.scope;
         let parsed = match self.prepare(url) {
             Ok(parsed) => parsed,
             Err(e) => return Some(Err(e)),
@@ -274,11 +320,13 @@ impl Loader for VfsLoader {
     }
 
     fn poll_fetch(&mut self, id: u32) -> Option<Result<browser::Fetched, String>> {
+        let id = id ^ self.scope;
         let client = self.client.as_mut()?;
         Some(self.fetches.poll(client, id)?.and_then(fetched))
     }
 
     fn cancel(&mut self, id: u32) {
+        let id = id ^ self.scope;
         self.fetches.cancel(id);
         if let Some(client) = &mut self.client {
             for (_, socket) in self.sockets.iter_mut().filter(|s| s.0 == id) {
@@ -321,6 +369,7 @@ impl Loader for VfsLoader {
         url: &str,
         protocols: &[&str],
     ) -> Result<(), String> {
+        let id = id ^ self.scope;
         const MAX_SOCKETS: usize = 16;
         if self.sockets.len() >= MAX_SOCKETS {
             return Err(String::from("demasiados WebSocket abiertos"));
@@ -332,6 +381,7 @@ impl Loader for VfsLoader {
     }
 
     fn websocket_send(&mut self, id: u32, text: &str) {
+        let id = id ^ self.scope;
         if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
             // A full queue drops the message.
             let _ = socket.send(false, text.as_bytes());
@@ -339,12 +389,14 @@ impl Loader for VfsLoader {
     }
 
     fn websocket_send_binary(&mut self, id: u32, data: &[u8]) {
+        let id = id ^ self.scope;
         if let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id) {
             let _ = socket.send(true, data);
         }
     }
 
     fn websocket_close(&mut self, id: u32, code: u16) {
+        let id = id ^ self.scope;
         if let Some(client) = &mut self.client
             && let Some((_, socket)) = self.sockets.iter_mut().find(|s| s.0 == id)
         {
@@ -353,6 +405,7 @@ impl Loader for VfsLoader {
     }
 
     fn websocket_poll(&mut self, id: u32) -> (u8, String, Vec<Event>) {
+        let id = id ^ self.scope;
         let found = self.sockets.iter().position(|s| s.0 == id);
         let (Some(i), Some(client)) = (found, &mut self.client) else {
             return (CLOSED, String::new(), Vec::new());
