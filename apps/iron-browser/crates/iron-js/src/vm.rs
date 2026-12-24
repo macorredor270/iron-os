@@ -1548,7 +1548,10 @@ impl Engine {
                 }
                 Op::SuperGet => {
                     let (key, this) = (frame.pop(), frame.pop());
-                    let key = self.key_of(&key)?;
+                    let key = match key {
+                        Value::Str(name) => name,
+                        key => Text::from(self.key_of(&key)?),
+                    };
                     let (_, home) = home_env(&frame.env)?;
                     let value = match self.heap.prototype(home) {
                         Some(parent) => self.get_through(parent, &key, &this)?,
@@ -1878,8 +1881,18 @@ impl Engine {
         {
             return Ok(value.clone());
         }
-        if let (Value::Object(id), Value::Str(name)) = (object, key)
-            && let Some(value) = self.heap.fast_get(*id, name)
+        if let Value::Str(name) = key
+            && let Some(value) = match object {
+                Value::Object(id) => self.heap.fast_get(*id, name),
+                // A method of a primitive string.
+                Value::Str(_) if name.starts_with(|c: char| c.is_ascii_lowercase()) => {
+                    match &**name {
+                        "length" => None,
+                        _ => self.heap.fast_get(Proto::String.id(), name),
+                    }
+                }
+                _ => None,
+            }
         {
             if value == Value::Undefined {
                 self.push_missing(Some(object.clone()), name.clone());
@@ -1919,7 +1932,7 @@ impl Engine {
         }
         if let Value::Str(name) = key {
             if let Value::Object(id) = object
-                && self.heap.fast_set(*id, name, &value)
+                && (self.heap.fast_set(*id, name, &value) || self.heap.fast_add(*id, name, &value))
             {
                 return Ok(true);
             }

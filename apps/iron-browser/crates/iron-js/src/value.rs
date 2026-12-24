@@ -428,6 +428,11 @@ struct Cached {
     slot: u32,
 }
 
+/// Whether a plain or array object may have `key` without listing it.
+fn beyond_shape(key: &str) -> bool {
+    key == "length" || key.starts_with(|c: char| c.is_ascii_digit())
+}
+
 fn cache_place(shape: u32, key: &Text) -> usize {
     let key = key.as_ptr() as usize;
     ((shape as usize).wrapping_mul(0x9E37_79B1) ^ (key >> 4)) & (CACHE - 1)
@@ -1230,7 +1235,7 @@ impl Heap {
         let mut owner = self.plain(id)?;
         let shape = owner.props.id();
         // A `new String` has properties its shape does not list.
-        if owner.props.position("$prim").is_some() {
+        if beyond_shape(key) && owner.props.position("$prim").is_some() {
             return None;
         }
         let mut hops = [(0, 0); 2];
@@ -1268,9 +1273,12 @@ impl Heap {
                 Some((value, _)) => Some(value.clone()),
                 None => self.remember(id, key),
             },
-            Object::Array(elements) if &**key == "length" && !self.has_extras(id) => {
-                Some(Value::Number(elements.len() as f64))
-            }
+            // With nothing but elements, its names are those of `Array.prototype`.
+            Object::Array(elements) if !self.has_extras(id) => match &**key {
+                "length" => Some(Value::Number(elements.len() as f64)),
+                _ if beyond_shape(key) => None,
+                _ => self.fast_get(Proto::Array.id(), key),
+            },
             _ => None,
         }
     }
@@ -1301,6 +1309,33 @@ impl Heap {
             fields.props.values[slot] = value.clone();
         }
         writable
+    }
+
+    /// Adds a data property to a plain object when nothing up its chain has a
+    /// say; false leaves the write to `[[Set]]`.
+    pub(crate) fn fast_add(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
+        let mut next = Some(id);
+        for _ in 0..16 {
+            let Some(id) = next else { break };
+            let Some(fields) = self.plain(id) else {
+                return false;
+            };
+            if fields.props.position(key).is_some()
+                || (beyond_shape(key) && fields.props.position("$prim").is_some())
+            {
+                return false;
+            }
+            next = fields.prototype;
+        }
+        if next.is_some() || self.sealed.contains(&id) {
+            return false;
+        }
+        let root = self.root.clone();
+        let Some(Object::Plain(fields)) = self.get_mut(id) else {
+            return false;
+        };
+        fields.props.put(key, value.clone(), Attr::data(), &root);
+        true
     }
 
     // --------------------------------------------------------- own properties

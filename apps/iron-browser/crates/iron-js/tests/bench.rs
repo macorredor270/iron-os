@@ -113,5 +113,8 @@ fn memory() {
         .eval("for(var i=0;i<200000;i++)keep[i]={x:i,y:i,z:i}")
         .unwrap();
     let after = resident().unwrap_or(before);
-    println!("small object {:8} bytes", after.saturating_sub(before) / COUNT);
+    println!(
+        "small object {:8} bytes",
+        after.saturating_sub(before) / COUNT
+    );
 }
