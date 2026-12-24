@@ -35,6 +35,7 @@ pub mod typed;
 pub mod units;
 pub mod value;
 pub mod vm;
+mod wasm;
 
 use alloc::string::String;
 

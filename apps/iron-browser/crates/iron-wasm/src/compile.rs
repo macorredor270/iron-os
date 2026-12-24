@@ -62,6 +62,8 @@ struct Compiler<'m> {
     /// Latest position something jumps to; ops before it are not rewritten.
     label: usize,
     max: usize,
+    /// Operands moved for block and call signatures, to bound compile time.
+    work: usize,
 }
 
 fn types(m: &Inner, t: BlockType, results: bool) -> &[ValType] {
@@ -138,6 +140,7 @@ impl<'m> Compiler<'m> {
     }
 
     fn pop_list(&mut self, r: &Reader, list: &[ValType]) -> Result<()> {
+        self.work += list.len();
         for &t in list.iter().rev() {
             self.pop(r, t)?;
         }
@@ -802,6 +805,7 @@ pub(crate) fn function(m: &Inner, ty: u32, locals: Vec<ValType>, r: &mut Reader)
         flushed: 0,
         label: 0,
         max: 0,
+        work: 0,
     };
     c.frames.push(Frame {
         kind: Kind::Func,
@@ -816,7 +820,7 @@ pub(crate) fn function(m: &Inner, ty: u32, locals: Vec<ValType>, r: &mut Reader)
     while !c.frames.is_empty() {
         c.instruction(r)?;
         // Branch moves make code larger than its source, but only linearly.
-        if c.ops.len() > 4 * r.bytes.len() + 16 {
+        if c.ops.len() > 4 * r.bytes.len() + 16 || c.work > 64 * r.bytes.len() + 100_000 {
             return r.err("function too complex");
         }
     }

@@ -5,6 +5,7 @@ edition.workspace = true
 description = "IRON Browser JavaScript engine, written from scratch (no_std + alloc)"
 
 [dependencies]
+iron-wasm = { path = "../iron-wasm" }
 
 # Clippy style lints this crate deliberately does not follow, and why.
 [lints.clippy]

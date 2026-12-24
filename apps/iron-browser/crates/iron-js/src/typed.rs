@@ -218,7 +218,7 @@ fn prototype(engine: &mut Engine, name: &str) -> Result<ObjId, JsError> {
     Err(type_error("missing prototype"))
 }
 
-fn new_buffer(engine: &mut Engine, bytes: Vec<u8>) -> Result<(ObjId, Bytes), JsError> {
+pub(crate) fn new_buffer(engine: &mut Engine, bytes: Vec<u8>) -> Result<(ObjId, Bytes), JsError> {
     let total = engine.heap().buffer_bytes.saturating_add(bytes.len());
     if bytes.len() > MAX_BUFFER || total > MAX_TOTAL {
         return Err(range_error("array buffer too large"));
@@ -469,6 +469,9 @@ pub(crate) fn transfer<const FIXED: bool>(
     let max = max_of(e, id).filter(|_| !FIXED);
     if max.is_some_and(|max| len > max) {
         return Err(range_error("larger than maxByteLength"));
+    }
+    if e.heap().get_property(id, "$wasm") != Value::Undefined {
+        return Err(type_error("cannot transfer a WebAssembly memory"));
     }
     let mut bytes = zeros(len)?;
     let kept = len.min(data.borrow().len());

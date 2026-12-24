@@ -299,7 +299,7 @@ pub struct Engine {
     global_object: ObjId,
     /// `this` at the top level of a script and in sloppy functions.
     global_this: Value,
-    limits: Limits,
+    pub(crate) limits: Limits,
     /// Values the host holds across collections.
     pinned: Vec<Value>,
     /// Everything written with `console.log`.
@@ -312,7 +312,8 @@ pub struct Engine {
     next_timer_id: u32,
     /// Host clock in milliseconds; without one every timer is due.
     clock: Option<fn() -> u64>,
-    steps: u64,
+    pub(crate) steps: u64,
+    pub(crate) wasm: Option<alloc::boxed::Box<crate::wasm::State>>,
     /// Live objects that make the next round of timers collect first.
     collect_at: usize,
     /// The time while it is held, and how often a script looked at it.
@@ -376,6 +377,7 @@ impl Engine {
             next_timer_id: 1,
             clock: None,
             steps: 0,
+            wasm: None,
             collect_at: 0,
             held: None,
             ahead: 0,
@@ -410,6 +412,7 @@ impl Engine {
             debug_assert!(false, "prelude.js: {error}");
             engine.push_log(alloc::format!("error: prelude.js: {error}"));
         }
+        crate::wasm::install(&mut engine);
         engine.limits = limits;
         engine
     }
@@ -752,7 +755,11 @@ impl Engine {
             roots.push(task.value.clone());
             roots.extend(task.child.map(Value::Object));
         }
+        if let Some(wasm) = &self.wasm {
+            wasm.roots(&mut roots);
+        }
         let collected = self.heap.collect(&roots);
+        crate::wasm::sweep(self);
         // Below the memory limit, so garbage alone never reaches it.
         self.collect_at = (self.heap.live_len() * 2 + 10_000).min(self.limits.max_memory / 4 * 3);
         collected
@@ -3348,7 +3355,7 @@ fn forwarded(_: &mut Engine, _: Value, _: &[Value]) -> Result<Value, JsError> {
 }
 
 /// The function `bind` returns, which [`Engine::begin`] never calls either.
-fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+pub(crate) fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     if this.typeof_str(&engine.heap) != "function" {
         return Err(JsError::new("TypeError: bind needs a function", 0, 0));
     }

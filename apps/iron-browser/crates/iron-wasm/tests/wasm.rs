@@ -522,7 +522,7 @@ fn host_functions_reenter_and_fail() {
     };
     let h = s.func(
         ty,
-        Rc::new(move |s, args, out| {
+        Rc::new(move |s, _, args, out| {
             let Val::I32(n) = args[0] else { unreachable!() };
             let inst = seen.get().unwrap();
             if n < 0 {

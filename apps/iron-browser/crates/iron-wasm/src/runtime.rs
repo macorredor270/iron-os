@@ -6,27 +6,30 @@ use crate::{
     TableType, Trap, Val, ValType,
 };
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::cell::{Cell, RefCell};
 
 type Bytes = Rc<RefCell<Vec<u8>>>;
 
 /// A host function: arguments in, results written over defaults of the
-/// declared types. It may call back into the store.
-pub type HostFn = dyn Fn(&mut Store, &[Val], &mut [Val]) -> Result<(), HostError>;
+/// declared types. It may call back into the store. The second argument is the
+/// context given to [`Store::call_with`].
+pub type HostFn = dyn Fn(&mut Store, &mut dyn Any, &[Val], &mut [Val]) -> Result<(), HostError>;
 
 macro_rules! handle {
     ($($n:ident),*) => {$(
         /// Handle into the [`Store`] that created it.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
         pub struct $n(pub(crate) u32);
     )*};
 }
 handle!(Func, Table, Memory, Global, Instance);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Extern {
     Func(Func),
     Table(Table),
@@ -45,6 +48,10 @@ pub struct Limits {
     /// Pages per memory (64 KiB each).
     pub memory_pages: u32,
     pub table_elements: u32,
+    /// Pages of all memories together, instances, and tables of one store.
+    pub total_pages: u32,
+    pub instances: usize,
+    pub tables: usize,
 }
 
 impl Default for Limits {
@@ -55,6 +62,9 @@ impl Default for Limits {
             reentry: 32,
             memory_pages: 16384,
             table_elements: 1_000_000,
+            total_pages: 32768,
+            instances: 1000,
+            tables: 1000,
         }
     }
 }
@@ -95,6 +105,7 @@ pub(crate) struct Inst {
 pub struct Store {
     pub(crate) limits: Limits,
     pub(crate) types: Vec<FuncType>,
+    type_ids: BTreeMap<FuncType, u32>,
     pub(crate) funcs: Vec<FuncData>,
     pub(crate) memories: Vec<MemData>,
     pub(crate) tables: Vec<TableData>,
@@ -129,6 +140,7 @@ impl Store {
         Store {
             limits,
             types: Vec::new(),
+            type_ids: BTreeMap::new(),
             funcs: Vec::new(),
             memories: Vec::new(),
             tables: Vec::new(),
@@ -158,14 +170,13 @@ impl Store {
     }
 
     fn type_id(&mut self, ty: &FuncType) -> u32 {
-        // shortcut: linear search; index it if pages bring thousands of types.
-        match self.types.iter().position(|t| t == ty) {
-            Some(i) => i as u32,
-            None => {
-                self.types.push(ty.clone());
-                self.types.len() as u32 - 1
-            }
+        if let Some(&id) = self.type_ids.get(ty) {
+            return id;
         }
+        let id = self.types.len() as u32;
+        self.types.push(ty.clone());
+        self.type_ids.insert(ty.clone(), id);
+        id
     }
 
     pub fn func(&mut self, ty: FuncType, f: Rc<HostFn>) -> Func {
@@ -187,6 +198,16 @@ impl Store {
     }
 
     pub fn call(&mut self, f: Func, args: &[Val]) -> Result<Vec<Val>, Error> {
+        self.call_with(f, args, &mut ())
+    }
+
+    /// [`Store::call`], handing `context` to every host function it reaches.
+    pub fn call_with(
+        &mut self,
+        f: Func,
+        args: &[Val],
+        context: &mut dyn Any,
+    ) -> Result<Vec<Val>, Error> {
         let Some(data) = self.funcs.get(f.0 as usize) else {
             return link("unknown function");
         };
@@ -210,7 +231,7 @@ impl Store {
         for (slot, a) in self.stack[base..].iter_mut().zip(args) {
             *slot = a.bits();
         }
-        self.invoke(f.0, base)?;
+        self.invoke(f.0, base, context)?;
         let out = ty.results.iter().zip(&self.stack[base..]);
         Ok(out.map(|(&t, &v)| Val::from_bits(t, v)).collect())
     }
@@ -218,6 +239,9 @@ impl Store {
     pub fn memory(&mut self, ty: MemoryType) -> Result<Memory, Error> {
         if ty.min > self.limits.memory_pages || ty.max.is_some_and(|m| m < ty.min) {
             return link("memory size exceeds the limit");
+        }
+        if ty.min > self.spare_pages() {
+            return link("too much memory in use");
         }
         let mut data = Vec::new();
         let len = ty.min as usize * PAGE;
@@ -231,6 +255,15 @@ impl Store {
         });
         Ok(Memory(self.memories.len() as u32 - 1))
     }
+    /// Pages the store may still allocate.
+    pub(crate) fn spare_pages(&self) -> u32 {
+        let used: usize = self
+            .memories
+            .iter()
+            .map(|m| m.data.try_borrow().map_or(0, |d| d.len() / PAGE))
+            .sum();
+        self.limits.total_pages.saturating_sub(used as u32)
+    }
     /// The bytes themselves. Do not hold a borrow across a call into the store.
     pub fn memory_data(&self, m: Memory) -> Rc<RefCell<Vec<u8>>> {
         self.memories[m.0 as usize].data.clone()
@@ -241,8 +274,12 @@ impl Store {
     }
     /// Returns the old size in pages, or `None` if the memory cannot grow.
     pub fn memory_grow(&mut self, m: Memory, delta: u32) -> Option<u32> {
+        let spare = self.spare_pages();
         let mem = &self.memories[m.0 as usize];
         let mut data = mem.data.try_borrow_mut().ok()?;
+        if delta > spare {
+            return None;
+        }
         grow_memory(&mut data, delta, mem.max, self.limits.memory_pages)
     }
 
@@ -253,6 +290,9 @@ impl Store {
         let SizeLimits { min, max } = ty.limits;
         if min > self.limits.table_elements.min(MAX_TABLE) || max.is_some_and(|m| m < min) {
             return link("table size exceeds the limit");
+        }
+        if self.tables.len() >= self.limits.tables {
+            return link("too many tables");
         }
         let mut items = Vec::new();
         if items.try_reserve_exact(min as usize).is_err() {
@@ -265,6 +305,12 @@ impl Store {
             max,
         });
         Ok(Table(self.tables.len() as u32 - 1))
+    }
+    pub fn table_elem(&self, t: Table) -> ValType {
+        self.tables[t.0 as usize].elem
+    }
+    pub fn global_type(&self, g: Global) -> GlobalType {
+        self.globals[g.0 as usize].0
     }
     pub fn table_size(&self, t: Table) -> u32 {
         self.tables[t.0 as usize].items.len() as u32
@@ -373,9 +419,22 @@ impl Store {
     /// runs the start function. As the specification says, a trap leaves the
     /// writes already made to imported tables and memories.
     pub fn instantiate(&mut self, module: &Module, imports: &[Extern]) -> Result<Instance, Error> {
+        self.instantiate_with(module, imports, &mut ())
+    }
+
+    /// [`Store::instantiate`] with a context for the start function.
+    pub fn instantiate_with(
+        &mut self,
+        module: &Module,
+        imports: &[Extern],
+        context: &mut dyn Any,
+    ) -> Result<Instance, Error> {
         let m = &module.0;
         if imports.len() != m.imports.len() {
             return link("wrong number of imports");
+        }
+        if self.instances.len() >= self.limits.instances {
+            return link("too many instances");
         }
         let mut inst = Inst {
             module: module.clone(),
@@ -461,7 +520,7 @@ impl Store {
             }
         }
         if let Some(f) = m.start {
-            self.call(Func(inst.funcs[f as usize]), &[])?;
+            self.call_with(Func(inst.funcs[f as usize]), &[], context)?;
         }
         Ok(Instance(id))
     }

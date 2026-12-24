@@ -63,7 +63,7 @@ use core::fmt;
 /// Bytes in one memory page.
 pub const PAGE: usize = 65536;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ValType {
     I32,
     I64,
@@ -73,7 +73,7 @@ pub enum ValType {
     ExternRef,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FuncType {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,

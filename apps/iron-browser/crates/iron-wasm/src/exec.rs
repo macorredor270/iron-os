@@ -5,6 +5,7 @@ use crate::runtime::{Body, Inst, grow_memory};
 use crate::{Func, PAGE, Store, Trap, Val};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::cell::RefCell;
 
 /// A suspended caller.
@@ -71,10 +72,10 @@ impl Store {
     }
 
     /// Runs function `f`: arguments, then results, at stack slot `base`.
-    pub(crate) fn invoke(&mut self, f: u32, base: usize) -> Result<(), Trap> {
+    pub(crate) fn invoke(&mut self, f: u32, base: usize, cx: &mut dyn Any) -> Result<(), Trap> {
         let (inst, code) = match &self.funcs[f as usize].body {
             Body::Wasm { inst, code } => (*inst, code.clone()),
-            Body::Host(_) => return self.call_host(f, base, self.sp.max(base)),
+            Body::Host(_) => return self.call_host(f, base, self.sp.max(base), cx),
         };
         let floor = self.frames.len();
         let sp = self.sp;
@@ -93,7 +94,7 @@ impl Store {
                     Exit::Host { f, base } => {
                         self.stack = core::mem::take(&mut stack);
                         let top = now.base + now.code.frame as usize;
-                        let result = self.call_host(f, base, top);
+                        let result = self.call_host(f, base, top, cx);
                         stack = core::mem::take(&mut self.stack);
                         result?;
                     }
@@ -107,7 +108,7 @@ impl Store {
     }
 
     /// `top` is the first slot that calls made by the host function may use.
-    fn call_host(&mut self, f: u32, base: usize, top: usize) -> Result<(), Trap> {
+    fn call_host(&mut self, f: u32, base: usize, top: usize, cx: &mut dyn Any) -> Result<(), Trap> {
         let data = &self.funcs[f as usize];
         let Body::Host(host) = &data.body else {
             unreachable!("only host functions get here");
@@ -128,7 +129,7 @@ impl Store {
         let sp = self.sp;
         self.sp = top.max(base + args.len());
         self.reentry += 1;
-        let result = host(self, &args, &mut out);
+        let result = host(self, cx, &args, &mut out);
         self.reentry -= 1;
         self.sp = sp;
         result.map_err(Trap::Host)?;
@@ -277,7 +278,11 @@ impl Store {
                     Op::MemorySize { d } => r[d as usize] = (mem.len() / PAGE) as u64,
                     Op::MemoryGrow { d } => {
                         let delta = r[d as usize] as u32;
-                        let old = grow_memory(mem, delta, max, self.limits.memory_pages);
+                        // Other memories cannot change while this one is borrowed.
+                        let spare = self.spare_pages().saturating_sub((mem.len() / PAGE) as u32);
+                        let old = (delta <= spare)
+                            .then(|| grow_memory(mem, delta, max, self.limits.memory_pages))
+                            .flatten();
                         r[d as usize] = u64::from(old.unwrap_or(u32::MAX));
                     }
                     Op::MemoryFill { base: a } => {
