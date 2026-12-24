@@ -210,6 +210,9 @@ fn timings(w: i32, h: i32) {
     d.open_browser("/inicio.html", &mut Fake);
     terminal(&mut d);
     let id = 2;
+    // Past the opening motion, so the desktop is at rest.
+    d.tick(1000);
+    d.tick(2000);
     d.frame();
     cost(&mut d, "full redraw", 100, |d, _| d.invalidate());
     cost(&mut d, "pointer move", 2000, |d, i| {
