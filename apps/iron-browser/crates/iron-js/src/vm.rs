@@ -367,8 +367,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
-    /// The getter of `length` on typed arrays.
-    pub(crate) typed_length: ObjId,
+    /// The getters of `length`, `byteLength` and `byteOffset` on typed arrays.
+    pub(crate) typed_fields: [ObjId; 3],
     /// Everything written with `console.log`.
     logs: Vec<String>,
     /// Callbacks waiting to run after the current script.
@@ -452,7 +452,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
-            typed_length: Default::default(),
+            typed_fields: Default::default(),
             logs: Vec::new(),
             microtasks: VecDeque::new(),
             timers: Vec::new(),
@@ -2480,15 +2480,16 @@ impl Engine {
         if key == "prototype" {
             self.ensure_prototype(id);
         }
+        // Loop bounds of typed arrays: no walk through the array itself.
+        if matches!(key, "length" | "byteLength" | "byteOffset")
+            && *receiver == Value::Object(id)
+            && let Some(found) = crate::typed::field_of(self, id, key)
+        {
+            return Ok(found);
+        }
         match self.heap.find(id, key) {
             Some((_, Slot::Data(value))) => Ok(value),
             Some((_, Slot::Accessor(Some(getter)))) => {
-                if getter == Value::Object(self.typed_length)
-                    && let Ok(view) = crate::typed::attached_view(self, receiver)
-                    && view.kind != crate::typed::Kind::View
-                {
-                    return Ok(Value::Number(view.len as f64));
-                }
                 self.call_value(getter, receiver.clone(), Vec::new())
             }
             Some(_) => Ok(Value::Undefined),
