@@ -487,6 +487,204 @@ pub enum Object {
 /// Longest array an assignment may grow, so a stray index cannot exhaust memory.
 pub const MAX_ARRAY: usize = 50_000_000;
 
+/// The `length` the standard gives a built-in function of this name.
+fn native_length(name: &str) -> usize {
+    match name {
+        "Date" | "UTC" => 7,
+        "setHours" | "setUTCHours" | "compareExchange" => 4,
+        "setFullYear" | "setUTCFullYear" | "setMinutes" | "setUTCMinutes" | "defineProperty"
+        | "stringify" | "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Uint16Array"
+        | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array"
+        | "BigInt64Array" | "BigUint64Array" => 3,
+        "apply"
+        | "assign"
+        | "atan2"
+        | "construct"
+        | "copyWithin"
+        | "create"
+        | "defineProperties"
+        | "getOwnPropertyDescriptor"
+        | "hypot"
+        | "imul"
+        | "is"
+        | "max"
+        | "min"
+        | "parseInt"
+        | "pow"
+        | "replace"
+        | "replaceAll"
+        | "set"
+        | "setInt8"
+        | "setUint8"
+        | "setInt16"
+        | "setUint16"
+        | "setInt32"
+        | "setUint32"
+        | "setFloat32"
+        | "setFloat64"
+        | "setBigInt64"
+        | "setBigUint64"
+        | "setMonth"
+        | "setUTCMonth"
+        | "setSeconds"
+        | "setUTCSeconds"
+        | "setPrototypeOf"
+        | "slice"
+        | "splice"
+        | "split"
+        | "subarray"
+        | "substring"
+        | "substr"
+        | "register"
+        | "AggregateError"
+        | "Proxy"
+        | "RegExp" => 2,
+        "Array"
+        | "ArrayBuffer"
+        | "Boolean"
+        | "DataView"
+        | "Error"
+        | "EvalError"
+        | "RangeError"
+        | "ReferenceError"
+        | "SyntaxError"
+        | "TypeError"
+        | "URIError"
+        | "Function"
+        | "GeneratorFunction"
+        | "AsyncFunction"
+        | "AsyncGeneratorFunction"
+        | "Map"
+        | "Number"
+        | "Object"
+        | "Promise"
+        | "Set"
+        | "String"
+        | "WeakMap"
+        | "WeakSet"
+        | "WeakRef"
+        | "FinalizationRegistry"
+        | "BigInt"
+        | "for" => 1,
+        "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt" | "ceil"
+        | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "log" | "log10"
+        | "log1p" | "log2" | "round" | "sign" | "sin" | "sinh" | "sqrt" | "tan" | "tanh"
+        | "trunc" => 1,
+        "add"
+        | "all"
+        | "allSettled"
+        | "any"
+        | "asIntN"
+        | "at"
+        | "bind"
+        | "call"
+        | "catch"
+        | "charAt"
+        | "charCodeAt"
+        | "codePointAt"
+        | "concat"
+        | "decodeURI"
+        | "decodeURIComponent"
+        | "delete"
+        | "encodeURI"
+        | "encodeURIComponent"
+        | "endsWith"
+        | "entries"
+        | "every"
+        | "fill"
+        | "filter"
+        | "find"
+        | "findIndex"
+        | "findLast"
+        | "findLastIndex"
+        | "flatMap"
+        | "forEach"
+        | "freeze"
+        | "from"
+        | "fromCharCode"
+        | "fromCodePoint"
+        | "fromEntries"
+        | "get"
+        | "getFloat32"
+        | "getFloat64"
+        | "getInt16"
+        | "getInt32"
+        | "getInt8"
+        | "getUint16"
+        | "getUint32"
+        | "getUint8"
+        | "getBigInt64"
+        | "getBigUint64"
+        | "getOwnPropertyNames"
+        | "getOwnPropertySymbols"
+        | "getPrototypeOf"
+        | "has"
+        | "hasOwn"
+        | "hasOwnProperty"
+        | "includes"
+        | "indexOf"
+        | "isArray"
+        | "isExtensible"
+        | "isFinite"
+        | "isFrozen"
+        | "isInteger"
+        | "isNaN"
+        | "isPrototypeOf"
+        | "isSafeInteger"
+        | "isSealed"
+        | "isView"
+        | "join"
+        | "keys"
+        | "lastIndexOf"
+        | "localeCompare"
+        | "map"
+        | "match"
+        | "matchAll"
+        | "next"
+        | "ownKeys"
+        | "padEnd"
+        | "padStart"
+        | "parseFloat"
+        | "preventExtensions"
+        | "propertyIsEnumerable"
+        | "push"
+        | "race"
+        | "raw"
+        | "reduce"
+        | "reduceRight"
+        | "reject"
+        | "repeat"
+        | "resolve"
+        | "return"
+        | "seal"
+        | "search"
+        | "setDate"
+        | "setUTCDate"
+        | "setMilliseconds"
+        | "setUTCMilliseconds"
+        | "setTime"
+        | "some"
+        | "sort"
+        | "startsWith"
+        | "test"
+        | "then"
+        | "throw"
+        | "toExponential"
+        | "toFixed"
+        | "toJSON"
+        | "toPrecision"
+        | "toSorted"
+        | "unshift"
+        | "values"
+        | "exec"
+        | "finally"
+        | "group" => 1,
+        "parse" => 2,
+        "with" => 2,
+        _ => 0,
+    }
+}
+
 /// Heap of objects referenced by [`ObjId`].
 #[derive(Debug)]
 pub struct Heap {
@@ -829,19 +1027,27 @@ impl Heap {
                     _ => return None,
                 }
             }
+            Object::Function { .. } | Object::Native { .. }
+                if Self::gone(key).is_some_and(|mark| {
+                    self.fields(id).is_some_and(|f| f.props.get(mark).is_some())
+                }) =>
+            {
+                return None;
+            }
             Object::Function { proto, .. } => match key {
                 "length" => (count(proto.length as usize), NAME),
                 "name" => (Value::str(proto.chunk.name.as_deref().unwrap_or("")), NAME),
                 _ => return None,
             },
-            // shortcut: natives do not know how many parameters they take.
+            // shortcut: natives are told apart by name only; set `$length` where
+            // two of the same name differ.
             Object::Native { name, props, .. } => match key {
                 "length" => {
                     let bound = props
                         .props
                         .get("$length")
                         .map(|(_, value, _)| value.clone());
-                    (bound.unwrap_or(count(0)), NAME)
+                    (bound.unwrap_or_else(|| count(native_length(name))), NAME)
                 }
                 "name" => (Value::str(name), NAME),
                 _ => return None,
@@ -864,6 +1070,15 @@ impl Heap {
             },
             _ => return None,
         })
+    }
+
+    /// The mark `delete` leaves on a function's built-in `name` or `length`.
+    fn gone(key: &str) -> Option<&'static str> {
+        match key {
+            "name" => Some("$!name"),
+            "length" => Some("$!length"),
+            _ => None,
+        }
     }
 
     fn own(&self, id: ObjId, key: &str) -> Option<Slot> {
@@ -1116,15 +1331,30 @@ impl Heap {
             Some(attr) if !attr.configurable || self.is_frozen_array(id) => return false,
             Some(_) => {}
         }
+        // The elements of a typed array cannot be deleted.
+        if let Some(Object::Typed(view)) = self.get(id)
+            && array_index(key).is_some_and(|index| index < view.len)
+        {
+            return false;
+        }
         if let Some(Object::Array(elements)) = self.get_mut(id)
             && let Some(index) = array_index(key)
             && let Some(slot) = elements.get_mut(index)
         {
             *slot = Value::Tdz;
-        } else if let Some(fields) = self.fields_mut(id) {
-            fields.props.remove(key);
-            fields.getters.retain(|(name, _)| name != key);
-            fields.setters.retain(|(name, _)| name != key);
+        } else {
+            let function = matches!(
+                self.get(id),
+                Some(Object::Function { .. } | Object::Native { .. })
+            );
+            if let Some(fields) = self.fields_mut(id) {
+                fields.props.remove(key);
+                fields.getters.retain(|(name, _)| name != key);
+                fields.setters.retain(|(name, _)| name != key);
+            }
+            if let Some(mark) = Self::gone(key).filter(|_| function) {
+                self.set_hidden_property(id, mark, Value::Bool(true));
+            }
         }
         true
     }
@@ -1155,7 +1385,10 @@ impl Heap {
                 Some(Object::RegExp { .. }) => &["lastIndex"],
                 _ => &[],
             };
-            names.extend(built_in.iter().map(|name| String::from(*name)));
+            let present = built_in
+                .iter()
+                .filter(|name| self.built_in(id, name).is_some());
+            names.extend(present.map(|name| String::from(*name)));
         }
         let Some(fields) = self.fields(id) else {
             return names;

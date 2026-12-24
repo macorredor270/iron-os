@@ -418,7 +418,10 @@ impl<'a> Lexer<'a> {
                 }
                 // shortcut: `#name` is an ordinary property under a hidden
                 // key, so it is not private and `#name in x` does not work.
-                '#' if self.peek_at(1).is_some_and(is_ident_start) => {
+                '#' if self
+                    .peek_at(1)
+                    .is_some_and(|c| is_ident_start(c) || c == '\\') =>
+                {
                     self.bump();
                     let name = self.read_ident()?;
                     TokenKind::Ident(format!("@@#{name}"))

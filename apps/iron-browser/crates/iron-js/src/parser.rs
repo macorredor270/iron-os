@@ -1556,11 +1556,20 @@ impl Parser {
                 if self.eat_punct(Punct::Star) {
                     return Ok(Expr::YieldStar(Box::new(self.parse_assignment()?)));
                 }
-                let argument = if self.at_statement_end() {
-                    None
-                } else {
-                    Some(Box::new(self.parse_assignment()?))
-                };
+                // Nothing that can only close or separate starts an argument.
+                let closed = [
+                    Punct::Semicolon,
+                    Punct::RParen,
+                    Punct::RBracket,
+                    Punct::Comma,
+                    Punct::Colon,
+                ];
+                let argument =
+                    if self.at_statement_end() || closed.iter().any(|&p| self.at_punct(p)) {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_assignment()?))
+                    };
                 Ok(Expr::Yield(argument))
             }
             TokenKind::Keyword(Keyword::Import) => {

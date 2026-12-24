@@ -560,24 +560,24 @@ pub fn compare_number(a: &Big, b: f64) -> Option<Ordering> {
     })
 }
 
-fn to_big(engine: &Engine, input: &Value) -> Result<Big, JsError> {
+pub(crate) fn to_big(heap: &crate::value::Heap, input: &Value) -> Result<Big, JsError> {
     match input {
         Value::BigInt(number) => Ok((**number).clone()),
         Value::Bool(flag) => Ok(Big::Small(i128::from(*flag))),
         Value::Number(number) => Big::from_f64(*number).ok_or_else(|| {
             range_error(&format!(
                 "The number {} cannot be converted to a BigInt because it is not an integer",
-                input.to_js_string(engine.heap())
+                input.to_js_string(heap)
             ))
         }),
         Value::Str(_) | Value::Object(_) => {
-            let text = input.to_js_string(engine.heap());
+            let text = input.to_js_string(heap);
             parse(&text).ok_or_else(|| syntax_error(&text))
         }
         _ => Err(JsError::new(
             format!(
                 "TypeError: Cannot convert {} to a BigInt",
-                input.to_js_string(engine.heap())
+                input.to_js_string(heap)
             ),
             0,
             0,
@@ -595,7 +595,7 @@ pub(crate) fn constructor(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    to_big(engine, &argument(args, 0)).map(value)
+    to_big(engine.heap(), &argument(args, 0)).map(value)
 }
 
 /// The low `bits` of `number`, two's complement when `signed`.
@@ -639,7 +639,7 @@ fn as_n_native(engine: &mut Engine, args: &[Value], signed: bool) -> Result<Valu
         Value::Undefined => 0.0,
         other => other.to_number(engine.heap())?,
     };
-    let number = to_big(engine, &argument(args, 1))?;
+    let number = to_big(engine.heap(), &argument(args, 1))?;
     as_n(bits, number, signed).map(value)
 }
 
@@ -679,7 +679,7 @@ pub(crate) fn to_string(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let number = to_big(engine, &this)?;
+    let number = to_big(engine.heap(), &this)?;
     let radix = match argument(args, 0) {
         Value::Undefined => 10.0,
         other => other.to_number(engine.heap())?,
@@ -691,5 +691,5 @@ pub(crate) fn to_string(
 }
 
 pub(crate) fn value_of(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
-    to_big(engine, &this).map(value)
+    to_big(engine.heap(), &this).map(value)
 }

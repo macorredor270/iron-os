@@ -670,7 +670,9 @@ impl Engine {
     pub(crate) fn eval_in(&mut self, source: &str, scope: Value) -> Result<Value, JsError> {
         const SCOPE: &str = "$iron_scope";
         let program = crate::parser::parse(source)?;
-        let chunk = crate::compiler::Compiler::compile_eval(&program, SCOPE)?;
+        let binds_arguments = matches!(&scope, Value::Object(id)
+            if self.heap.attributes(*id, "@arguments").is_some());
+        let chunk = crate::compiler::Compiler::compile_eval(&program, SCOPE, binds_arguments)?;
         self.set_global_value(SCOPE, scope);
         self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))

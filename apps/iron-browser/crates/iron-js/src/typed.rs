@@ -78,9 +78,11 @@ impl Kind {
     fn encode(self, value: &Value, heap: &crate::value::Heap) -> Result<[u8; 8], JsError> {
         let mut raw = [0; 8];
         if matches!(self, Kind::I64 | Kind::U64) {
-            let Value::BigInt(big) = value else {
+            // ToBigInt: unlike `BigInt()`, it refuses a Number.
+            if let Value::Number(_) = value {
                 return Err(JsError::new("TypeError: a BigInt is required", 0, 0));
-            };
+            }
+            let big = crate::bigint::to_big(heap, value)?;
             return Ok(big.low_u64().to_le_bytes());
         }
         let number = value.to_number(heap)?;
@@ -557,6 +559,22 @@ pub(crate) fn kind_name(e: &mut Engine, this: Value, _: &[Value]) -> Result<Valu
     Ok(known.map_or(Value::Undefined, |known| Value::str(known.1)))
 }
 
+pub(crate) const FIELDS: [&str; 4] = ["length", "byteLength", "byteOffset", "buffer"];
+
+/// The `%TypedArray%.prototype` getters, which refuse anything else.
+pub(crate) fn field<const F: usize>(
+    e: &mut Engine,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    match &this {
+        Value::Object(id) if typed(e, &this)?.kind != Kind::View => {
+            Ok(e.heap().get_property(*id, FIELDS[F]))
+        }
+        _ => Err(type_error("not a typed array")),
+    }
+}
+
 pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
     ("set", set),
     ("subarray", subarray),
@@ -569,6 +587,29 @@ pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
 ];
 
 /// The array methods that only read, which typed arrays share.
+/// The array method `SHARED[M]`, on typed arrays only.
+fn shared<const M: usize>(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    if typed(e, &this)?.kind == Kind::View {
+        return Err(type_error("not a typed array"));
+    }
+    let array = prototype(e, "Array")?;
+    // Called directly, so that what a callback throws passes through untouched.
+    if let Value::Object(id) = e.heap().get_property(array, SHARED[M])
+        && let Some(Object::Native { function, .. }) = e.heap().get(id)
+    {
+        let function = *function;
+        return function(e, this, args);
+    }
+    Err(type_error("missing array method"))
+}
+
+macro_rules! shared {
+    ($($index:literal)*) => { [$(shared::<$index>),*] };
+}
+
+pub(crate) const CHECKED: [crate::vm::NativeFn; 19] =
+    shared!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18);
+
 pub(crate) const SHARED: [&str; 19] = [
     "join",
     "indexOf",

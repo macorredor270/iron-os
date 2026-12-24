@@ -47,6 +47,18 @@ fn list(meta: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// A thrown object says what it is through `name` and `message`.
+fn describe(engine: &mut iron_js::Engine, error: iron_js::JsError) -> String {
+    let Some(iron_js::Value::Object(thrown)) = error.thrown else {
+        return error.message;
+    };
+    if error.message != "[object Object]" {
+        return error.message;
+    }
+    let message = engine.heap().get_property(thrown, "message");
+    message.to_js_string(engine.heap()).to_string()
+}
+
 /// `Ok(None)` is a skipped test (modules are not supported).
 fn run(root: &Path, path: &Path) -> Result<Option<()>, String> {
     let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -97,7 +109,7 @@ fn run(root: &Path, path: &Path) -> Result<Option<()>, String> {
             Err(_) => Ok(Some(())),
         };
     }
-    result.map_err(|e| e.message)?;
+    result.map_err(|e| describe(&mut engine, e))?;
     if has("async") {
         let logs = engine.take_logs();
         if !logs.iter().any(|l| l.contains("Test262:AsyncTestComplete")) {
@@ -214,6 +226,7 @@ fn test262() {
 
     let mut folders: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut failures = String::new();
     for (file, result) in files.iter().zip(results.iter().flatten()) {
         if result == "S" {
             continue;
@@ -225,10 +238,15 @@ fn test262() {
         if result == "P" {
             count.0 += 1;
         } else {
+            failures.push_str(&format!("{}\t{}\n", relative.display(), &result[1..]));
             *reasons
                 .entry(result.chars().skip(1).take(70).collect())
                 .or_default() += 1;
         }
+    }
+    // `TEST262_FAILS=file` lists every failing path with its reason.
+    if let Ok(path) = std::env::var("TEST262_FAILS") {
+        std::fs::write(path, &failures).unwrap();
     }
     let (mut passed, mut total) = (0, 0);
     for (folder, (p, t)) in &folders {
