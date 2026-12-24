@@ -822,7 +822,9 @@ impl Engine {
             super_call: has("@super"),
             field: has("@field"),
         };
-        let program = crate::parser::parse_eval(source, context)?;
+        let program = crate::parser::parse_eval(source, context, &|name| {
+            has(&alloc::format!("@private{}", &name[2..]))
+        })?;
         let strict = has("@strict") || crate::compiler::has_use_strict(&program.body);
         let outer_vars = has("@vars") && !strict;
         let chunk = crate::compiler::Compiler::compile_eval(

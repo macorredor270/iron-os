@@ -91,7 +91,11 @@ pub(crate) struct EvalContext {
     pub field: bool,
 }
 
-pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsError> {
+pub(crate) fn parse_eval(
+    src: &str,
+    context: EvalContext,
+    declared: &dyn Fn(&str) -> bool,
+) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.new_target = context.new_target;
     parser.super_property = context.super_property;
@@ -100,7 +104,11 @@ pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsE
     if context.stack != 0 {
         parser.stack = context.stack;
     }
-    parser.parse_program()
+    let program = parser.parse_program()?;
+    if !parser.private_uses.iter().all(|name| declared(name)) {
+        return Err(parser.error("this private name is not declared"));
+    }
+    Ok(program)
 }
 
 pub struct Parser {
@@ -128,6 +136,10 @@ pub struct Parser {
     field_value: bool,
     /// Private names used and not yet found declared by a class around.
     private_uses: Vec<String>,
+    /// The private names of each class around the current token.
+    private_scopes: Vec<BTreeSet<String>>,
+    /// Where an assignment expression last began with `yield`.
+    yield_at: usize,
     /// Whether `super(…)` is allowed: in a derived constructor and its arrows.
     super_call: bool,
     /// Whether `super.x` and `new.target` are allowed here.
@@ -198,6 +210,8 @@ impl Parser {
             no_in: false,
             field_value: false,
             private_uses: Vec::new(),
+            private_scopes: Vec::new(),
+            yield_at: usize::MAX,
             super_call: false,
             super_property: false,
             new_target: false,
@@ -976,6 +990,19 @@ impl Parser {
 
     /// The body of a loop or of `with`.
     fn parse_repeated_body(&mut self) -> Result<Stmt, JsError> {
+        // `let` alone, or before a line break, is an expression.
+        let declaration = match self.current_kind() {
+            TokenKind::Keyword(Keyword::Const | Keyword::Class) => true,
+            TokenKind::Keyword(Keyword::Let) => match &self.at(1).kind {
+                TokenKind::Punct(Punct::LBracket) => true,
+                TokenKind::Ident(_) | TokenKind::Punct(Punct::LBrace) => !self.at(1).nl_before,
+                _ => false,
+            },
+            _ => false,
+        };
+        if declaration {
+            return Err(self.error("a loop body cannot be a declaration"));
+        }
         self.loops += 1;
         let body = self.parse_statement();
         self.loops -= 1;
@@ -1291,8 +1318,59 @@ impl Parser {
 
     // ------------------------------------------------------------------ classes
 
+    /// Gives a class body's private names that an enclosing class also has
+    /// keys of their own, before the body is parsed.
+    // shortcut: one key per class in the source, not per evaluation, and a
+    // shadowed name inside a template or a direct eval keeps the outer key.
+    fn shadow_private_names(&mut self) {
+        let mut depth = 0usize;
+        let mut declared = BTreeSet::new();
+        let mut end = self.pos;
+        while let Some(token) = self.tokens.get(end) {
+            match &token.kind {
+                TokenKind::Punct(Punct::LBrace) => depth += 1,
+                TokenKind::Punct(Punct::RBrace) if depth == 0 => break,
+                TokenKind::Punct(Punct::RBrace) => depth -= 1,
+                TokenKind::Ident(name)
+                    if depth == 0
+                        && name.starts_with("@@#")
+                        && !matches!(
+                            self.tokens[end - 1].kind,
+                            TokenKind::Punct(Punct::Dot | Punct::OptChain)
+                        ) =>
+                {
+                    declared.insert(name.clone());
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        let level = self.private_scopes.len();
+        let mut own = BTreeSet::new();
+        for name in declared {
+            if !self
+                .private_scopes
+                .iter()
+                .any(|outer| outer.contains(&name))
+            {
+                own.insert(name);
+                continue;
+            }
+            let renamed = alloc::format!("{name}#{level}");
+            for token in &mut self.tokens[self.pos..end] {
+                if matches!(&token.kind, TokenKind::Ident(n) if *n == name) {
+                    token.kind = TokenKind::Ident(renamed.clone());
+                }
+            }
+            own.insert(renamed);
+        }
+        self.private_scopes.push(own);
+    }
+
     fn parse_class(&mut self, is_declaration: bool) -> Result<Class, JsError> {
         let start = self.pos;
+        // All of a class is strict code, its name and heritage included.
+        let strict = core::mem::replace(&mut self.strict, true);
         self.bump();
         self.functions += 1;
         let name = if let TokenKind::Ident(n) = self.current_kind() {
@@ -1310,6 +1388,7 @@ impl Parser {
             None
         };
         self.expect_punct(Punct::LBrace)?;
+        self.shadow_private_names();
         // The heritage does not see this class's names.
         let uses = self.private_uses.len();
         let derived = super_class.is_some();
@@ -1471,6 +1550,8 @@ impl Parser {
         let outside = self.private_uses.split_off(uses);
         self.private_uses
             .extend(outside.into_iter().filter(|n| !private.contains_key(n)));
+        self.private_scopes.pop();
+        self.strict = strict;
         self.expect_punct(Punct::RBrace)?;
         Ok(Class {
             span: self.span_from(start),
@@ -1997,6 +2078,9 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, JsError> {
+        if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+            self.yield_at = self.pos;
+        }
         self.descend()?;
         // `links` ends as the longest chain inside, not the sum of them.
         let outer = core::mem::take(&mut self.links);
@@ -2130,6 +2214,9 @@ impl Parser {
             if let Some(arrow) = self.try_parse_arrow()? {
                 last = arrow;
                 break;
+            }
+            if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+                self.yield_at = self.pos;
             }
             last = self.parse_binary(1)?;
             peak = peak.max(self.links);
@@ -2456,7 +2543,8 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::New) => self.parse_new(),
             TokenKind::Keyword(Keyword::Yield) => {
-                if !self.generator {
+                // `yield` is a whole assignment expression, never an operand.
+                if !self.generator || self.yield_at != self.pos {
                     return Err(self.error("`yield` is reserved here"));
                 }
                 self.bump();
@@ -2481,21 +2569,33 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::Import) => {
                 self.bump();
+                // `import.source(…)` and `import.defer(…)`, the latter with
+                // nothing deferred: it is `import(…)`.
+                let mut source = false;
                 if self.eat_punct(Punct::Dot) {
-                    if !self.at_ident("meta") {
+                    if self.at_ident("meta") {
+                        self.bump();
+                        return Ok(Expr::Ident(String::from("@@meta")));
+                    }
+                    source = self.at_ident("source");
+                    if !source && !self.at_ident("defer") {
                         return Err(self.error("expected `import.meta`"));
                     }
                     self.bump();
-                    return Ok(Expr::Ident(String::from("@@meta")));
                 }
                 self.expect_punct(Punct::LParen)?;
                 let mut args = alloc::vec![self.allowing_in(Self::parse_assignment)?];
-                if self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
+                if !source && self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
                     // The options object; the loader checks its `with`.
                     args.push(self.allowing_in(Self::parse_assignment)?);
                     self.eat_punct(Punct::Comma);
                 }
                 self.expect_punct(Punct::RParen)?;
+                if source {
+                    // A third argument, which `import()` cannot pass.
+                    args.truncate(1);
+                    args.extend([Expr::Ident(String::from("undefined")), Expr::Bool(true)]);
+                }
                 Ok(call("@@import", args))
             }
             TokenKind::Keyword(k) => {
@@ -2521,7 +2621,8 @@ impl Parser {
         self.descend()?;
         self.bump();
         if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
-            && matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+            && (matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+                || !matches!(&self.at(2).kind, TokenKind::Ident(n) if n == "meta"))
         {
             return Err(self.error("`import()` cannot be constructed"));
         }
