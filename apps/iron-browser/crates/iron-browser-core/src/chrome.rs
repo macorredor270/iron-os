@@ -6,6 +6,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use iron_css::{Length, ObjectFit};
+use iron_image::Image;
 use iron_layout::{Color, Rect};
 use iron_paint::DisplayItem;
 
@@ -99,6 +100,15 @@ pub struct Bar<'a> {
     pub selected: bool,
     /// The bookmark and menu buttons, and whether the page is bookmarked.
     pub star: Option<bool>,
+    pub loading: bool,
+}
+
+/// What a tab of the strip shows.
+pub struct Label<'a> {
+    pub title: &'a str,
+    pub url: &'a str,
+    pub icon: Option<Rc<Image>>,
+    pub loading: bool,
 }
 
 /// The box of each button, with what the pointer is over there.
@@ -253,7 +263,12 @@ pub fn chrome_items(bar_width: i32, bar: &Bar<'_>) -> Vec<DisplayItem> {
         line(0, CHROME_HEIGHT, t.surface),
         line(CHROME_HEIGHT - 1, 1, t.edge),
     ]);
-    for ((hover, rect), path) in BUTTONS.into_iter().zip([BACK, FORWARD, RELOAD, HOME]) {
+    for ((hover, rect), path) in BUTTONS.into_iter().zip([
+        BACK,
+        FORWARD,
+        if bar.loading { CROSS } else { RELOAD },
+        HOME,
+    ]) {
         let enabled = match hover {
             Hover::Back => bar.can_go_back,
             Hover::Forward => bar.can_go_forward,
@@ -267,6 +282,18 @@ pub fn chrome_items(bar_width: i32, bar: &Bar<'_>) -> Vec<DisplayItem> {
         items.extend(icon(path, rect.x + inset, rect.y + inset, color));
     }
 
+    if bar.loading {
+        // shortcut: a still line; a moving one needs a clock in the front ends.
+        items.push(fill(
+            Rect {
+                x: 0,
+                y: CHROME_HEIGHT - 2,
+                w: bar_width * 3 / 5,
+                h: 2,
+            },
+            ACCENT,
+        ));
+    }
     let field = match bar.star {
         Some(marked) => {
             for ((hover, rect), path) in tool_rects(bar_width).into_iter().zip([STAR, MORE]) {
@@ -285,11 +312,11 @@ pub fn chrome_items(bar_width: i32, bar: &Bar<'_>) -> Vec<DisplayItem> {
         return items;
     }
     let (inside, border, ring) = match (bar.typing, bar.hover) {
-        (true, _) => (t.surface, 2, ACCENT),
+        (true, _) => (t.field, 1, ACCENT),
         (_, Hover::Address) => (t.hover, 1, t.edge),
         _ => (t.field, 1, t.edge),
     };
-    items.push(round(field, 8, inside, border, ring));
+    items.push(round(field, BUTTON / 2, inside, border, ring));
 
     let (scheme, rest) = bar.address.split_once("://").unwrap_or(("", bar.address));
     let web = !bar.typing && matches!(scheme, "http" | "https");
@@ -300,9 +327,9 @@ pub fn chrome_items(bar_width: i32, bar: &Bar<'_>) -> Vec<DisplayItem> {
         _ => (SEARCH, t.muted),
     };
     let at = field.y + (BUTTON - ICON) / 2;
-    items.extend(icon(path, field.x + 11, at, color));
+    items.extend(icon(path, field.x + 13, at, color));
 
-    let x = field.x + 38;
+    let x = field.x + 40;
     let room = field.x + field.w - 16 - x;
     let mut caret = x;
     if bar.address.is_empty() || (!bar.typing && bar.address == crate::browser::HOME) {
@@ -376,7 +403,7 @@ fn tab_slots(width: i32, count: usize, active: usize) -> (i32, usize, usize) {
 /// The tab strip of `tabs`, each with its title and address.
 pub fn tab_strip(
     width: i32,
-    tabs: &[(&str, &str)],
+    tabs: &[Label<'_>],
     active: usize,
     hover: Hover,
     light: bool,
@@ -410,7 +437,7 @@ pub fn tab_strip(
         button(&mut items, zones, Hover::PrevTab, square(x), BACK);
         x += BUTTON;
     }
-    for (i, (title, url)) in tabs.iter().enumerate().skip(first).take(fit_count) {
+    for (i, tab) in tabs.iter().enumerate().skip(first).take(fit_count) {
         let rect = Rect {
             x,
             y: 4,
@@ -418,26 +445,34 @@ pub fn tab_strip(
             h: TABS_HEIGHT - 4,
         };
         let on = i == active;
-        if on || matches!(hover, Hover::Tab(n) | Hover::Close(n) if n == i) {
-            let color = if on { t.surface } else { t.hover };
-            let mut shape = round(rect, 8, color, 0, color);
+        let lit =
+            |n: usize| n == active || matches!(hover, Hover::Tab(m) | Hover::Close(m) if m == n);
+        if on {
+            // One shape with the bar below.
+            let mut shape = round(rect, 10, t.surface, 0, t.surface);
             if let DisplayItem::RoundRect { radius, .. } = &mut shape {
-                *radius = [8, 8, 0, 0];
+                *radius = [10, 10, 0, 0];
             }
             items.push(shape);
-        }
-        if on {
-            let mark = Rect {
-                x: rect.x + 8,
-                y: rect.y,
-                w: rect.w - 16,
-                h: 2,
+        } else if lit(i) {
+            let pill = Rect {
+                h: rect.h - 4,
+                ..rect
             };
-            items.push(fill(mark, ACCENT));
+            items.push(round(pill, 8, t.hover, 0, t.hover));
+        } else if i + 1 < tabs.len() && !lit(i + 1) {
+            let split = Rect {
+                x: rect.x + rect.w + 1,
+                y: rect.y + 8,
+                w: 1,
+                h: rect.h - 16,
+            };
+            items.push(fill(split, t.edge));
         }
         zones.push((Hover::Tab(i), rect));
+        let (title, url) = (tab.title, tab.url);
         // The first letter of the site stands for its picture.
-        let site = url.split_once("://").map_or(*url, |(_, rest)| rest);
+        let site = url.split_once("://").map_or(url, |(_, rest)| rest);
         let site = site.strip_prefix("www.").unwrap_or(site);
         let dot = Rect {
             x: rect.x + 8,
@@ -445,7 +480,17 @@ pub fn tab_strip(
             w: 16,
             h: 16,
         };
-        if url.starts_with("iron:") {
+        if tab.loading {
+            let none = Color { a: 0, ..ACCENT };
+            items.push(round(dot, 8, none, 2, ACCENT));
+        } else if let Some(image) = &tab.icon {
+            items.push(DisplayItem::Image {
+                rect: dot,
+                image: image.clone(),
+                fit: ObjectFit::Fill,
+                position: [Length::Percent(50_000); 2],
+            });
+        } else if url.starts_with("iron:") {
             items.extend(icon(BOLT, dot.x - 1, dot.y - 1, ACCENT));
         } else {
             items.push(round(dot, 4, t.press, 0, t.press));
@@ -459,7 +504,11 @@ pub fn tab_strip(
         }
         let closable = on || each >= 148;
         let room = rect.w - 32 - if closable { ROW - 4 } else { 8 };
-        let name = if title.is_empty() { site } else { title };
+        let name = if title.is_empty() || tab.loading {
+            site
+        } else {
+            title
+        };
         let color = if on { t.text } else { t.muted };
         items.push(label(
             rect.x + 32,

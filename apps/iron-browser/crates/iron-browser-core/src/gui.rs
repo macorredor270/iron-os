@@ -9,12 +9,13 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use iron_dom::NodeId;
 use iron_layout::{Color, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem};
 
 use crate::View;
-use crate::browser::{Browser, HOME, Key, Loader, classify_input};
+use crate::browser::{Browser, HOME, Key, Loader, Tick, classify_input};
 use crate::chrome::{self, Bar, CHROME_HEIGHT, TABS_HEIGHT, Zones, chrome_items};
 use crate::tabs::{SharedPlaces, Shortcut, Tab};
 
@@ -101,6 +102,8 @@ enum Drag {
 
 const MENU_WIDTH: i32 = 304;
 const ZOOMS: [i32; 10] = [50, 67, 80, 90, 100, 110, 125, 150, 175, 200];
+/// Tab ids are unique across windows, which may share a loader.
+static TABS: AtomicU32 = AtomicU32::new(0);
 /// The tab strip and the bar.
 const TOP: i32 = TABS_HEIGHT + CHROME_HEIGHT;
 
@@ -109,7 +112,6 @@ pub struct Gui {
     pub browser: Browser,
     tabs: Vec<Tab>,
     active: usize,
-    last_id: u32,
     /// Page zoom of the active tab, per cent.
     zoom: i32,
     menu: Option<Popup>,
@@ -189,17 +191,18 @@ impl Gui {
         };
         let mut browser = Browser::with_places((cols, rows), view, start, loader, true, places);
         browser.tabbed = true;
+        browser.tab = TABS.fetch_add(1, Ordering::Relaxed);
+        let id = browser.tab;
         let first = Tab {
             browser: None,
             scroll: 0,
             zoom,
-            id: 0,
+            id,
         };
         let mut gui = Gui {
             browser,
             tabs: Vec::from([first]),
             active: 0,
-            last_id: 0,
             zoom,
             menu: None,
             find: None,
@@ -457,19 +460,29 @@ impl Gui {
         let places = self.browser.places.borrow();
         let light = places.light();
         let mut zones = Zones::new();
-        let names: Vec<(&str, &str)> = self
+        let names: Vec<chrome::Label<'_>> = self
             .tabs
             .iter()
             .map(|tab| {
                 let b = tab.browser.as_deref().unwrap_or(&self.browser);
-                (b.page.title.as_str(), b.url.as_str())
+                let url = b.loading().unwrap_or(&b.url);
+                let site = crate::browser::origin(url);
+                chrome::Label {
+                    title: &b.page.title,
+                    url,
+                    icon: site.and_then(|site| places.icon_of(&site)?.clone()),
+                    loading: b.loading().is_some(),
+                }
             })
             .collect();
         let mut items = chrome::tab_strip(width, &names, self.active, hover, light, &mut zones);
         let url = &self.browser.url;
         let typing = self.browser.input.is_some();
         let bar = Bar {
-            address: self.browser.input.as_ref().unwrap_or(url),
+            address: match &self.browser.input {
+                Some(typed) => typed,
+                None => self.browser.loading().unwrap_or(url),
+            },
             typing,
             can_go_back: self.browser.can_go_back(),
             can_go_forward: self.browser.can_go_forward(),
@@ -477,6 +490,7 @@ impl Gui {
             light,
             selected: typing && self.select_all,
             star: Some(places.is_marked(url)),
+            loading: self.browser.loading().is_some(),
         };
         for mut item in chrome_items(width, &bar) {
             item.translate(0, TABS_HEIGHT);
@@ -579,15 +593,15 @@ impl Gui {
         self.park(loader);
         loader.scope(self.tabs[i].id);
         self.swap(i);
-        loader.top_level(&self.browser.url);
+        loader.top_level(self.browser.top_url());
     }
 
     /// Opens `address` in a new tab next to the active one.
     fn open_tab(&mut self, address: &str, front: bool, loader: &mut dyn Loader) {
         let from = self.active;
         self.park(loader);
-        self.last_id += 1;
-        loader.scope(self.last_id);
+        let id = TABS.fetch_add(1, Ordering::Relaxed);
+        loader.scope(id);
         let view = View {
             width: self.width,
             height: view_height(self.height),
@@ -598,11 +612,12 @@ impl Gui {
         let zoom = places.borrow().settings.zoom;
         let mut browser = Browser::with_places(size, view, address, loader, true, places);
         browser.tabbed = true;
+        browser.tab = id;
         let tab = Tab {
             browser: Some(Box::new(browser)),
             scroll: 0,
             zoom,
-            id: self.last_id,
+            id,
         };
         self.tabs.insert(from + 1, tab);
         self.swap(from + 1);
@@ -897,6 +912,9 @@ impl Gui {
                 match what {
                     Hover::Back => self.browser.back(loader),
                     Hover::Forward => self.browser.forward(loader),
+                    Hover::Reload if self.browser.loading().is_some() => {
+                        self.browser.stop(loader);
+                    }
                     Hover::Reload => self.browser.reload(loader),
                     _ => self.go_home(loader),
                 }
@@ -1056,7 +1074,9 @@ impl Gui {
         }
         let page = self.view_height() - 40;
         match key {
-            Key::Char('q') | Key::Interrupt => return false,
+            Key::Interrupt => return false,
+            // Too easy a way to lose several tabs.
+            Key::Char('q') if self.tabs.len() == 1 => return false,
             Key::Down | Key::Char('j') => self.scroll_by(40),
             Key::Up | Key::Char('k') => self.scroll_by(-40),
             Key::PageDown | Key::Char(' ') => self.scroll_by(page),
@@ -1075,10 +1095,37 @@ impl Gui {
                     self.follow(node, &href, loader);
                 }
             }
-            Key::Escape => (self.focus, self.info) = (None, false),
+            Key::Escape => {
+                self.browser.stop(loader);
+                (self.focus, self.info) = (None, false);
+            }
             _ => {}
         }
         true
+    }
+
+    /// [`Browser::tick`] for the active tab, and for those out of sight that
+    /// are loading or running scripts.
+    pub fn tick(&mut self, loader: &mut dyn Loader) -> Tick {
+        let mut tick = Tick::default();
+        let sooner = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+        for tab in &mut self.tabs {
+            let Some(browser) = tab.browser.as_deref_mut().filter(|b| b.busy()) else {
+                continue;
+            };
+            loader.scope(tab.id);
+            loader.top_level(browser.top_url());
+            let waiting = browser.loading().is_some();
+            let other = browser.tick(loader);
+            tick.redrawn |= waiting && browser.loading().is_none();
+            tick.next = sooner(tick.next, other.next);
+        }
+        loader.scope(self.tabs[self.active].id);
+        loader.top_level(self.browser.top_url());
+        let own = self.browser.tick(loader);
+        tick.redrawn |= own.redrawn;
+        tick.next = sooner(tick.next, own.next);
+        tick
     }
 
     /// Handles one event. Returns `false` when the user quits.
@@ -1595,8 +1642,8 @@ mod tests {
     #[test]
     fn the_start_page_link_is_where_the_qemu_test_clicks() {
         let mut gui = Gui::new(1024, 768, "iron://inicio", &mut Pages);
-        gui.handle(Event::Click(515, 532), &mut Pages);
-        assert_eq!(gui.browser.url, "iron://demo");
+        gui.handle(Event::Click(846, 354), &mut Pages);
+        assert_eq!(gui.browser.url, "iron://ajustes");
     }
 
     #[test]
@@ -1708,5 +1755,85 @@ mod tests {
         gui.browser.follow("iron://ajustes?theme=light", &mut Evil);
         assert!(gui.browser.places.borrow().light());
         assert_eq!(gui.browser.url, crate::settings::PAGE);
+    }
+
+    #[test]
+    fn a_load_waits_without_blocking_and_can_be_stopped() {
+        #[derive(Default)]
+        struct Slow {
+            ready: bool,
+        }
+        impl Loader for Slow {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(b"<title>Antes</title>".to_vec())
+            }
+            fn start_fetch(&mut self, _: u32, _: &str) -> Option<Result<Fetched, String>> {
+                None
+            }
+            fn poll_fetch(&mut self, _: u32) -> Option<Result<Fetched, String>> {
+                self.ready.then(|| Err(String::from("fallo")))
+            }
+        }
+        let mut slow = Slow::default();
+        let mut gui = Gui::new(640, 400, "/a.html", &mut slow);
+        gui.visit("https://a.test/", &mut slow);
+        assert_eq!(gui.browser.loading(), Some("https://a.test/"));
+        assert!(gui.browser.url.ends_with("/a.html"));
+        gui.handle(Event::Key(Key::Escape), &mut slow);
+        assert!(gui.browser.loading().is_none() && !gui.browser.can_go_back());
+        gui.visit("https://a.test/", &mut slow);
+        assert!(!gui.tick(&mut slow).redrawn);
+        slow.ready = true;
+        assert!(gui.tick(&mut slow).redrawn);
+        assert_eq!(gui.browser.url, "https://a.test/");
+        gui.handle(Event::Shortcut(Shortcut::Back), &mut slow);
+        assert_eq!(gui.browser.page.title, "Antes");
+    }
+
+    #[test]
+    fn a_site_picture_is_fetched_once_also_from_an_ico() {
+        const PNG: &[u8] = include_bytes!("../../iron-image/fixtures/rgb.png");
+        struct Site(usize);
+        impl Loader for Site {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn fetch(
+                &mut self,
+                url: &str,
+                _: Option<&crate::browser::Post>,
+            ) -> Result<Fetched, String> {
+                // An icon file with one PNG in it.
+                let mut body = if url.ends_with("/favicon.ico") {
+                    self.0 += 1;
+                    let mut ico = Vec::from([0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0]);
+                    ico.extend((PNG.len() as u32).to_le_bytes());
+                    ico.extend(22u32.to_le_bytes());
+                    ico
+                } else {
+                    Vec::new()
+                };
+                body.extend_from_slice(if body.is_empty() { b"<p>x</p>" } else { PNG });
+                Ok(Fetched {
+                    url: String::from(url),
+                    status: 200,
+                    content_type: String::from("text/html"),
+                    body,
+                    security: String::from("TLS"),
+                    headers: Default::default(),
+                })
+            }
+        }
+        let mut site = Site(0);
+        let mut gui = Gui::new(640, 400, "https://a.test/", &mut site);
+        assert!(gui.tick(&mut site).redrawn);
+        gui.tick(&mut site);
+        assert_eq!(site.0, 1);
+        let places = gui.browser.places.borrow();
+        assert!(
+            places
+                .icon_of("https://a.test")
+                .is_some_and(Option::is_some)
+        );
     }
 }

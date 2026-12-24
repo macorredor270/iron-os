@@ -655,7 +655,7 @@ pub fn cascade_cached(
 }
 
 /// [`cascade_cached`] that takes from `previous`, an earlier document and its
-/// styles under the same sheets, environment and sizes, what did not change.
+/// styles under the same sheets and environment, what did not change.
 pub fn cascade_after(
     doc: &Document,
     user_agent: &Stylesheet,

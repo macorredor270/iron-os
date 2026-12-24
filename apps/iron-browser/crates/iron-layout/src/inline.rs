@@ -380,6 +380,32 @@ impl<'a> LineBuilder<'a> {
         self.x += w;
     }
 
+    /// A word in `small-caps`: its lower case letters as smaller capitals,
+    /// never broken between the two sizes.
+    // shortcut: the line breaks by the first run's width; synthesized from
+    // the capitals, not the font's own small ones.
+    fn push_small_caps(&mut self, word: &str, style: &TextStyle) {
+        let mut small = style.clone();
+        small.px = (style.px * 4 / 5).max(1);
+        let mut rest = word;
+        let mut first = true;
+        while let Some(c) = rest.chars().next() {
+            let lower = c.is_lowercase();
+            let end = rest.find(|c: char| c.is_lowercase() != lower);
+            let (run, tail) = rest.split_at(end.unwrap_or(rest.len()));
+            let text = run.to_uppercase();
+            let ts = if lower { &small } else { style };
+            if first {
+                self.push_breakable(&text, ts);
+                self.joined = true;
+            } else {
+                self.unbroken(false, |line| line.push_word(&text, ts));
+            }
+            (first, rest) = (false, tail);
+        }
+        self.joined = false;
+    }
+
     /// Puts what fits of a word that has soft hyphens, ending those lines
     /// with a hyphen, and returns what is left for the next one.
     fn hyphenate<'w>(&mut self, mut word: &'w str, style: &TextStyle) -> &'w str {
@@ -572,7 +598,10 @@ impl<'a> LineBuilder<'a> {
                     let rest = self.hyphenate(part, ts);
                     let part: String = rest.chars().filter_map(shown).collect();
                     if !part.is_empty() {
-                        self.push_breakable(&part, ts);
+                        match ts.extras.small_caps {
+                            true => self.push_small_caps(&part, ts),
+                            false => self.push_breakable(&part, ts),
+                        }
                         self.joined = false;
                     }
                 }
@@ -653,7 +682,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         bold: style.bold,
         underline: style.underline,
         strike: style.strike,
-        extras: style.text_extras,
+        extras: style.text_extras.clone(),
         object_fit: style.object_fit,
         object_position: style.object_position,
         background: paint.background,

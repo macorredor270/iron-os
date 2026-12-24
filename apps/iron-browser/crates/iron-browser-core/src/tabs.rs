@@ -6,6 +6,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use iron_image::Image;
 
 use crate::browser::Browser;
 
@@ -66,11 +67,24 @@ pub struct Places {
     pub marks: Vec<(String, String)>,
     pub closed: Vec<String>,
     pub settings: Settings,
+    /// The picture of each site, `None` where there is none to show.
+    icons: Vec<(String, Option<Rc<Image>>)>,
 }
 
 pub type SharedPlaces = Rc<RefCell<Places>>;
 
 impl Places {
+    pub fn icon_of(&self, site: &str) -> Option<&Option<Rc<Image>>> {
+        self.icons.iter().find(|i| i.0 == site).map(|i| &i.1)
+    }
+
+    pub fn keep_icon(&mut self, site: String, image: Option<Rc<Image>>) {
+        if self.icons.len() == 64 {
+            self.icons.remove(0);
+        }
+        self.icons.push((site, image));
+    }
+
     pub fn light(&self) -> bool {
         self.settings.theme == Theme::Light
     }

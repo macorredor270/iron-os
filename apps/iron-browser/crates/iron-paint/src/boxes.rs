@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use iron_layout::{
     BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, Display, Face, Layers,
     Layout, LayoutBox, Length, LineStyle, ListStyle, Marker, ObjectFit, Position, Rect,
-    TextFragment,
+    TextFragment, column_boxes,
 };
 
 use crate::{Backgrounds, DisplayItem, Images, no_images};
@@ -63,22 +63,33 @@ impl Painter<'_> {
             // The inline-block paints itself as a child box.
             return;
         }
-        let extras = f.style.extras;
-        if let Some((dx, dy, color)) = extras.shadow {
-            list.push(DisplayItem::Text {
-                x: f.rect.x + dx,
-                y: text.y + dy,
-                text: f.text.clone(),
-                color,
-                scale: f.style.scale,
-                bold: f.style.bold,
-                px: match f.style.face {
-                    Face::Mono => 0,
-                    Face::Sans => f.style.px.max(1),
-                },
-                font: f.style.font.clone(),
-                spacing: f.style.spacing,
-            });
+        let extras = &f.style.extras;
+        let shadows = extras.shadows.as_deref().unwrap_or_default();
+        // The first shadow is the topmost, so it is painted last.
+        for shadow in shadows.iter().rev() {
+            // A blur is a few faint copies around the offset: nine at most.
+            let r = (shadow.blur / 2).min(MAX_SPREAD);
+            let around: &[(i32, i32)] = if r == 0 { &[(0, 0)] } else { &AROUND };
+            let mut color = shadow.color;
+            if r > 0 {
+                color.a = (u16::from(color.a) / 5) as u8;
+            }
+            for &(across, down) in around {
+                list.push(DisplayItem::Text {
+                    x: f.rect.x + shadow.x + across * r,
+                    y: text.y + shadow.y + down * r,
+                    text: f.text.clone(),
+                    color,
+                    scale: f.style.scale,
+                    bold: f.style.bold,
+                    px: match f.style.face {
+                        Face::Mono => 0,
+                        Face::Sans => f.style.px.max(1),
+                    },
+                    font: f.style.font.clone(),
+                    spacing: f.style.spacing,
+                });
+            }
         }
         list.push(DisplayItem::Text {
             x: f.rect.x,
@@ -217,6 +228,7 @@ impl Painter<'_> {
         }
         if b.style.visible {
             self.content(list, b);
+            column_rules(list, b);
         }
         let clip = push_clip(list, b);
         if floats_within(b) {
@@ -801,6 +813,28 @@ fn push_ring(
     }
 }
 
+/// The `column-rule` in the middle of each gap between columns.
+fn column_rules(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+    let rule = b.style.column_rule;
+    let wide = rule.used_width();
+    if wide == 0 {
+        return;
+    }
+    let area = b.content;
+    let Some((count, column, gap)) = column_boxes(&b.style, area.w) else {
+        return;
+    };
+    let color = rule.color.unwrap_or(b.style.color);
+    for i in 1..count.min(64) {
+        let side = Rect {
+            x: area.x + i * (column + gap) - (gap + wide) / 2,
+            w: wide,
+            ..area
+        };
+        push_side(list, side, color, rule.dash, false);
+    }
+}
+
 /// Starts the clip of `overflow`, if `b` has one.
 fn push_clip(list: &mut Vec<DisplayItem>, b: &LayoutBox) -> bool {
     let (across, down) = (b.style.clips_x, b.style.clips);
@@ -832,6 +866,20 @@ fn push_clip(list: &mut Vec<DisplayItem>, b: &LayoutBox) -> bool {
     });
     true
 }
+
+/// The farthest a blurred text shadow spreads its copies.
+const MAX_SPREAD: i32 = 6;
+const AROUND: [(i32, i32); 9] = [
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (-1, 0),
+    (0, 0),
+    (1, 0),
+    (-1, 1),
+    (0, 1),
+    (1, 1),
+];
 
 /// Most dots or dashes one line decoration takes.
 const MAX_PIECES: usize = 2048;
