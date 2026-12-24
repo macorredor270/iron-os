@@ -50,8 +50,8 @@ pub(crate) struct Host {
     lines: Option<((u64, i32, i32), Option<LayoutBox>)>,
     /// The fonts loaded for the page.
     fonts: Rc<iron_font::FontBook>,
-    /// The page's sheets, parsed, with the text they came from.
-    sheets: Option<(String, [Stylesheet; 2])>,
+    /// The browser's sheet, the page's and what the cascade keeps of both.
+    sheets: Option<(Stylesheet, iron_css::PageSheets, iron_css::RuleCache)>,
     /// Sizes of the boxes that `@container` asks for, in the last layout.
     containers: BTreeMap<usize, (i32, i32)>,
     /// Pictures of the canvases that have a context, by node.
@@ -1616,12 +1616,14 @@ fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, Style
     crate::forms::present_widgets(&mut dom, &forms, &|_| true, None);
     flatten_shadows(&mut dom);
     let css = iron_css::collect_author_css(&dom);
-    if host.sheets.as_ref().is_none_or(|(text, _)| *text != css) {
-        let sheets = [iron_css::USER_AGENT_CSS, &css].map(iron_css::parse_stylesheet);
-        host.sheets = Some((css, sheets));
+    let (agent, author, cache) = host.sheets.get_or_insert_with(|| {
+        let agent = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        (agent, Default::default(), Default::default())
+    });
+    if author.update(&css) {
+        *cache = Default::default();
     }
-    let (_, [agent, author]) = host.sheets.as_ref()?;
-    let author = core::slice::from_ref(author);
+    let author = author.sheets();
     let env = iron_css::Environment {
         width: host.view.width,
         height: host.view.height,
@@ -1629,8 +1631,8 @@ fn make_styles(host: &mut Host, only: Option<NodeId>) -> Option<(Document, Style
     };
     let sizes = &host.containers;
     let styles = match only {
-        Some(id) => iron_css::cascade_of(&dom, agent, author, &env, sizes, id),
-        None => iron_css::cascade_sized(&dom, agent, author, &env, sizes),
+        Some(id) => iron_css::cascade_of(&dom, agent, author, &env, sizes, id, cache),
+        None => iron_css::cascade_cached(&dom, agent, author, &env, sizes, cache),
     };
     Some((dom, styles))
 }
@@ -1644,13 +1646,12 @@ fn lay_out(host: &mut Host) -> Option<()> {
     // `width` and `height` measures nothing.
     let images = &iron_layout::no_images;
     let layout = if geometry.styles.uses_containers() {
-        let (_, [agent, author]) = host.sheets.as_ref()?;
-        let author = core::slice::from_ref(author);
+        let (agent, author, _) = host.sheets.as_ref()?;
         let made = core::mem::take(&mut geometry.styles);
         let (styles, layout) = crate::lay_out(
             dom,
             agent,
-            author,
+            author.sheets(),
             (width, height),
             images,
             &host.fonts,

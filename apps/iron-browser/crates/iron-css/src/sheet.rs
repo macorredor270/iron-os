@@ -1,5 +1,6 @@
 //! Style sheets: rules, nesting, conditional groups, layers and `@property`.
 
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -233,29 +234,104 @@ struct Scope {
 
 /// Parses a stylesheet. Oversized input is truncated to [`MAX_SHEET`].
 pub fn parse_stylesheet(text: &str) -> Stylesheet {
-    let mut cut = text.len().min(MAX_SHEET);
-    while !text.is_char_boundary(cut) {
-        cut -= 1;
+    let mut parser = Parser::new();
+    for part in cut(text).split(SHEET_END) {
+        parser.part(part);
     }
-    let mut parser = Parser {
-        sheet: Stylesheet::default(),
-        layers: alloc::vec![Layer {
-            name: String::new(),
-            parent: 0,
-        }],
-        trees: Rc::default(),
-    };
-    for sheet in text[..cut].split(SHEET_END) {
+    let ranks = parser.ranks();
+    parser.sheet.rank(&ranks);
+    parser.sheet
+}
+
+/// `text` without what goes over [`MAX_SHEET`].
+fn cut(text: &str) -> &str {
+    let mut end = text.len().min(MAX_SHEET);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The author sheets of a page, each one parsed only when it is new.
+#[derive(Default)]
+pub struct PageSheets {
+    parts: Vec<String>,
+    sheets: Vec<Stylesheet>,
+}
+
+impl PageSheets {
+    /// Takes the text of [`crate::collect_author_css`]; whether it changed.
+    pub fn update(&mut self, css: &str) -> bool {
+        let css = cut(css);
+        if self
+            .parts
+            .iter()
+            .map(String::as_str)
+            .eq(css.split(SHEET_END))
+        {
+            return false;
+        }
+        let parts = core::mem::take(&mut self.parts);
+        let sheets = core::mem::take(&mut self.sheets);
+        let mut old: BTreeMap<String, Stylesheet> = parts.into_iter().zip(sheets).collect();
+        // The order of a layer depends on every sheet that names one.
+        let mut layers = Parser::new();
+        let mut layered = Vec::new();
+        for part in css.split(SHEET_END) {
+            let named = |w: &[u8]| w.eq_ignore_ascii_case(b"@layer");
+            self.sheets.push(if part.as_bytes().windows(6).any(named) {
+                layered.push(self.sheets.len());
+                layers.part(part);
+                core::mem::take(&mut layers.sheet)
+            } else {
+                old.remove(part).unwrap_or_else(|| parse_stylesheet(part))
+            });
+            self.parts.push(String::from(part));
+        }
+        let ranks = layers.ranks();
+        for at in layered {
+            self.sheets[at].rank(&ranks);
+        }
+        true
+    }
+
+    pub fn sheets(&self) -> &[Stylesheet] {
+        &self.sheets
+    }
+}
+
+impl Stylesheet {
+    /// Changes the number of each rule's layer for its order.
+    fn rank(&mut self, ranks: &[u32]) {
+        for rule in &mut self.rules {
+            rule.layer = ranks[rule.layer as usize];
+        }
+    }
+}
+
+impl Parser {
+    fn new() -> Self {
+        Parser {
+            sheet: Stylesheet::default(),
+            layers: alloc::vec![Layer {
+                name: String::new(),
+                parent: 0,
+            }],
+            trees: Rc::default(),
+        }
+    }
+
+    /// Adds the rules of one sheet.
+    fn part(&mut self, sheet: &str) {
         let (trees, sheet) = sheet
             .strip_prefix(SHEET_TREES)
             .and_then(|rest| rest.split_once(SHEET_TREES))
             .unwrap_or(("", sheet));
         let mut trees: Vec<u32> = trees.split(',').filter_map(|t| t.parse().ok()).collect();
         trees.sort_unstable();
-        parser.trees = trees.into();
-        let sheet = strip_comments(sheet);
-        parser.block(
-            &sheet,
+        self.trees = trees.into();
+        self.block(
+            &strip_comments(sheet),
             &Scope {
                 parents: None,
                 conditions: Rc::default(),
@@ -264,14 +340,7 @@ pub fn parse_stylesheet(text: &str) -> Stylesheet {
             },
         );
     }
-    let ranks = parser.ranks();
-    for rule in &mut parser.sheet.rules {
-        rule.layer = ranks[rule.layer as usize];
-    }
-    parser.sheet
-}
 
-impl Parser {
     /// The layer `a.b.c` below `parent`; an empty name makes a new one.
     fn layer(&mut self, parent: usize, name: &str) -> usize {
         let mut at = parent;

@@ -701,11 +701,12 @@ fn one_element_is_styled_like_the_whole_page() {
     };
     let sizes = alloc::collections::BTreeMap::new();
     let all = crate::cascade_sized(&d, &ua, &sheets, &env, &sizes);
-    let one = crate::cascade_of(&d, &ua, &sheets, &env, &sizes, ids[2]);
+    let cache = &mut crate::RuleCache::default();
+    let one = crate::cascade_of(&d, &ua, &sheets, &env, &sizes, ids[2], cache);
     assert_eq!(all.get(ids[2]), one.get(ids[2]));
     assert_eq!(one.get(ids[2]).unwrap().color.r, 0x12);
     assert_eq!(one.get(ids[2]).unwrap().margin[0], Length::Px(3));
-    let none = crate::cascade_of(&d, &ua, &sheets, &env, &sizes, inside);
+    let none = crate::cascade_of(&d, &ua, &sheets, &env, &sizes, inside, cache);
     assert!(none.get(inside).is_none());
 }
 
@@ -744,4 +745,28 @@ fn controls_alike_do_not_share_their_accent() {
     assert_eq!(accent(boxes[0]), Some(Color::rgb(1, 2, 3)));
     assert_eq!(accent(boxes[1]), None);
     assert_eq!(accent(boxes[2]), Some(Color::rgb(4, 5, 6)));
+}
+
+#[test]
+fn page_sheets_match_a_parse_from_scratch() {
+    let first = "p{color:red}\u{1}@layer b{p{margin:1px}}\u{1}";
+    // A sheet that puts another layer first, and one more at the end.
+    let second = "@layer a,b;@layer a{p{margin:2px}}\u{1}p{color:red}\u{1}\
+                  @layer b{p{margin:1px}}\u{1}p{top:0}\u{1}";
+    let mut page = crate::PageSheets::default();
+    for css in [first, second, first] {
+        assert!(page.update(css));
+        assert!(!page.update(css));
+        let kept = page.sheets().iter().flat_map(|s| &s.rules);
+        let whole = parse_stylesheet(css);
+        assert!(
+            kept.clone()
+                .map(|r| r.layer)
+                .eq(whole.rules.iter().map(|r| r.layer))
+        );
+        assert!(
+            kept.map(|r| r.declarations.len())
+                .eq(whole.rules.iter().map(|r| r.declarations.len()))
+        );
+    }
 }

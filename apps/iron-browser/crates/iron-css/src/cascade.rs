@@ -291,66 +291,89 @@ fn keys<'a>(compound: &'a Compound, out: &mut Vec<Key<'a>>) -> bool {
 
 /// Rules that apply to the page, bucketed by what their rightmost compound
 /// requires, so that a node only tries the selectors it could match.
-struct RuleIndex<'a> {
+struct RuleIndex<'a, 'c> {
     /// In cascade order: the position is the rule's order.
     rules: Vec<(Level, &'a Rule)>,
-    /// Rules and the position of each selector in them.
-    buckets: BTreeMap<Key<'a>, Vec<(u32, u32)>>,
+    buckets: &'c Buckets,
+}
+
+/// Rules and the position of each selector in them, by what it requires.
+#[derive(Default)]
+struct Buckets {
+    keyed: [BTreeMap<String, Vec<(u32, u32)>>; 5],
     anything: Vec<(u32, u32)>,
 }
 
-impl<'a> RuleIndex<'a> {
-    fn new(sheets: impl Iterator<Item = (Level, &'a Stylesheet)>, env: &Environment) -> Self {
-        let mut index = RuleIndex {
-            rules: Vec::new(),
-            buckets: BTreeMap::new(),
-            anything: Vec::new(),
-        };
+/// The buckets of the last cascade, kept while the sheets stay: filling them
+/// is most of the work of a cascade over a small change.
+#[derive(Default)]
+pub struct RuleCache(Option<(i32, i32, bool, Buckets)>);
+
+impl Buckets {
+    fn new(rules: &[(Level, &Rule)]) -> Self {
+        let mut index = Buckets::default();
         let mut found = Vec::new();
-        for (level, sheet) in sheets {
-            for rule in &sheet.rules {
-                // `@container` is asked for each element.
-                let applies = rule
-                    .conditions
-                    .iter()
-                    .all(|c| c.needs_container() || c.eval(env, &|_, _| None) == Some(true));
-                if !applies {
-                    continue;
-                }
-                let at = index.rules.len() as u32;
-                index.rules.push((level, rule));
-                for (i, selector) in rule.selectors.iter().enumerate() {
-                    let entry = (at, i as u32);
-                    found.clear();
-                    let keyed = selector
-                        .parts
-                        .first()
-                        .is_some_and(|(_, c)| keys(c, &mut found));
-                    if keyed {
-                        for key in &found {
-                            index.buckets.entry(*key).or_default().push(entry);
+        for (at, (_, rule)) in rules.iter().enumerate() {
+            for (i, selector) in rule.selectors.iter().enumerate() {
+                let entry = (at as u32, i as u32);
+                found.clear();
+                let keyed = selector
+                    .parts
+                    .first()
+                    .is_some_and(|(_, c)| keys(c, &mut found));
+                if keyed {
+                    for &(kind, name) in &found {
+                        let map = &mut index.keyed[usize::from(kind)];
+                        match map.get_mut(name) {
+                            Some(bucket) => bucket.push(entry),
+                            None => {
+                                map.insert(String::from(name), alloc::vec![entry]);
+                            }
                         }
-                    } else {
-                        index.anything.push(entry);
                     }
+                } else {
+                    index.anything.push(entry);
                 }
             }
         }
         index
     }
+}
 
+/// The rules that apply in `env`, in cascade order.
+fn applying<'a>(
+    sheets: impl Iterator<Item = (Level, &'a Stylesheet)>,
+    env: &Environment,
+) -> Vec<(Level, &'a Rule)> {
+    let mut rules = Vec::new();
+    for (level, sheet) in sheets {
+        for rule in &sheet.rules {
+            // `@container` is asked for each element.
+            let applies = rule
+                .conditions
+                .iter()
+                .all(|c| c.needs_container() || c.eval(env, &|_, _| None) == Some(true));
+            if applies {
+                rules.push((level, rule));
+            }
+        }
+    }
+    rules
+}
+
+impl RuleIndex<'_, '_> {
     /// The selectors `element` could match, in rule order.
     fn candidates(&self, element: &ElementData, host: bool) -> Vec<(u32, u32)> {
-        let mut out = self.anything.clone();
+        let mut out = self.buckets.anything.clone();
         // SVG names have capitals; the index is in lower case.
         let tag = element.tag.to_ascii_lowercase();
-        let keys = (element.id().map(|id| (0, id)).into_iter())
+        let keys = (element.id().map(|id| (0u8, id)).into_iter())
             .chain(element.classes().map(|class| (1, class)))
-            .chain(core::iter::once((2, tag.as_str())))
+            .chain(core::iter::once((2u8, tag.as_str())))
             .chain(host.then_some((4, "")))
             .chain(element.attributes.iter().map(|a| (3, a.name.as_str())));
         for key in keys {
-            if let Some(bucket) = self.buckets.get(&key) {
+            if let Some(bucket) = self.buckets.keyed[usize::from(key.0)].get(key.1) {
                 out.extend_from_slice(bucket);
             }
         }
@@ -597,11 +620,25 @@ pub fn cascade_sized(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
 ) -> StyleMap {
-    let all = doc.descendants(Document::ROOT);
-    cascade_nodes(doc, user_agent, author, env, sizes, &all)
+    let cache = &mut RuleCache::default();
+    cascade_cached(doc, user_agent, author, env, sizes, cache)
 }
 
-/// [`cascade_sized`] of one element and those above it only.
+/// [`cascade_sized`] that keeps in `cache` what only depends on the sheets:
+/// the caller empties it when they change.
+pub fn cascade_cached(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    env: &Environment,
+    sizes: &BTreeMap<usize, (i32, i32)>,
+    cache: &mut RuleCache,
+) -> StyleMap {
+    let all = doc.descendants(Document::ROOT);
+    cascade_nodes(doc, user_agent, author, env, sizes, &all, cache)
+}
+
+/// [`cascade_cached`] of one element and those above it only.
 pub fn cascade_of(
     doc: &Document,
     user_agent: &Stylesheet,
@@ -609,6 +646,7 @@ pub fn cascade_of(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
     node: NodeId,
+    cache: &mut RuleCache,
 ) -> StyleMap {
     let mut line = alloc::vec![node];
     while let Some(above) = doc.parent(line[line.len() - 1]) {
@@ -619,7 +657,7 @@ pub fn cascade_of(
     if line[0] != Document::ROOT || line[..line.len() - 1].iter().any(is_content) {
         line.clear();
     }
-    cascade_nodes(doc, user_agent, author, env, sizes, &line)
+    cascade_nodes(doc, user_agent, author, env, sizes, &line, cache)
 }
 
 /// Of `nodes`, where each comes after the one above it.
@@ -630,10 +668,19 @@ fn cascade_nodes(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
     nodes: &[NodeId],
+    cached: &mut RuleCache,
 ) -> StyleMap {
     let sheets = core::iter::once((Level::UserAgent, user_agent))
         .chain(author.iter().map(|s| (Level::Author, s)));
-    let index = RuleIndex::new(sheets, env);
+    let rules = applying(sheets, env);
+    let now = (env.width, env.height, env.reduced_motion);
+    if (cached.0.as_ref()).is_none_or(|c| (c.0, c.1, c.2) != now) {
+        cached.0 = Some((now.0, now.1, now.2, Buckets::new(&rules)));
+    }
+    let Some((.., buckets)) = cached.0.as_ref() else {
+        unreachable!()
+    };
+    let index = RuleIndex { rules, buckets };
     let viewport = (env.width, env.height);
     let base = Vars::root(author.iter());
     let mut root_font = ComputedStyle::INITIAL.font_size;
@@ -851,7 +898,7 @@ fn paint_accent(style: &mut ComputedStyle, element: &ElementData, accent: Color)
 
 fn add_rule<'a>(
     list: &mut Matched<'a>,
-    index: &RuleIndex<'a>,
+    index: &RuleIndex<'a, '_>,
     at: usize,
     (outer, specificity): (u8, Specificity),
 ) {

@@ -360,13 +360,17 @@ pub struct Client<P: Platform> {
     /// Origin of the top-level page making requests. Cache entries are only
     /// shared within it; while unknown (`None`) the cache is not used.
     pub partition: Option<String>,
-    /// Keep-alive connections, oldest first; at most `MAX_IDLE`.
+    /// Keep-alive connections, oldest first; at most `MAX_IDLE`, and
+    /// `MAX_IDLE_PER_HOST` to one server.
     idle: Vec<Idle<P::Conn>>,
     /// Unused TLS tickets by (partition, port, ticket), oldest first.
     tickets: Vec<(String, u16, Ticket)>,
 }
 
-const MAX_IDLE: usize = 6;
+/// Idle connections kept, per server and in all: a page draws on several
+/// servers, and each dropped connection is another TLS handshake.
+const MAX_IDLE_PER_HOST: usize = 6;
+const MAX_IDLE: usize = 24;
 /// Seconds a `Pending` request may go without progress in each phase, and
 /// in all.
 const CONNECT_SECONDS: i64 = 30;
@@ -710,7 +714,14 @@ impl<P: Platform> Client<P> {
         }
         self.keep_tickets(p.partition.as_deref(), raw.conn.port, &mut raw.conn.stream);
         if raw.clean {
-            if self.idle.len() >= MAX_IDLE {
+            let same = |c: &Idle<P::Conn>| {
+                c.https == raw.conn.https && c.host == raw.conn.host && c.port == raw.conn.port
+            };
+            if self.idle.iter().filter(|c| same(c)).count() >= MAX_IDLE_PER_HOST {
+                if let Some(oldest) = self.idle.iter().position(same) {
+                    self.idle.remove(oldest);
+                }
+            } else if self.idle.len() >= MAX_IDLE {
                 self.idle.remove(0);
             }
             raw.conn.since = self.platform.now();
@@ -1478,6 +1489,16 @@ mod tests {
         client.platform.1 = IDLE_SECONDS;
         client.fetch(&url, None).unwrap();
         assert_eq!(client.platform.0, 2);
+    }
+
+    #[test]
+    fn other_servers_do_not_push_a_connection_out() {
+        let mut client = Client::new(Server(0, 0), RootStore::from_pem(""));
+        for host in ["a", "b", "c", "d", "e", "f", "g", "h", "a"] {
+            let url = Url::parse(&format!("http://{host}.test/")).unwrap();
+            client.fetch(&url, None).unwrap();
+        }
+        assert_eq!(client.platform.0, 8);
     }
 
     #[test]
