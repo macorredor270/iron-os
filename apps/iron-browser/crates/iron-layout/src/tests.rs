@@ -371,6 +371,27 @@ fn a_shrunk_box_counts_the_margin_after_a_bordered_span() {
     assert!(body(&l).children[0].border_box().w >= text_width("uno", 2) + 32);
 }
 
+#[test]
+fn a_negative_text_indent_moves_the_first_line_off_the_page() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"text-indent: -999px\">uno</div></body></html>",
+        300,
+    );
+    assert!(body(&l).children[0].lines[0].fragments[0].rect.x < -900);
+}
+
+#[test]
+fn a_text_indent_counts_in_a_shrunk_box() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"float: left; text-indent: 30px\">uno</div></body></html>",
+        300,
+    );
+    assert_eq!(
+        body(&l).children[0].border_box().w,
+        text_width("uno", 2) + 30
+    );
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }

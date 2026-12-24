@@ -633,6 +633,13 @@ pub(super) fn layout_inline(
         })
         .collect();
     b.start_line();
+    // While the content is measured a percentage has nothing to be of.
+    let indent = match style.text_indent {
+        Length::Px(px) => Some(px),
+        l if width < UNBOUNDED => l.resolve(width),
+        _ => None,
+    };
+    b.x += indent.unwrap_or(0);
     let (mut floats, mut waiting) = (Vec::new(), Vec::new());
     for item in items {
         for bx in core::mem::take(&mut waiting) {

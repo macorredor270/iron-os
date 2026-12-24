@@ -125,8 +125,9 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
             .max(0);
     }
     let mut w = 0;
-    for line in &lb.lines {
-        w = w.max(span(line));
+    let indent = lb.style.text_indent.resolve(0).unwrap_or(0);
+    for (i, line) in lb.lines.iter().enumerate() {
+        w = w.max(span(line) + if i == 0 { indent } else { 0 });
     }
     for c in lb.children.iter().filter(|c| !c.style.out_of_flow()) {
         let inner = match c.style.width {

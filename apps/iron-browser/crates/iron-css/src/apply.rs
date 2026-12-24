@@ -644,6 +644,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "text-align",
     "text-decoration",
     "text-decoration-line",
+    "text-indent",
     "text-overflow",
     "text-transform",
     "top",
@@ -683,6 +684,7 @@ pub(crate) fn is_inherited(name: &str) -> bool {
             | "list-style"
             | "list-style-type"
             | "text-align"
+            | "text-indent"
             | "text-transform"
             | "fill"
             | "stroke"
@@ -903,6 +905,7 @@ fn set(
                 _ => return None,
             };
         }
+        "text-indent" => style.text_indent = parse_length(value, em, true)?,
         "text-align" => {
             style.text_align = match lower {
                 "left" | "start" | "justify" | "-webkit-auto" => TextAlign::Left,
@@ -1318,6 +1321,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         }
         "gap" | "grid-gap" => style.flex.gap = source.flex.gap,
         "row-gap" | "grid-row-gap" => style.flex.gap[0] = source.flex.gap[0],
+        "text-indent" => copy!(text_indent),
         "column-gap" | "grid-column-gap" => style.flex.gap[1] = source.flex.gap[1],
         "flex" => copy!(grow, shrink, basis),
         "flex-grow" => copy!(grow),

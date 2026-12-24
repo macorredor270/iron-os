@@ -1732,10 +1732,15 @@ fn layout_fresh(
                     )
                 }
                 Child::InlineRun(items) => {
-                    let anon = Rc::new(ComputedStyle {
+                    let mut anon = ComputedStyle {
                         display: Display::Block,
                         ..ComputedStyle::inherit_from(&style)
-                    });
+                    };
+                    // Only the first line of the block is indented.
+                    if i > 1 {
+                        anon.text_indent = Length::Px(0);
+                    }
+                    let anon = Rc::new(anon);
                     layout_block(
                         ctx,
                         None,
