@@ -45,3 +45,16 @@ fn symbols_have_wrapper_objects() {
     );
     assert_eq!(out, "object,true,true,true,1,d,Symbol(d)");
 }
+
+#[test]
+fn array_holes_set_records_and_big_int_conversion() {
+    let out = text(
+        "Array.prototype[1] = 'p'; var seen = [, , 3].reduce((a, b) => a + b, '');
+         delete Array.prototype[1];
+         var s = new Set([1, 2, 3]).intersection({size: 1, has: () => false,
+           keys: () => [2].values()});
+         [seen, [...s].join(), BigInt({valueOf: () => 7}), Number.prototype.toFixed(1),
+          BigInt.asUintN(8, '257')].join()",
+    );
+    assert_eq!(out, "p3,2,7,0.0,1");
+}

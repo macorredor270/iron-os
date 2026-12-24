@@ -249,43 +249,105 @@
       return groups;
     },
   });
+  // The set operations, over `GetSetRecord` and the real methods of `Set`.
+  // Its own scope: `each`, `copy` and `count` are common names.
+  (function () {
+  var SetBase = Set, inSet = Set.prototype.has, addTo = Set.prototype.add,
+    dropFrom = Set.prototype.delete, valuesOf = Set.prototype.values,
+    nextOf = Object.getPrototypeOf(new Set().values()).next,
+    sizeOf = Object.getOwnPropertyDescriptor(Set.prototype, 'size');
+  function count(set) { return sizeOf && sizeOf.get ? sizeOf.get.call(set) : set.size }
+  function other(set, like) {
+    inSet.call(set);
+    object(like);
+    var size = +like.size;
+    if (size !== size) throw new TypeError('size is not a number');
+    size = Math.trunc(size);
+    if (size < 0) throw new RangeError('size is negative');
+    var has = like.has;
+    if (typeof has !== 'function') throw new TypeError('has is not a function');
+    var keys = like.keys;
+    if (typeof keys !== 'function') throw new TypeError('keys is not a function');
+    return { like, size, has, keys };
+  }
+  // Calls `visit` for each value of `set` until it answers false.
+  function each(set, visit) {
+    var it = valuesOf.call(set), item;
+    while (!(item = nextOf.call(it)).done) if (visit(item.value) === false) return false;
+    return true;
+  }
+  function eachKey(rec, visit) {
+    var keys = record(rec.keys.call(rec.like)), item;
+    while ((item = step(keys))) {
+      if (visit(item.value) === false) {
+        close(keys.it);
+        return false;
+      }
+    }
+    return true;
+  }
+  function copy(set) {
+    var out = new SetBase();
+    each(set, function (value) { addTo.call(out, value) });
+    return out;
+  }
   add(Set.prototype, {
-    union(other) {
-      var out = new Set(this);
-      for (var value of other.keys()) out.add(value);
+    union(like) {
+      var rec = other(this, like), keys = record(rec.keys.call(rec.like)), item;
+      var out = copy(this);
+      while ((item = step(keys))) addTo.call(out, item.value);
       return out;
     },
-    intersection(other) {
-      var out = new Set();
-      for (var value of this) if (other.has(value)) out.add(value);
-      return out;
-    },
-    difference(other) {
-      var out = new Set();
-      for (var value of this) if (!other.has(value)) out.add(value);
-      return out;
-    },
-    symmetricDifference(other) {
-      var out = new Set(this);
-      for (var value of other.keys()) {
-        if (this.has(value)) out.delete(value);
-        else out.add(value);
+    intersection(like) {
+      var rec = other(this, like), self = this, out = new SetBase();
+      if (count(this) <= rec.size) {
+        each(this, function (value) {
+          if (rec.has.call(rec.like, value)) addTo.call(out, value);
+        });
+      } else {
+        eachKey(rec, function (value) { if (inSet.call(self, value)) addTo.call(out, value) });
       }
       return out;
     },
-    isSubsetOf(other) {
-      for (var value of this) if (!other.has(value)) return false;
-      return true;
+    difference(like) {
+      var rec = other(this, like), out = copy(this);
+      if (count(this) <= rec.size) {
+        each(this, function (value) {
+          if (rec.has.call(rec.like, value)) dropFrom.call(out, value);
+        });
+      } else {
+        eachKey(rec, function (value) { dropFrom.call(out, value) });
+      }
+      return out;
     },
-    isSupersetOf(other) {
-      for (var value of other.keys()) if (!this.has(value)) return false;
-      return true;
+    symmetricDifference(like) {
+      var rec = other(this, like), self = this, keys = record(rec.keys.call(rec.like)), item;
+      var out = copy(this);
+      while ((item = step(keys))) {
+        if (inSet.call(self, item.value)) dropFrom.call(out, item.value);
+        else addTo.call(out, item.value);
+      }
+      return out;
     },
-    isDisjointFrom(other) {
-      for (var value of this) if (other.has(value)) return false;
-      return true;
+    isSubsetOf(like) {
+      var rec = other(this, like);
+      return count(this) <= rec.size &&
+        each(this, function (value) { return !!rec.has.call(rec.like, value) });
+    },
+    isSupersetOf(like) {
+      var rec = other(this, like), self = this;
+      return count(this) >= rec.size &&
+        eachKey(rec, function (value) { return inSet.call(self, value) });
+    },
+    isDisjointFrom(like) {
+      var rec = other(this, like), self = this;
+      if (count(this) <= rec.size) {
+        return each(this, function (value) { return !rec.has.call(rec.like, value) });
+      }
+      return eachKey(rec, function (value) { return !inSet.call(self, value) });
     },
   });
+  })();
   add(Array, {
     async fromAsync(items, callback, self) {
       var out = [], index = 0;

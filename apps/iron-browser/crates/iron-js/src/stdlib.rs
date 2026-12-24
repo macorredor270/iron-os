@@ -790,6 +790,15 @@ pub fn install_stdlib(engine: &mut Engine) {
         &[("toString", function_text)],
         &[],
     );
+    for (proto, value) in [
+        (Proto::Number, Value::Number(0.0)),
+        (Proto::Boolean, Value::Bool(false)),
+        (Proto::String, Value::str("")),
+    ] {
+        engine
+            .heap_mut()
+            .set_hidden_property(proto.id(), "$prim", value);
+    }
     install_symbol(engine);
     install_errors(engine);
     crate::array::install(engine);

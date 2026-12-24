@@ -251,8 +251,7 @@ pub(crate) fn bound(
 /// `value` as the element type takes it: `ToNumber` or `ToBigInt`.
 pub(crate) fn element(engine: &mut Engine, kind: Kind, value: &Value) -> Result<Value, JsError> {
     if matches!(kind, Kind::I64 | Kind::U64) {
-        let primitive = engine.primitive_of(value)?;
-        let big = crate::bigint::to_big(engine.heap(), &primitive)?;
+        let big = crate::bigint::to_bigint(engine, value)?;
         return Ok(Value::BigInt(Rc::new(big)));
     }
     Ok(Value::Number(engine.number_of(value)?))

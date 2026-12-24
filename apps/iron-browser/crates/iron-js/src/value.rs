@@ -1175,6 +1175,11 @@ impl Heap {
         }
     }
 
+    /// Whether an array has anything besides its elements, accessors included.
+    pub(crate) fn has_extras(&self, id: ObjId) -> bool {
+        self.extras.contains_key(&id)
+    }
+
     pub fn getter(&self, id: ObjId, key: &str) -> Option<Value> {
         accessor(&self.fields(id)?.getters, key)
     }
@@ -1388,6 +1393,12 @@ impl Heap {
             && let Some(slot) = elements.get_mut(index)
         {
             *slot = Value::Tdz;
+            // An accessor at that index goes with it.
+            if let Some(fields) = self.extras.get_mut(&id) {
+                fields.props.remove(key);
+                fields.getters.retain(|(name, _)| name != key);
+                fields.setters.retain(|(name, _)| name != key);
+            }
         } else {
             let function = matches!(
                 self.get(id),
