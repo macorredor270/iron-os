@@ -2998,6 +2998,13 @@ impl Engine {
         };
         let env = &frame.env;
         env.home.set(home);
+        // One borrow serves the whole set-up.
+        let mut values = env.values.borrow_mut();
+        let mut set = |slot: u16, value| {
+            if let Some(target) = values.get_mut(slot as usize) {
+                *target = value;
+            }
+        };
         let mut slot = 0;
         if !proto.is_arrow {
             let this = if this.is_nullish() && !proto.strict {
@@ -3005,7 +3012,7 @@ impl Engine {
             } else {
                 this
             };
-            env.set(0, this);
+            set(0, this);
             if proto.uses_arguments {
                 // shortcut: not linked to the parameters.
                 let list = self.heap.alloc_arguments(args.clone());
@@ -3013,33 +3020,34 @@ impl Engine {
                     self.heap
                         .set_hidden_property(list, "callee", Value::Object(id));
                 }
-                env.set(1, Value::Object(list));
+                set(1, Value::Object(list));
             }
-            env.set(2, new_target.map_or(Value::Undefined, Value::Object));
+            set(2, new_target.map_or(Value::Undefined, Value::Object));
             slot = 3;
         }
         if let Some(rest) = proto.rest {
             let extra = args.split_off(args.len().min(rest as usize));
             let extra = self.heap.alloc_array(extra);
-            env.set(slot + rest, Value::Object(extra));
+            set(slot + rest, Value::Object(extra));
         }
         for value in args.drain(..).take(chunk.n_params as usize) {
-            env.set(slot, value);
+            set(slot, value);
             slot += 1;
         }
         self.recycle(args);
         if let Some(itself) = proto.itself {
-            env.set(itself, Value::Object(id));
+            set(itself, Value::Object(id));
         }
         if !chunk.registers.is_empty() {
-            frame.regs.resize(chunk.n_locals as usize, Value::Undefined);
-            let mut values = frame.env.values.borrow_mut();
+            let locals = chunk.n_locals as usize;
+            frame.regs.resize_with(locals, || Value::Undefined);
             for &slot in &chunk.registers {
                 if let Some(value) = values.get_mut(slot as usize) {
                     core::mem::swap(value, &mut frame.regs[slot as usize]);
                 }
             }
         }
+        drop(values);
         if frame.stack.capacity() == 0 {
             frame.stack = self.stacks.pop().unwrap_or_default();
         }
