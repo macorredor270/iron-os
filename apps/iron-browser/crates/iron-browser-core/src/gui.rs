@@ -107,6 +107,10 @@ enum Drag {
 const MENU_WIDTH: i32 = 304;
 const ZOOMS: [i32; 10] = [50, 67, 80, 90, 100, 110, 125, 150, 175, 200];
 /// Tab ids are unique across windows, which may share a loader.
+/// One step of what moves, and the steps a menu takes to come in.
+const FRAME_MS: u64 = 60;
+const SLIDE: i32 = 3;
+
 static TABS: AtomicU32 = AtomicU32::new(0);
 /// The tab strip and the bar.
 const TOP: i32 = TABS_HEIGHT + CHROME_HEIGHT;
@@ -119,6 +123,9 @@ pub struct Gui {
     /// Page zoom of the active tab, per cent.
     zoom: i32,
     menu: Option<Popup>,
+    /// The step of the loading mark, and what is left of a menu's way in.
+    phase: u32,
+    slide: i32,
     find: Option<Find>,
     /// The suggestion chosen with the keyboard.
     chosen: Option<usize>,
@@ -209,6 +216,8 @@ impl Gui {
             active: 0,
             zoom,
             menu: None,
+            phase: 0,
+            slide: 0,
             find: None,
             chosen: None,
             select_all: false,
@@ -596,7 +605,7 @@ impl Gui {
                     title: &b.page.title,
                     url,
                     icon: site.and_then(|site| places.icon_of(&site)?.clone()),
-                    loading: b.loading().is_some(),
+                    loading: b.loading().map(|_| self.phase),
                 }
             })
             .collect();
@@ -615,7 +624,7 @@ impl Gui {
             light,
             selected: typing && self.select_all,
             star: Some(places.is_marked(url)),
-            loading: self.browser.loading().is_some(),
+            loading: self.browser.loading().map(|_| self.phase),
         };
         for mut item in chrome_items(width, &bar) {
             item.translate(0, TABS_HEIGHT);
@@ -678,7 +687,7 @@ impl Gui {
                 .map(|&(name, keys, _)| (String::from(name), String::from(keys)))
                 .collect();
             let height = rows.len() as i32 * 32 + 8;
-            let y = menu.at.1.min(self.height - height - 8).max(0);
+            let y = menu.at.1.min(self.height - height - 8).max(0) - 3 * self.slide;
             let at = panel(menu.at.0, y, MENU_WIDTH);
             items.extend(chrome::popup(at, &rows, menu.chosen, light, &mut zones));
         }
@@ -809,6 +818,7 @@ impl Gui {
 
     fn main_menu(&mut self) {
         use Shortcut::*;
+        self.slide = SLIDE;
         self.menu = Some(Popup {
             at: (self.width, TOP - 4),
             rows: Vec::from([
@@ -845,6 +855,7 @@ impl Gui {
             ("Guardar o quitar marcador", "Ctrl+D", Bookmark),
             ("Buscar en la página", "Ctrl+F", Find),
         ]);
+        self.slide = SLIDE;
         self.menu = Some(Popup {
             at: (x, y),
             rows,
@@ -1251,6 +1262,27 @@ impl Gui {
         let own = self.browser.tick(loader);
         tick.redrawn |= own.redrawn;
         tick.next = sooner(tick.next, own.next);
+        // Only something in motion asks to be woken: at rest nothing does.
+        let loading = self.browser.loading().is_some()
+            || self
+                .tabs
+                .iter()
+                .filter_map(|t| t.browser.as_deref())
+                .any(|b| b.loading().is_some());
+        if loading && let Some(now) = loader.now_ms() {
+            let phase = (now / FRAME_MS) as u32;
+            tick.redrawn |= core::mem::replace(&mut self.phase, phase) != phase;
+            tick.next = sooner(tick.next, Some(FRAME_MS));
+        }
+        if self.slide > 0 {
+            if self.menu.is_none() || loader.now_ms().is_none() {
+                self.slide = 0;
+            } else {
+                self.slide -= 1;
+                tick.next = sooner(tick.next, Some(FRAME_MS / 2));
+            }
+            tick.redrawn = true;
+        }
         tick
     }
 
@@ -1990,6 +2022,35 @@ mod tests {
         assert_eq!(gui.browser.page.title, "listo");
         // Page, sheet, script and the site's picture: each once.
         assert!(net.starts <= 4, "{}", net.starts);
+    }
+
+    #[test]
+    fn only_what_moves_asks_to_be_woken() {
+        struct Clock(u64);
+        impl Loader for Clock {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err("no".into())
+            }
+            fn now_ms(&mut self) -> Option<u64> {
+                self.0 += 100;
+                Some(self.0)
+            }
+        }
+        let mut clock = Clock(0);
+        let mut gui = Gui::new(800, 600, "iron://inicio", &mut clock);
+        let idle = |gui: &mut Gui, clock: &mut Clock| {
+            let tick = gui.tick(clock);
+            !tick.redrawn && tick.next.is_none()
+        };
+        for _ in 0..3 {
+            gui.tick(&mut clock);
+        }
+        assert!(idle(&mut gui, &mut clock));
+        gui.handle(Event::Context(100, 300), &mut clock);
+        for _ in 0..SLIDE {
+            assert!(gui.tick(&mut clock).redrawn);
+        }
+        assert!(idle(&mut gui, &mut clock));
     }
 
     #[test]

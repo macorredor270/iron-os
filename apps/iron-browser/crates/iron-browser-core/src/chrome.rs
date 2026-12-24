@@ -100,7 +100,8 @@ pub struct Bar<'a> {
     pub selected: bool,
     /// The bookmark and menu buttons, and whether the page is bookmarked.
     pub star: Option<bool>,
-    pub loading: bool,
+    /// While loading, the step of the moving mark.
+    pub loading: Option<u32>,
 }
 
 /// What a tab of the strip shows.
@@ -108,7 +109,8 @@ pub struct Label<'a> {
     pub title: &'a str,
     pub url: &'a str,
     pub icon: Option<Rc<Image>>,
-    pub loading: bool,
+    /// While loading, the step of the moving mark.
+    pub loading: Option<u32>,
 }
 
 /// The box of each button, with what the pointer is over there.
@@ -266,7 +268,7 @@ pub fn chrome_items(bar_width: i32, bar: &Bar<'_>) -> Vec<DisplayItem> {
     for ((hover, rect), path) in BUTTONS.into_iter().zip([
         BACK,
         FORWARD,
-        if bar.loading { CROSS } else { RELOAD },
+        if bar.loading.is_some() { CROSS } else { RELOAD },
         HOME,
     ]) {
         let enabled = match hover {
@@ -282,13 +284,15 @@ pub fn chrome_items(bar_width: i32, bar: &Bar<'_>) -> Vec<DisplayItem> {
         items.extend(icon(path, rect.x + inset, rect.y + inset, color));
     }
 
-    if bar.loading {
-        // shortcut: a still line; a moving one needs a clock in the front ends.
+    if let Some(phase) = bar.loading {
+        // A piece that crosses the window, again and again.
+        let w = bar_width / 4;
+        let x = (phase as i64 * 24 % (bar_width + w).max(1) as i64) as i32 - w;
         items.push(fill(
             Rect {
-                x: 0,
+                x: x.max(0),
                 y: CHROME_HEIGHT - 2,
-                w: bar_width * 3 / 5,
+                w: (x + w).min(bar_width) - x.max(0),
                 h: 2,
             },
             ACCENT,
@@ -480,9 +484,28 @@ pub fn tab_strip(
             w: 16,
             h: 16,
         };
-        if tab.loading {
+        if let Some(phase) = tab.loading {
+            // A dot that goes round a ring.
             let none = Color { a: 0, ..ACCENT };
-            items.push(round(dot, 8, none, 2, ACCENT));
+            items.push(round(dot, 8, none, 1, t.press));
+            const AT: [(i32, i32); 8] = [
+                (6, 0),
+                (10, 2),
+                (12, 6),
+                (10, 10),
+                (6, 12),
+                (2, 10),
+                (0, 6),
+                (2, 2),
+            ];
+            let (x, y) = AT[phase as usize % AT.len()];
+            let spot = Rect {
+                x: dot.x + x,
+                y: dot.y + y,
+                w: 4,
+                h: 4,
+            };
+            items.push(round(spot, 2, ACCENT, 0, ACCENT));
         } else if let Some(image) = &tab.icon {
             items.push(DisplayItem::Image {
                 rect: dot,
@@ -504,7 +527,7 @@ pub fn tab_strip(
         }
         let closable = on || each >= 148;
         let room = rect.w - 32 - if closable { ROW - 4 } else { 8 };
-        let name = if title.is_empty() || tab.loading {
+        let name = if title.is_empty() || tab.loading.is_some() {
             site
         } else {
             title
