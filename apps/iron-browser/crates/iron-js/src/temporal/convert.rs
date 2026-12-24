@@ -443,6 +443,7 @@ pub(crate) fn convert(
         }
         _ => {
             choices(engine, opts, kind, "reject")?;
+            let time = if kind == Kind::Date { 0 } else { time };
             let mut out = Temporal::new(kind, date, time);
             if kind == Kind::MonthDay {
                 out.date.year = 1972;
@@ -486,6 +487,7 @@ fn from_bag(
         let epoch = interpret(zone, date, Some(time), bag.offset, false, &picked, false)?;
         return Ok(Temporal::zoned(zone, epoch));
     }
+    let time = if kind == Kind::DateTime { time } else { 0 };
     let out = Temporal::new(kind, date, time);
     out.check()?;
     Ok(out)

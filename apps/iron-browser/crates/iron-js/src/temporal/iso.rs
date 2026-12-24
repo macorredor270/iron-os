@@ -392,7 +392,13 @@ impl Reader<'_> {
                     }
                 }
                 // The time zone comes before the other annotations.
-                None if first && !body.is_empty() => out.zone = Some(body.to_string()),
+                None if first && !body.is_empty() => {
+                    // An offset used as a zone stops at the minutes.
+                    if body.starts_with(['+', '-']) && crate::zone::parse_offset(body).is_none() {
+                        return None;
+                    }
+                    out.zone = Some(body.to_string());
+                }
                 None => return None,
             }
             first = false;
@@ -505,8 +511,11 @@ fn time_only(text: &str) -> Option<Parsed> {
         at: 0,
     };
     let designated = reader.eat(b'T') || reader.eat(b't');
-    let mut out = Parsed::default();
-    out.time = Some(reader.clock(true)?.0);
+    let time = Some(reader.clock(true)?.0);
+    let mut out = Parsed {
+        time,
+        ..Parsed::default()
+    };
     reader.zone_part(&mut out)?;
     // Without the `T`, what could be a month and day or a year and month is one.
     if !designated {
@@ -549,7 +558,7 @@ pub(crate) fn parse(text: &str, goal: Goal) -> Result<Parsed, JsError> {
     let Some(parsed) = valid else {
         return fail(format!("RangeError: invalid ISO 8601 string: {text}"));
     };
-    if goal != Goal::Instant
+    if !matches!(goal, Goal::Instant | Goal::Time)
         && let Some(calendar) = &parsed.calendar
         && !calendar.eq_ignore_ascii_case("iso8601")
     {

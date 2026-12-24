@@ -226,7 +226,7 @@ fn round_method(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let fields = this_fields(engine, &this)?;
     let bag = match argument(args, 0) {
         Value::Undefined => return fail("TypeError: round needs options"),
-        Value::Str(unit) => engine.object(&[("smallestUnit", Value::Str(unit))]),
+        Value::Str(unit) => shorthand(engine, "smallestUnit", unit),
         value => options(engine, value)?,
     };
     let largest = unit_option(engine, &bag, "largestUnit", true)?;
@@ -273,7 +273,7 @@ fn total(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let fields = this_fields(engine, &this)?;
     let bag = match argument(args, 0) {
         Value::Undefined => return fail("TypeError: total needs options"),
-        Value::Str(unit) => engine.object(&[("unit", Value::Str(unit))]),
+        Value::Str(unit) => shorthand(engine, "unit", unit),
         value => options(engine, value)?,
     };
     let start = relative(engine, &bag)?;
@@ -354,7 +354,7 @@ fn to_string(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     if step == 1 {
         return Ok(Value::str(&text(&fields, precision)));
     }
-    let largest = default_largest(&fields).max(DAY).min(SECOND);
+    let largest = default_largest(&fields).clamp(DAY, SECOND);
     let ns: i128 = (HOUR..10).map(|u| fields[u] as i128 * SIZE[u]).sum();
     let ns = iso::round(ns, step, &mode);
     let mut rounded = balance([0; 4], ns, largest.max(HOUR))?;

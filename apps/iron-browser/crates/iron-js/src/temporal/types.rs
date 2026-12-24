@@ -578,7 +578,7 @@ fn round<const K: u8>(engine: &mut Engine, object: Value, args: &[Value]) -> Res
     let kind = data.kind;
     let bag = match argument(args, 0) {
         Value::Undefined => return fail("TypeError: round needs options"),
-        Value::Str(unit) => engine.object(&[("smallestUnit", Value::Str(unit))]),
+        Value::Str(unit) => shorthand(engine, "smallestUnit", unit),
         value => options(engine, value)?,
     };
     let increment = increment_option(engine, &bag)?;
@@ -863,7 +863,7 @@ fn transition(engine: &mut Engine, object: Value, args: &[Value]) -> Res {
     let data = this::<ZONED>(engine, &object)?;
     let bag = match argument(args, 0) {
         Value::Undefined => return fail("TypeError: direction is required"),
-        Value::Str(text) => engine.object(&[("direction", Value::Str(text))]),
+        Value::Str(text) => shorthand(engine, "direction", text),
         value => options(engine, value)?,
     };
     let Some(direction) = choice(engine, &bag, "direction", &["next", "previous"])? else {

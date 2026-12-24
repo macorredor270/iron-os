@@ -241,6 +241,15 @@ fn precision(smallest: Option<usize>, digits: Option<i32>) -> (Option<i32>, i128
     }
 }
 
+/// The options a single string stands for, with nothing inherited.
+fn shorthand(engine: &mut Engine, name: &str, value: crate::units::Text) -> Value {
+    let bag = engine.object(&[(name, Value::Str(value))]);
+    if let Value::Object(id) = bag {
+        engine.heap_mut().set_prototype(id, None);
+    }
+    bag
+}
+
 fn value_of(_: &mut Engine, _: Value, _: &[Value]) -> Res {
     fail("TypeError: use compare or equals to compare Temporal values")
 }
