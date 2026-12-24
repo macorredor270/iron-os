@@ -120,15 +120,14 @@ pub trait Loader {
         core::hint::spin_loop();
     }
     /// Drops every fetch in flight.
-    fn cancel_all(&mut self) {}
+    /// Drops the fetch or socket `id` of a page that is going away.
+    fn cancel(&mut self, _id: u32) {}
     fn websocket_close(&mut self, _id: u32, _code: u16) {}
     /// `readyState`, `protocol` and the events since the last call, without
     /// blocking.
     fn websocket_poll(&mut self, _id: u32) -> (u8, String, Vec<crate::websocket::Event>) {
         (crate::websocket::CLOSED, String::new(), Vec::new())
     }
-    /// The page is going away: close every socket.
-    fn websocket_close_all(&mut self) {}
     /// Lists a local folder (`None`: not a folder, or not supported).
     fn list(&mut self, _path: &str) -> Option<Vec<DirEntry>> {
         None
@@ -348,17 +347,7 @@ pub(crate) struct Prefetched(Vec<(String, Result<Fetched, String>)>);
 
 impl Prefetched {
     /// Downloads `urls` side by side through `start_fetch`/`poll_fetch`.
-    pub(crate) fn new(loader: &mut dyn Loader, urls: Vec<String>) -> Prefetched {
-        Prefetched::cors(loader, urls, None)
-    }
-
-    /// Like [`Prefetched::new`] for a script's requests: those that leave the
-    /// page's `origin` say so, as servers only allow what names itself.
-    pub(crate) fn cors(
-        loader: &mut dyn Loader,
-        mut urls: Vec<String>,
-        origin: Option<&str>,
-    ) -> Prefetched {
+    pub(crate) fn new(loader: &mut dyn Loader, mut urls: Vec<String>) -> Prefetched {
         let mut seen = alloc::collections::BTreeSet::new();
         urls.retain(|url| seen.insert(url.clone()));
         let mut done = Vec::with_capacity(urls.len());
@@ -368,18 +357,7 @@ impl Prefetched {
             while flying.len() < MAX_PARALLEL
                 && let Some((url, id)) = rest.next()
             {
-                let started = match origin {
-                    Some(origin) if Url::parse(&url).is_some_and(|u| u.origin() != origin) => {
-                        let post = Post {
-                            method: String::from("GET"),
-                            content_type: String::new(),
-                            body: Vec::new(),
-                            headers: alloc::vec![(String::from("Origin"), String::from(origin))],
-                        };
-                        loader.start_post(id, &url, &post)
-                    }
-                    _ => loader.start_fetch(id, &url),
-                };
+                let started = loader.start_fetch(id, &url);
                 match started {
                     Some(result) => done.push((url, result)),
                     None => flying.push((id, url)),
@@ -398,10 +376,6 @@ impl Prefetched {
             }
         }
         Prefetched(done)
-    }
-
-    pub(crate) fn has(&self, url: &str) -> bool {
-        self.0.iter().any(|(own, _)| own == url)
     }
 
     /// The response for `url`, fetching it now if it was not fetched ahead.
@@ -1290,12 +1264,12 @@ impl Browser {
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
         // Scripts run once parsed and styled, before the pictures.
-        loader.websocket_close_all();
         self.loads += 1;
         self.view.scroll = 0;
         self.scroll_to = None;
         self.scroll_node = None;
         self.load_stylesheets(&mut dom, &url, loader);
+        self.leave(loader);
         let (report, js) = scripts::run_live(&mut dom, &url, self.view, loader);
         self.js = js;
         let asked = report.asked.clone();
@@ -2191,6 +2165,14 @@ impl Browser {
             let control = &mut self.forms[f].controls[c];
             control.value = value;
             control.write(&mut self.dom);
+        }
+    }
+
+    /// Ends the page's scripts, and with them its fetches and sockets: before
+    /// another page, or when its window closes.
+    pub fn leave(&mut self, loader: &mut dyn Loader) {
+        if let Some(mut js) = self.js.take() {
+            scripts::leave(&mut js, loader);
         }
     }
 

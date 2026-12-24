@@ -1014,6 +1014,14 @@
         headers.get('content-type') || '', headers._pairs(), binary];
     });
   };
+  var flying = [];
+  w.$iron_flight = function (id, url, method, wire) { flying.push([id, url, method, wire]); };
+  w.$iron_unsent = function () { return queue.some(function (r) { return !r.dead; }); };
+  w.$iron_flights = function () { return flying.slice(); };
+  w.$iron_awaited = function () {
+    return flying.some(function (f) { return waiting[f[0]] && !waiting[f[0]].dead; });
+  };
+  w.$iron_landed = function (id) { flying = flying.filter(function (f) { return f[0] !== id; }); };
   w.$iron_fetch_resolve = function (id, status, body, url, contentType, headers, binary) {
     var entry = waiting[id];
     delete waiting[id];
@@ -1331,14 +1339,14 @@
   };
   // Runs what is due, earliest first; returns how many ran and the wait until
   // the next. A load stops as soon as the page asks the host for something.
-  w.$iron_timers = function (now) {
+  w.$iron_timers = function (now, limit) {
     if (now !== null && !live) {
       live = true;
       skew = now - clock;
       setClock();
       timers.forEach(function (t) { t.at += skew; });
     }
-    var until = now === null ? HORIZON : now, ran = 0, budget = timers.length + 16;
+    var until = now !== null ? now : limit === null || limit === undefined ? HORIZON : clock + limit, ran = 0, budget = timers.length + 16;
     while (ran < budget) {
       var due = null;
       timers.forEach(function (t) {
@@ -1456,6 +1464,13 @@
   ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach(function (name, i) {
     WebSocket[name] = WebSocket.prototype[name] = i;
   });
+  var wires = {};
+  w.$iron_ws_wire = function (id, wire) { wires[id] = wire; };
+  w.$iron_ws_wired = function (id) { return wires[id]; };
+  w.$iron_wires = function () {
+    return flying.map(function (f) { return f[3]; })
+      .concat(Object.keys(sockets).map(function (id) { return wires[id]; }));
+  };
   w.$iron_ws_take = function () { return ops.splice(0); };
   w.$iron_ws_ids = function () { return Object.keys(sockets); };
   w.$iron_ws_event = function (id, type, data, code, state, protocol) {

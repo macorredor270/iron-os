@@ -105,6 +105,8 @@ pub struct VfsLoader {
     client: Option<iron_net::http::Client<net::IronNet>>,
     sockets: Vec<(u32, JsSocket<net::Sock>)>,
     fetches: iron_net::http::Batch<net::Sock>,
+    /// The URL the client is partitioned for.
+    top: String,
     /// Console row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
@@ -132,6 +134,11 @@ impl VfsLoader {
         }
     }
 
+    /// [`Self::wait_limit`] of the front end at rest.
+    pub(crate) fn rest_limit(&self, busy: bool) -> Option<u64> {
+        self.wait_limit(self.fetches.take_news() || busy)
+    }
+
     /// Checks that `url` can be fetched and sets up the client.
     fn prepare(&mut self, url: &str) -> Result<iron_net::url::Url, String> {
         let parsed =
@@ -155,6 +162,7 @@ impl VfsLoader {
             status_row,
             sockets: Vec::new(),
             fetches: Default::default(),
+            top: String::new(),
         }
     }
 }
@@ -270,8 +278,14 @@ impl Loader for VfsLoader {
         Some(self.fetches.poll(client, id)?.and_then(fetched))
     }
 
-    fn cancel_all(&mut self) {
-        self.fetches.clear();
+    fn cancel(&mut self, id: u32) {
+        self.fetches.cancel(id);
+        if let Some(client) = &mut self.client {
+            for (_, socket) in self.sockets.iter_mut().filter(|s| s.0 == id) {
+                socket.close(&mut client.platform, 1001);
+            }
+        }
+        self.sockets.retain(|s| s.0 != id);
     }
 
     fn cookies(&mut self, url: &str) -> String {
@@ -291,11 +305,13 @@ impl Loader for VfsLoader {
     }
 
     fn top_level(&mut self, url: &str) {
+        if self.top == url {
+            return;
+        }
+        self.top = String::from(url);
         let parsed = iron_net::url::Url::parse(url);
         let client = self.client.get_or_insert_with(net::client);
         client.set_top_level(parsed.as_ref());
-        // Navigating away: nothing in flight is wanted any more.
-        self.fetches.clear();
     }
 
     fn websocket(
@@ -350,15 +366,6 @@ impl Loader for VfsLoader {
             self.sockets.remove(i);
         }
         (state, protocol, events)
-    }
-
-    fn websocket_close_all(&mut self) {
-        if let Some(client) = &mut self.client {
-            for (_, socket) in &mut self.sockets {
-                socket.close(&mut client.platform, 1001);
-            }
-        }
-        self.sockets.clear();
     }
 
     fn progress(&mut self, message: &str) {
@@ -482,7 +489,7 @@ fn interactive_with(start: &str, graphical: bool) -> i32 {
         };
         let mut fds = Vec::from([watch(0, false)]);
         fds.extend(loader.socket_fds().map(|(fd, w)| watch(fd as i32, w)));
-        let wait = match (loader.wait_limit(busy), tick.next) {
+        let wait = match (loader.rest_limit(busy), tick.next) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };

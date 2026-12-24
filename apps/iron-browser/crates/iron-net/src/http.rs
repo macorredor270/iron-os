@@ -1266,7 +1266,11 @@ const MAX_PER_HOST: usize = 6;
 /// GETs in parallel, keyed by the caller's ids, within those limits.
 pub struct Batch<C: Transport> {
     active: Vec<(u32, Pending<C>, String)>,
-    queued: VecDeque<(u32, Url, Option<Post>)>,
+    queued: VecDeque<(u32, Url, Option<Post>, Option<String>)>,
+    /// Answers nobody has asked for yet.
+    done: Vec<(u32, Result<Response, String>)>,
+    /// An answer arrived while another was asked for.
+    news: core::cell::Cell<bool>,
 }
 
 impl<C: Transport> Default for Batch<C> {
@@ -1274,6 +1278,8 @@ impl<C: Transport> Default for Batch<C> {
         Self {
             active: Vec::new(),
             queued: VecDeque::new(),
+            done: Vec::new(),
+            news: Default::default(),
         }
     }
 }
@@ -1286,7 +1292,9 @@ impl<C: Transport + 'static> Batch<C> {
         url: Url,
         post: Option<Post>,
     ) {
-        self.queued.push_back((id, url, post));
+        // It may start later, when the client is on another page's site.
+        self.queued
+            .push_back((id, url, post, client.partition.clone()));
         self.fill(client);
     }
 
@@ -1297,8 +1305,10 @@ impl<C: Transport + 'static> Batch<C> {
             let host = &self.queued[i].1.host;
             if self.active.iter().filter(|a| a.2 == *host).count() >= MAX_PER_HOST {
                 i += 1;
-            } else if let Some((id, url, post)) = self.queued.remove(i) {
+            } else if let Some((id, url, post, mut partition)) = self.queued.remove(i) {
+                core::mem::swap(&mut client.partition, &mut partition);
                 let pending = client.start_request(&url, post);
+                client.partition = partition;
                 self.active.push((id, pending, url.host));
             }
         }
@@ -1310,17 +1320,41 @@ impl<C: Transport + 'static> Batch<C> {
         id: u32,
     ) -> Option<Result<Response, String>> {
         self.fill(client);
-        let i = self.active.iter().position(|a| a.0 == id)?;
-        let result = self.active[i].1.poll(client)?;
-        self.active.remove(i);
+        // Every one moves on: an unread socket would wake the sleeper at once.
+        let mut i = 0;
+        while i < self.active.len() {
+            match self.active[i].1.poll(client) {
+                Some(result) => {
+                    let (own, ..) = self.active.remove(i);
+                    self.done.push((own, result));
+                    self.news.set(self.news.get() || own != id);
+                }
+                None => i += 1,
+            }
+        }
         self.fill(client);
-        Some(result)
+        let at = self.done.iter().position(|d| d.0 == id)?;
+        Some(self.done.remove(at).1)
+    }
+
+    /// Whether, once, since the last call an answer came that its owner has
+    /// not seen: no socket will wake a sleeper for it.
+    pub fn take_news(&self) -> bool {
+        self.news.take()
+    }
+
+    /// Drops one request, closing its connection if it is in flight.
+    pub fn cancel(&mut self, id: u32) {
+        self.active.retain(|a| a.0 != id);
+        self.queued.retain(|q| q.0 != id);
+        self.done.retain(|d| d.0 != id);
     }
 
     /// Drops everything, closing the connections in flight.
     pub fn clear(&mut self) {
         self.active.clear();
         self.queued.clear();
+        self.done.clear();
     }
 
     pub fn connecting(&self) -> bool {
