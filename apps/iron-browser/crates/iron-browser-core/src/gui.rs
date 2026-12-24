@@ -155,6 +155,8 @@ pub struct Gui {
     styles: Option<iron_css::StyleMap>,
     /// Sizes of the boxes that `@container` asks for.
     containers: BTreeMap<usize, (i32, i32)>,
+    /// The user agent sheet and the page's, kept so that only new ones are parsed.
+    sheets: Option<(iron_css::Stylesheet, iron_css::PageSheets)>,
     /// CSS animations and transitions of `layout`.
     motions: Motions,
     /// Selected page text: start and end points in document coordinates.
@@ -240,6 +242,7 @@ impl Gui {
             viewed: None,
             styles: None,
             containers: BTreeMap::new(),
+            sheets: None,
             motions: Motions::default(),
             selection: None,
             items: Vec::new(),
@@ -325,10 +328,13 @@ impl Gui {
             self.scroll = 0;
         }
         let dom = self.browser.presented_graphical();
-        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
-        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
-        // The logo in block characters is for text mode.
-        let own = iron_css::parse_stylesheet("#iron-text-logo { display: none }");
+        let view = self.page_size();
+        let (ua, author) = self.sheets.get_or_insert_with(|| {
+            // The logo in block characters is for text mode.
+            let ua = String::from(iron_css::USER_AGENT_CSS) + "#iron-text-logo { display: none }";
+            (iron_css::parse_stylesheet(&ua), Default::default())
+        });
+        author.update(&iron_css::collect_author_css(&dom));
         let browser = &self.browser;
         let sizes = |id| {
             browser
@@ -336,12 +342,10 @@ impl Gui {
                 .map(|i| i.natural())
                 .map(|(w, h)| (w as i32, h as i32))
         };
-        let view = self.page_size();
-        let sheets = [author, own];
         let (styles, layout) = crate::lay_out(
             &dom,
-            &ua,
-            &sheets,
+            ua,
+            author.sheets(),
             view,
             &sizes,
             &browser.fonts(),
@@ -350,7 +354,7 @@ impl Gui {
         );
         self.background = iron_paint::canvas_background(&layout);
         let old = self.layout.as_ref().filter(|_| !turned);
-        self.motions.keep(old, &layout, sheets.into());
+        self.motions.keep(old, &layout);
         self.layout = Some(layout);
         self.styles = Some(styles);
         self.selection = None;
@@ -1295,7 +1299,13 @@ impl Gui {
             self.relayout();
             let seen = (self.scroll, self.scroll + self.view_height());
             if let Some(layout) = &mut self.layout {
-                let (changed, running) = self.motions.frame(layout, self.view.as_ref(), seen, now);
+                let (changed, running) = self.motions.frame(
+                    layout,
+                    self.view.as_ref(),
+                    self.sheets.as_ref().map_or(&[], |s| s.1.sheets()),
+                    seen,
+                    now,
+                );
                 if changed {
                     self.viewed = None;
                     self.sync_view();
