@@ -83,7 +83,7 @@ ACCEL=tcg; [[ -w /dev/kvm ]] && ACCEL=kvm
     done
     sleep 1
     kill "$(cat "$WORK/qemu.pid")" 2>/dev/null || true
-) | timeout 400s qemu-system-x86_64 -machine "pc,accel=$ACCEL" -m 512M \
+) | timeout 400s qemu-system-x86_64 -machine "pc,accel=$ACCEL" -cpu max -m 512M \
     -drive "file=$WORK/iron.img,format=raw,if=ide" -boot c \
     -netdev user,id=n0 -device virtio-net-pci,disable-modern=on,netdev=n0 \
     -device virtio-rng-pci,disable-modern=on -display none -monitor none \

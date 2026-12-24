@@ -108,7 +108,7 @@ run_case() {
         monitor "$sock" "screendump $dir/echo.ppm"
         alive "$dir" "typing in the terminal"
         # Ctrl-C must stop the foreground job (cat), not the shell: the
-        # shell runs on a PTY, so `exit` afterwards ends it with status 0.
+        # shell runs on a PTY, so `exit` afterwards ends it with the 130 of cat.
         type_text "$sock" "cat"
         sleep 3
         monitor "$sock" "sendkey ctrl-c"
@@ -154,7 +154,7 @@ run_case() {
         ok=0
     fi
     for marker in "starting /bin/iron-desktop" "iron-desktop: terminal 1: /bin/sh (pid" ", pty)" \
-        "iron-desktop: terminal 1: la shell ha terminado (código 0)" "Desktop closed: text console"; do
+        "iron-desktop: terminal 1: la shell ha terminado (código 130)" "Desktop closed: text console"; do
         grep -aqF "$marker" "$dir/serial.log" || { echo "FAIL [$arch]: missing '$marker'"; ok=0; }
     done
     local shot
