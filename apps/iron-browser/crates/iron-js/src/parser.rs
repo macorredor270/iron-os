@@ -2538,21 +2538,33 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::Import) => {
                 self.bump();
+                // `import.source(…)` and `import.defer(…)`, the latter with
+                // nothing deferred: it is `import(…)`.
+                let mut source = false;
                 if self.eat_punct(Punct::Dot) {
-                    if !self.at_ident("meta") {
+                    if self.at_ident("meta") {
+                        self.bump();
+                        return Ok(Expr::Ident(String::from("@@meta")));
+                    }
+                    source = self.at_ident("source");
+                    if !source && !self.at_ident("defer") {
                         return Err(self.error("expected `import.meta`"));
                     }
                     self.bump();
-                    return Ok(Expr::Ident(String::from("@@meta")));
                 }
                 self.expect_punct(Punct::LParen)?;
                 let mut args = alloc::vec![self.allowing_in(Self::parse_assignment)?];
-                if self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
+                if !source && self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
                     // The options object; the loader checks its `with`.
                     args.push(self.allowing_in(Self::parse_assignment)?);
                     self.eat_punct(Punct::Comma);
                 }
                 self.expect_punct(Punct::RParen)?;
+                if source {
+                    // A third argument, which `import()` cannot pass.
+                    args.truncate(1);
+                    args.extend([Expr::Ident(String::from("undefined")), Expr::Bool(true)]);
+                }
                 Ok(call("@@import", args))
             }
             TokenKind::Keyword(k) => {
@@ -2578,7 +2590,8 @@ impl Parser {
         self.descend()?;
         self.bump();
         if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
-            && matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+            && (matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+                || !matches!(&self.at(2).kind, TokenKind::Ident(n) if n == "meta"))
         {
             return Err(self.error("`import()` cannot be constructed"));
         }

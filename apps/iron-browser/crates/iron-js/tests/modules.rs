@@ -387,3 +387,15 @@ fn a_function_compiled_on_its_first_call_sees_what_it_would_have() {
 fn alloc_source(bad: &str, pad: &str) -> String {
     format!("function never_called() {{ {pad} {bad} }}")
 }
+
+#[test]
+fn source_and_deferred_import_calls_parse() {
+    let mut engine = Engine::new(Limits::default());
+    assert!(
+        engine
+            .eval("() => { import.source('a'); import.defer('a') }")
+            .is_ok()
+    );
+    assert!(engine.eval("new import.defer('a')").is_err());
+    assert!(engine.eval("import.other('a')").is_err());
+}
