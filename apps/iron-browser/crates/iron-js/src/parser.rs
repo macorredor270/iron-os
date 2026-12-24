@@ -45,6 +45,8 @@ pub struct Parser {
     source: Rc<str>,
     tokens: Vec<Token>,
     pos: usize,
+    /// Each `(` token and its `)`, in the order the `(` come.
+    parens: Vec<(usize, usize)>,
     /// Set while parsing the init of a `for` head, where `in` is not an
     /// operator but the separator of `for-in`.
     no_in: bool,
@@ -82,7 +84,23 @@ enum Await {
 impl Parser {
     pub fn new(src: &str) -> Result<Parser, JsError> {
         let tokens = crate::lexer::tokenize(src)?;
+        let (mut parens, mut open) = (Vec::new(), Vec::new());
+        for (i, token) in tokens.iter().enumerate() {
+            match token.kind {
+                TokenKind::Punct(Punct::LParen) => {
+                    open.push(parens.len());
+                    parens.push((i, i));
+                }
+                TokenKind::Punct(Punct::RParen) => {
+                    if let Some(pair) = open.pop() {
+                        parens[pair].1 = i;
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut parser = Parser {
+            parens,
             source: Rc::from(src),
             tokens,
             pos: 0,
@@ -1467,8 +1485,19 @@ impl Parser {
         })
     }
 
-    /// Recognise an arrow function at the current position, rewinding if the
-    /// source turns out to be a parenthesised expression.
+    /// Whether the `)` matching the `(` here has a `=>` after it, on its line.
+    fn arrow_follows(&self) -> bool {
+        let Ok(pair) = self.parens.binary_search_by_key(&self.pos, |pair| pair.0) else {
+            return false;
+        };
+        self.tokens
+            .get(self.parens[pair].1 + 1)
+            .is_some_and(|next| {
+                matches!(next.kind, TokenKind::Punct(Punct::Arrow)) && !next.nl_before
+            })
+    }
+
+    /// Recognise an arrow function at the current position, or leave it there.
     fn try_parse_arrow(&mut self) -> Result<Option<Expr>, JsError> {
         let start = self.pos;
 
@@ -1517,30 +1546,24 @@ impl Parser {
             is_async = true;
             self.bump();
         }
-        if self.at_punct(Punct::LParen) {
-            let params_start = self.pos;
-            if let Ok(params) = self.parse_params()
-                && self.at_punct(Punct::Arrow)
-                && !self.peek().nl_before
-            {
-                self.bump();
-                let body = self.parse_arrow_body(is_async)?;
-                if let FunctionBody::Block(statements) = &body {
-                    self.check_params(&params, statements, true)?;
-                } else {
-                    self.check_params(&params, &[], true)?;
-                }
-                return Ok(Some(Expr::Function(Box::new(Function {
-                    span: self.span_from(start),
-                    name: None,
-                    params,
-                    body,
-                    is_arrow: true,
-                    is_async,
-                    is_generator: false,
-                }))));
+        if self.at_punct(Punct::LParen) && self.arrow_follows() {
+            let params = self.parse_params()?;
+            self.bump();
+            let body = self.parse_arrow_body(is_async)?;
+            if let FunctionBody::Block(statements) = &body {
+                self.check_params(&params, statements, true)?;
+            } else {
+                self.check_params(&params, &[], true)?;
             }
-            self.pos = params_start;
+            return Ok(Some(Expr::Function(Box::new(Function {
+                span: self.span_from(start),
+                name: None,
+                params,
+                body,
+                is_arrow: true,
+                is_async,
+                is_generator: false,
+            }))));
         }
 
         self.pos = start;
