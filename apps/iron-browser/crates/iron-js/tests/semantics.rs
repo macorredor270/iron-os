@@ -928,6 +928,7 @@ fn weak_values_live_as_long_as_their_keys() {
     let mut engine = Engine::new(Limits {
         max_steps: 1_000_000,
         max_memory: 200_000,
+        ..Limits::default()
     });
     // A chain: each value is the next key, so only the first is held.
     engine
