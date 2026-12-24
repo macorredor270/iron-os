@@ -13,6 +13,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+/// What [`Op::NameFunction`] puts before a name.
+pub const PREFIXES: [&str; 3] = ["", "get ", "set "];
+
+// Every instruction is copied to be run.
+const _: () = assert!(core::mem::size_of::<Op>() <= 8);
+
 /// One instruction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
@@ -132,8 +138,9 @@ pub enum Op {
     /// `[object, key, function] -> [object]`: a method, enumerable in object
     /// literals and not in classes.
     DefineMethod(bool),
-    /// Name the function on top after the computed key below it, with a prefix.
-    NameFunction(&'static str),
+    /// Name the function on top after the computed key below it, with a prefix
+    /// from [`PREFIXES`] (an index, so that an instruction stays small).
+    NameFunction(u8),
     /// `[iterable] -> [array]`: at most `n` items, for `[a, b] = …`.
     IterTake(u16),
     // ---- fused sequences, see `Chunk::fuse`. Each replaces only the first

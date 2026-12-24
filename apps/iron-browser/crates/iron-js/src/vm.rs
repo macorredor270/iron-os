@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::JsError;
-use crate::bytecode::{Chunk, Constant, LoopEnv, Op};
+use crate::bytecode::{Chunk, Constant, LoopEnv, Op, PREFIXES};
 use crate::math;
 use crate::units;
 use crate::value::{
@@ -165,10 +165,14 @@ impl Frame {
         }
     }
 
-    /// Replaces the value on top, which must exist.
-    fn replace_top(&mut self, value: Value) {
-        if let Some(top) = self.stack.last_mut() {
-            *top = value;
+    /// Writes the result of an operator over the number on top, in place when
+    /// it is one too, which skips the drop.
+    #[inline(always)]
+    fn replace_number(&mut self, value: Value) {
+        match (self.stack.last_mut(), value) {
+            (Some(Value::Number(top)), Value::Number(number)) => *top = number,
+            (Some(top), value) => *top = value,
+            (None, _) => {}
         }
     }
 
@@ -1180,11 +1184,12 @@ impl Engine {
 
     /// Delivers the result of a fused operator: a comparison that a branch is
     /// waiting for takes it without going through the stack.
+    #[inline(always)]
     fn fused(&mut self, chunk: &Chunk, frame: &mut Frame, value: Value) -> Result<(), Unwind> {
         if let Value::Bool(truth) = value
             && let Some(&Op::JumpIfFalse(offset)) = chunk.code.get(frame.ip)
         {
-            if truth && chunk.code.get(frame.ip + 1) == Some(&Op::Pop) {
+            if truth && matches!(chunk.code.get(frame.ip + 1), Some(Op::Pop)) {
                 frame.ip += 2;
                 return Ok(());
             }
@@ -1343,7 +1348,7 @@ impl Engine {
                         && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
                     {
                         frame.ip += 1;
-                        frame.replace_top(value);
+                        frame.replace_number(value);
                     } else {
                         let value = frame.reg(slot).clone();
                         self.check_tdz(&chunk, frame.ip, &value)?;
@@ -1358,7 +1363,7 @@ impl Engine {
                         && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
                     {
                         frame.ip += 1;
-                        frame.replace_top(value);
+                        frame.replace_number(value);
                     } else {
                         frame.push(Value::Number(b));
                     }
@@ -1541,6 +1546,7 @@ impl Engine {
                     self.copy_properties(object, &source)?;
                 }
                 Op::NameFunction(prefix) => {
+                    let prefix = PREFIXES.get(prefix as usize).copied().unwrap_or("");
                     let (function, key) = (frame.pop(), frame.pop());
                     let key = self.to_primitive(&key, Hint::Text)?;
                     let symbol = match &key {
@@ -1864,7 +1870,7 @@ impl Engine {
                 | Op::UShr => {
                     if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..] {
                         frame.stack.pop();
-                        frame.replace_top(Value::Number(arithmetic(op, a, b)));
+                        frame.replace_number(Value::Number(arithmetic(op, a, b)));
                         continue;
                     }
                     let (right, left) = (frame.pop(), frame.pop());
@@ -3992,7 +3998,7 @@ fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
 }
 
 /// What the binary operator `op` makes of two numbers.
-#[inline]
+#[inline(always)]
 fn number_op(op: Option<&Op>, a: f64, b: f64) -> Option<Value> {
     let op = *op?;
     Some(match op {
@@ -4018,6 +4024,7 @@ fn number_op(op: Option<&Op>, a: f64, b: f64) -> Option<Value> {
     })
 }
 
+#[inline(always)]
 fn arithmetic(op: Op, a: f64, b: f64) -> f64 {
     let shift = || int32(b) as u32 & 31;
     match op {
