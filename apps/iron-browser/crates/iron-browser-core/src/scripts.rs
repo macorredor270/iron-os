@@ -2000,6 +2000,60 @@ mod tests {
     }
 
     #[test]
+    fn the_canvas_composites_shadows_patterns_and_tells_what_is_inside() {
+        let source = "<body><p id='a'></p><script>\
+            var el=document.createElement('canvas');el.width=40;el.height=40;var c=el.getContext('2d');\
+            var px=function(x,y){return Array.from(c.getImageData(x,y,1,1).data).join(' ')};var r=[];\
+            c.fillStyle='#f00';c.fillRect(0,0,10,10);c.globalCompositeOperation='destination-out';c.fillRect(0,0,5,10);\
+            r.push(px(2,2),px(7,2));\
+            c.globalCompositeOperation='source-in';c.fillStyle='#00f';c.fillRect(5,0,20,10);r.push(px(7,2),px(20,2));\
+            c.globalCompositeOperation='source-over';c.shadowColor='#0f0';c.shadowOffsetX=20;c.fillStyle='#f00';\
+            c.fillRect(0,20,10,10);r.push(px(25,25),px(5,25));c.shadowColor='transparent';\
+            c.filter='invert(1)';c.fillRect(30,30,5,5);r.push(px(32,32));c.filter='none';\
+            var t=document.createElement('canvas');t.width=2;t.height=1;t.getContext('2d').fillRect(0,0,1,1);\
+            c.clearRect(0,0,40,40);c.fillStyle=c.createPattern(t,'repeat');c.fillRect(0,0,8,1);r.push(px(6,0),px(7,0));\
+            var g=c.createConicGradient(0,20,20);g.addColorStop(0,'#000');g.addColorStop(1,'#fff');\
+            c.fillStyle=g;c.fillRect(0,0,40,40);r.push(c.getImageData(10,20,1,1).data[0]>>4);\
+            c.beginPath();c.rect(0,0,10,10);r.push(c.isPointInPath(5,5),c.isPointInPath(15,5));\
+            a.textContent=r.join();</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "0 0 0 0,255 0 0 255,0 0 255 255,0 0 0 0,0 255 0 255,255 0 0 255,0 255 255 255,\
+             0 0 0 255,0 0 0 0,7,true,false"
+        );
+    }
+
+    #[test]
+    fn pictures_compression_xpath_and_the_small_apis_work() {
+        let source = "<body><ul id='u'><li class='x'>one</li><li>two</li><li class='x'>three</li></ul><p id='a'></p><script>\
+            var r=[],a=document.getElementById('a');\
+            var q=function(e){return document.evaluate(e,document,null,XPathResult.STRING_TYPE,null).stringValue};\
+            r.push(q('count(//li[@class=\"x\"])'),q('//ul/li[last()]'),q('string(//li[contains(.,\"w\")]/@class)'));\
+            var all=document.evaluate('.//*[@*[starts-with(name(),\"cla\")]]',document.body,null,7);\
+            r.push(all.snapshotLength,q('1+2*3 > 6'),q('name(//li[1]/..)'));\
+            var p=trustedTypes.createPolicy('p',{createHTML:function(s){return s+'!'}});r.push(''+p.createHTML('h'));\
+            navigator.mediaSession.metadata=new MediaMetadata({title:'t'});r.push(navigator.mediaSession.metadata.title);\
+            navigation.addEventListener('navigate',function(e){e.intercept({handler:function(){r.push('took')}})});\
+            navigation.navigate('#here');r.push(navigation.entries().length,location.hash);\
+            var o=new OffscreenCanvas(4,4);o.getContext('2d').fillRect(0,0,4,4);\
+            var z=new Blob(['abc'.repeat(100)]).stream().pipeThrough(new CompressionStream('gzip'));\
+            new Response(z).arrayBuffer().then(function(b){r.push(b.byteLength<40);\
+              return new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).text()})\
+            .then(function(t){r.push(t.length);return createImageBitmap(o,0,0,2,3)})\
+            .then(function(m){r.push(m.width,m.height);a.textContent=r.join()}).catch(function(e){a.textContent=r.join()+e});</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "2,three,,2,true,ul,h!,t,took,2,#here,true,300,2,3"
+        );
+    }
+
+    #[test]
     fn what_sites_probe_for_in_urls_attributes_and_storage() {
         let source = "<body><p id='a' data-z='1'></p><script>\
             var a=document.getElementById('a'),r='',p=new URL('http://a/?a=1&b=2&c=3').searchParams;\
@@ -2042,6 +2096,22 @@ mod tests {
         let file = |page| resolve_source(page, "file:///tmp/a");
         assert!(matches!(file("file:///tmp/p.html"), Some(Resolved::File(p)) if p == "/tmp/a"));
         assert!(file("https://example.com/").is_none());
+    }
+
+    #[test]
+    fn thousands_of_custom_properties_fit_the_step_budget() {
+        let source = "<body><p id='a' style='content:\"a;b\";x:url(c;d); color:red;color:blue'></p><script>\
+            var a=document.getElementById('a'),s=a.style,r=[s.length,s.color,s.content,s.getPropertyValue('x')];\
+            for(var i=0;i<3000;i++)s.setProperty('--c'+i,'#aabbcc');\
+            s.setProperty('--c0','1');s.removeProperty('--c1');\
+            a.textContent=r.concat(s.length,s.getPropertyValue('--c0'),s.getPropertyValue('--c2999')).join('|');</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "3|blue|\"a;b\"|url(c;d)|3002|1|#aabbcc"
+        );
     }
 
     #[test]

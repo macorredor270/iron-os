@@ -32,11 +32,6 @@ fn this_text(engine: &mut Engine, this: &Value) -> Result<Text, JsError> {
     }
 }
 
-fn this_chars(engine: &mut Engine, this: &Value) -> Result<Rc<[char]>, JsError> {
-    let text = this_text(engine, this)?;
-    Ok(engine.chars_of(&text))
-}
-
 fn text(chars: &[char]) -> Value {
     Value::str(&chars.iter().collect::<String>())
 }
@@ -54,14 +49,39 @@ fn seek(chars: &[char], needle: &[char], from: usize) -> Option<usize> {
     (from..=last).find(|at| chars[*at..].starts_with(needle))
 }
 
+/// The unit where `needle` is in `text`, starting the search at unit `from`.
+/// A needle with half a pair may match inside a character, so only then are
+/// the units compared one by one.
+fn search(text: &Text, needle: &str, from: usize) -> Option<usize> {
+    if !units::is_well_formed(needle) {
+        let chars: Vec<char> = units::units(text).collect();
+        let needle: Vec<char> = units::units(needle).collect();
+        return seek(&chars, &needle, from);
+    }
+    if needle.is_empty() {
+        return (from <= text.units_len()).then_some(from);
+    }
+    let (mut byte, second) = text.byte_of(from);
+    if second {
+        byte += text[byte..].chars().next()?.len_utf8();
+    }
+    text[byte..].find(needle).map(|at| text.unit_of(byte + at))
+}
+
+/// Whether the units of `text` from `at` on are those of `needle`.
+fn sits_at(text: &Text, needle: &str, at: usize) -> bool {
+    let end = at + units::count(needle);
+    end <= text.units_len() && *text.slice_units(at, end) == *needle
+}
+
 /// The needle of `includes` and company, which cannot be a regular expression.
-fn needle(engine: &mut Engine, args: &[Value]) -> Result<Vec<char>, JsError> {
+fn needle(engine: &mut Engine, args: &[Value]) -> Result<String, JsError> {
     if let Some(Value::Object(id)) = args.first()
         && matches!(engine.heap().get(*id), Some(Object::RegExp { .. }))
     {
         return fail("TypeError: First argument must not be a regular expression");
     }
-    Ok(units::units(&text_argument(engine, args, 0)?).collect())
+    text_argument(engine, args, 0)
 }
 
 // ------------------------------------------------------------------- reading
@@ -94,18 +114,14 @@ fn code_at<const POINT: bool>(engine: &mut Engine, this: Value, args: &[Value]) 
 }
 
 fn at(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
+    let text = this_text(engine, &this)?;
     let index = integer(engine, args, 0, 0.0)?;
-    let index = if index < 0.0 {
-        index + chars.len() as f64
-    } else {
-        index
-    };
-    Ok(if (0.0..chars.len() as f64).contains(&index) {
-        text(&[chars[index as usize]])
-    } else {
-        Value::Undefined
-    })
+    let length = text.units_len() as f64;
+    let index = if index < 0.0 { index + length } else { index };
+    let found = (index >= 0.0).then(|| text.unit_at(index as usize));
+    Ok(found
+        .flatten()
+        .map_or(Value::Undefined, |c| self::text(&[c])))
 }
 
 /// A position clamped to the text; negative ones are the start.
@@ -123,72 +139,86 @@ fn clamped(
 fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = this_text(engine, &this)?;
     let needle = text_argument(engine, args, 0)?;
-    if text.is_ascii() {
-        let from = clamped(engine, args, 1, text.len(), 0)?;
-        return found(text[from..].find(&needle).map(|at| at + from));
-    }
-    let chars = engine.chars_of(&text);
-    let from = clamped(engine, args, 1, chars.len(), 0)?;
-    let needle: Vec<char> = units::units(&needle).collect();
-    found(seek(&chars, &needle, from))
+    let from = clamped(engine, args, 1, text.units_len(), 0)?;
+    found(search(&text, &needle, from))
 }
 
 fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
-    let needle: Vec<char> = units::units(&text_argument(engine, args, 0)?).collect();
+    let text = this_text(engine, &this)?;
+    let needle = text_argument(engine, args, 0)?;
     let last = match engine.number_of(&argument(args, 1))? {
-        from if from.is_nan() => chars.len(),
+        from if from.is_nan() => text.units_len(),
         from => from.max(0.0) as usize,
     };
-    let Some(end) = chars.len().checked_sub(needle.len()) else {
+    let Some(end) = text.units_len().checked_sub(units::count(&needle)) else {
         return found(None);
     };
-    found((0..=end.min(last)).rfind(|at| chars[*at..].starts_with(&needle)))
+    let last = last.min(end);
+    if needle.is_empty() || !units::is_well_formed(&needle) {
+        return found((0..=last).rfind(|at| sits_at(&text, &needle, *at)));
+    }
+    let (byte, _) = text.byte_of(last);
+    if sits_at(&text, &needle, last) {
+        return found(Some(last));
+    }
+    // Every earlier match ends before one starting at `byte` would.
+    let mut end = (byte + needle.len() - 1).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    found(text[..end].rfind(&needle).map(|at| text.unit_of(at)))
 }
 
 fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
+    let text = this_text(engine, &this)?;
     let needle = needle(engine, args)?;
-    let from = clamped(engine, args, 1, chars.len(), 0)?;
-    Ok(Value::Bool(seek(&chars, &needle, from).is_some()))
+    let from = clamped(engine, args, 1, text.units_len(), 0)?;
+    Ok(Value::Bool(search(&text, &needle, from).is_some()))
 }
 
 fn starts_with(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
+    let text = this_text(engine, &this)?;
     let needle = needle(engine, args)?;
-    let from = clamped(engine, args, 1, chars.len(), 0)?;
-    Ok(Value::Bool(chars[from..].starts_with(&needle)))
+    let from = clamped(engine, args, 1, text.units_len(), 0)?;
+    Ok(Value::Bool(sits_at(&text, &needle, from)))
 }
 
 fn ends_with(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
+    let text = this_text(engine, &this)?;
     let needle = needle(engine, args)?;
-    let end = clamped(engine, args, 1, chars.len(), chars.len())?;
-    Ok(Value::Bool(chars[..end].ends_with(&needle)))
+    let length = text.units_len();
+    let end = clamped(engine, args, 1, length, length)?;
+    let start = end.checked_sub(units::count(&needle));
+    Ok(Value::Bool(
+        start.is_some_and(|at| sits_at(&text, &needle, at)),
+    ))
 }
 
 // ------------------------------------------------------------------- cutting
 
 fn slice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
-    let start = position(engine, args, 0, chars.len(), 0)?;
-    let end = position(engine, args, 1, chars.len(), chars.len())?;
-    Ok(text(&chars[start..end.max(start)]))
+    let text = this_text(engine, &this)?;
+    let length = text.units_len();
+    let start = position(engine, args, 0, length, 0)?;
+    let end = position(engine, args, 1, length, length)?;
+    Ok(Value::Str(text.slice_units(start, end.max(start))))
 }
 
 fn substring(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
-    let start = clamped(engine, args, 0, chars.len(), 0)?;
-    let end = clamped(engine, args, 1, chars.len(), chars.len())?;
-    Ok(text(&chars[start.min(end)..start.max(end)]))
+    let text = this_text(engine, &this)?;
+    let length = text.units_len();
+    let start = clamped(engine, args, 0, length, 0)?;
+    let end = clamped(engine, args, 1, length, length)?;
+    Ok(Value::Str(text.slice_units(start.min(end), start.max(end))))
 }
 
 fn substr(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
-    let start = position(engine, args, 0, chars.len(), 0)?;
-    let rest = chars.len() - start;
+    let text = this_text(engine, &this)?;
+    let length = text.units_len();
+    let start = position(engine, args, 0, length, 0)?;
+    let rest = length - start;
     let count = clamped(engine, args, 1, rest, rest)?;
-    Ok(text(&chars[start..start + count]))
+    Ok(Value::Str(text.slice_units(start, start + count)))
 }
 
 fn split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -208,8 +238,20 @@ fn split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
             .take(limit)
             .map(|c| Value::str(c.encode_utf8(&mut buffer)))
             .collect()
-    } else {
+    } else if units::is_well_formed(&separator) {
         text.split(&separator).take(limit).map(Value::str).collect()
+    } else {
+        let (mut parts, mut done) = (Vec::new(), 0);
+        while parts.len() < limit {
+            let place = search(&text, &separator, done);
+            let end = place.unwrap_or(text.units_len());
+            parts.push(Value::Str(text.slice_units(done, end)));
+            if place.is_none() {
+                break;
+            }
+            done = end + units::count(&separator);
+        }
+        parts
     };
     Ok(make_array(engine, parts))
 }
@@ -229,6 +271,9 @@ fn trim<const START: bool, const END: bool>(engine: &mut Engine, this: Value, _:
     }
     if END {
         rest = rest.trim_end_matches(is_space);
+    }
+    if rest.len() == text.len() {
+        return Ok(Value::Str(text));
     }
     Ok(Value::str(rest))
 }
@@ -250,7 +295,7 @@ fn pad<const START: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> R
         Value::Undefined => String::from(" "),
         value => engine.text_of(&value)?,
     };
-    let missing = wanted - units::count(&text) as f64;
+    let missing = wanted - text.units_len() as f64;
     if missing <= 0.0 || filler.is_empty() {
         return Ok(Value::Str(text));
     }
@@ -302,8 +347,9 @@ fn itself(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 }
 
 fn iterate(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    let chars = this_chars(engine, &this)?;
-    let items = chars.iter().map(|c| text(&[*c])).collect();
+    let text = this_text(engine, &this)?;
+    let chars = engine.chars_of(&text);
+    let items = chars.iter().map(|c| self::text(&[*c])).collect();
     Ok(engine.iterator_over(items))
 }
 
@@ -426,8 +472,13 @@ fn normalize(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 /// Kind of character and its letter, which decide first; then accent and case.
-fn weight(c: char) -> ((u8, char), char, bool) {
-    let (bare, mark) = decompose(c).unwrap_or((c, '\0'));
+/// In Spanish `ñ` is a letter of its own, between `n` and `o`.
+fn weight(c: char, spanish: bool) -> ((u8, char, bool), char, bool) {
+    let (bare, mut mark) = decompose(c).unwrap_or((c, '\0'));
+    let own = spanish && mark == '\u{303}' && matches!(bare, 'n' | 'N');
+    if own {
+        mark = '\0';
+    }
     let letter = bare.to_lowercase().next().unwrap_or(bare);
     let kind = match bare {
         c if is_space(c) => 0,
@@ -435,7 +486,7 @@ fn weight(c: char) -> ((u8, char), char, bool) {
         c if c.is_alphabetic() => 3,
         _ => 1,
     };
-    ((kind, letter), mark, bare.is_uppercase())
+    ((kind, letter, own), mark, bare.is_uppercase())
 }
 
 /// The run of digits at the start of `chars`, without leading zeros.
@@ -446,7 +497,12 @@ fn digits(chars: &[char]) -> (&[char], &[char]) {
 }
 
 /// The order by letters, by accents and by case.
-pub(crate) fn collate_levels(left: &str, right: &str, numeric: bool) -> [Ordering; 3] {
+pub(crate) fn collate_levels(
+    left: &str,
+    right: &str,
+    numeric: bool,
+    spanish: bool,
+) -> [Ordering; 3] {
     let left: Vec<char> = left.chars().collect();
     let right: Vec<char> = right.chars().collect();
     let (mut a, mut b) = (&left[..], &right[..]);
@@ -464,7 +520,7 @@ pub(crate) fn collate_levels(left: &str, right: &str, numeric: bool) -> [Orderin
             (a, b) = (a_rest, b_rest);
             continue;
         }
-        let (one, two) = (weight(*first), weight(*second));
+        let (one, two) = (weight(*first, spanish), weight(*second, spanish));
         let order = one.0.cmp(&two.0);
         if order.is_ne() {
             return [order, accent, case];

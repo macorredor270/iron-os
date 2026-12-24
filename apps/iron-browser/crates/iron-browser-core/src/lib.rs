@@ -20,6 +20,7 @@ mod chrome;
 pub mod forms;
 pub mod gui;
 mod media;
+mod motion;
 mod page_dom;
 pub mod scripts;
 pub mod scrollers;

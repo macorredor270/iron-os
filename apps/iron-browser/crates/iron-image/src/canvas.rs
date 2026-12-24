@@ -33,8 +33,26 @@ pub fn fill(
     paint: &dyn Fn(f64, f64) -> [u8; 4],
 ) {
     let (w, h) = (img.width, img.height);
-    // shortcut: clip masks are rebuilt on every fill; cache them if clipped
-    // animations get slow.
+    let mask = mask(w, h, clips);
+    scan(w, h, polys, even_odd, &mut |at, c| {
+        let c = c * mask.as_ref().map_or(1.0, |m| m[at]);
+        let px = &mut img.rgba[at * 4..at * 4 + 4];
+        if erase {
+            px[3] = (f32::from(px[3]) * (1.0 - c) + 0.5) as u8;
+            // Nothing has no colour.
+            if px[3] == 0 {
+                px.fill(0);
+            }
+        } else {
+            let [r, g, b, a] = paint((at % w) as f64 + 0.5, (at / w) as f64 + 0.5);
+            over(px, [r, g, b], c * f32::from(a) / 255.0);
+        }
+    });
+}
+
+// shortcut: clip masks are rebuilt on every fill; cache them if clipped
+// animations get slow.
+fn mask(w: usize, h: usize, clips: &[(Polys, bool)]) -> Option<Vec<f32>> {
     let mut mask: Option<Vec<f32>> = None;
     for (clip, rule) in clips {
         let mut next = alloc::vec![0f32; w * h];
@@ -43,16 +61,69 @@ pub fn fill(
         });
         mask = Some(next);
     }
-    scan(w, h, polys, even_odd, &mut |at, c| {
-        let c = c * mask.as_ref().map_or(1.0, |m| m[at]);
-        let px = &mut img.rgba[at * 4..at * 4 + 4];
-        if erase {
-            px[3] = (f32::from(px[3]) * (1.0 - c) + 0.5) as u8;
+    mask
+}
+
+/// Draws `layer`, whose corner is at `(x, y)` of `img`, with a
+/// `globalCompositeOperation`, inside every clip.
+pub fn composite(
+    img: &mut Image,
+    layer: &Image,
+    (x, y): (i32, i32),
+    clips: &[(Polys, bool)],
+    mode: &str,
+) {
+    let mask = mask(img.width, img.height, clips);
+    for (at, px) in img.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let m = mask.as_ref().map_or(1.0, |m| m[at]);
+        let (lx, ly) = ((at % img.width) as i32 - x, (at / img.width) as i32 - y);
+        let inside =
+            lx >= 0 && ly >= 0 && (lx as usize) < layer.width && (ly as usize) < layer.height;
+        let src = if inside {
+            layer.get(lx as usize, ly as usize)
         } else {
-            let [r, g, b, a] = paint((at % w) as f64 + 0.5, (at / w) as f64 + 0.5);
-            over(px, [r, g, b], c * f32::from(a) / 255.0);
+            [0; 4]
+        };
+        let (a, b) = (f32::from(src[3]) / 255.0, f32::from(px[3]) / 255.0);
+        // What the source and what is there keep of themselves.
+        let (fa, fb) = match mode {
+            "destination-over" => (1.0 - b, 1.0),
+            "source-in" => (b, 0.0),
+            "destination-in" => (0.0, a),
+            "source-out" => (1.0 - b, 0.0),
+            "destination-out" => (0.0, 1.0 - a),
+            "source-atop" => (b, 1.0 - a),
+            "destination-atop" => (1.0 - b, a),
+            "xor" => (1.0 - b, 1.0 - a),
+            "copy" => (1.0, 0.0),
+            "lighter" => (1.0, 1.0),
+            _ => (1.0, 1.0 - a),
+        };
+        if m <= 0.0 || (a == 0.0 && fb == 1.0) {
+            continue;
         }
-    });
+        let out = (a * fa + b * fb).min(1.0);
+        let new_a = b + (out - b) * m;
+        for k in 0..3 {
+            let (s, d) = (f32::from(src[k]) / 255.0, f32::from(px[k]) / 255.0);
+            let screen = d + s - d * s;
+            let blended = match mode {
+                "multiply" => d * s,
+                "screen" => screen,
+                "overlay" if d <= 0.5 => 2.0 * d * s,
+                "overlay" => 1.0 - 2.0 * (1.0 - d) * (1.0 - s),
+                "darken" => d.min(s),
+                "lighten" => d.max(s),
+                "difference" => (d - s).max(s - d),
+                _ => s,
+            };
+            let s = s + (blended - s) * b;
+            let premultiplied = (a * fa * s + b * fb * d).min(1.0);
+            let mixed = d * b + (premultiplied - d * b) * m;
+            px[k] = (mixed / new_a.max(1e-6) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        }
+        px[3] = (new_a * 255.0 + 0.5) as u8;
+    }
 }
 
 #[cfg(test)]

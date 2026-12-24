@@ -499,22 +499,28 @@
 
   // ---- styles ----
   // Splits at a character, outside quotes and brackets.
+  // One `split` over the whole text: reading it a character at a time copies it
+  // each time, which a long style attribute makes quadratic.
+  var CSS_MARKS = /(\\[^]|["'()\[\]{}; ])/;
   function splitCss(text, mark) {
-    var out = [], from = 0, depth = 0, quote = '';
-    for (var i = 0; i < text.length; i += 1) {
-      var c = text.charAt(i);
-      if (c === '\\') i += 1;
-      else if (quote) { if (c === quote) quote = ''; }
-      else if (c === '"' || c === "'") quote = c;
-      else if (c === '(' || c === '[' || c === '{') depth += 1;
-      else if (c === ')' || c === ']' || c === '}') depth -= 1;
-      else if (c === mark && !depth) { out.push(text.slice(from, i)); from = i + 1; }
+    var out = [], part = '', depth = 0, quote = '';
+    var tokens = text.split(CSS_MARKS);
+    for (var i = 0; i < tokens.length; i += 1) {
+      var c = tokens[i];
+      if (c.length === 1) {
+        if (quote) { if (c === quote) quote = ''; }
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[' || c === '{') depth += 1;
+        else if (c === ')' || c === ']' || c === '}') depth -= 1;
+        else if (c === mark && !depth) { out.push(part); part = ''; continue; }
+      }
+      part += c;
     }
-    out.push(text.slice(from));
+    out.push(part);
     return out;
   }
   function declarations(text) {
-    var out = [];
+    var out = [], at = new Map();
     splitCss(text.replace(/\/\*[^]*?\*\//g, ''), ';').forEach(function (part) {
       var colon = part.indexOf(':');
       if (colon < 1) return;
@@ -522,11 +528,14 @@
       if (name.slice(0, 2) !== '--') name = name.toLowerCase();
       var important = /\s*!\s*important$/i.exec(value);
       if (important) value = value.slice(0, important.index);
-      out = out.filter(function (d) { return d[0] !== name; });
-      if (value) out.push([name, value, important ? 'important' : '']);
+      // The last one wins, and takes its place in the order.
+      if (at.has(name)) out[at.get(name)] = null;
+      at.delete(name);
+      if (value) { at.set(name, out.length); out.push([name, value, important ? 'important' : '']); }
     });
-    return out;
+    return out.filter(Boolean);
   }
+  function written(d) { return d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';'; }
   var SIDES = ['top', 'right', 'bottom', 'left'];
   // `margin: 1px 2px` seen as `margin-left`.
   function fromShorthand(all, name) {
@@ -542,13 +551,21 @@
     // What is declared, read again when the text it came from changes.
     $all() {
       var text = this.$text();
-      if (this.$seen !== text) { this.$seen = text; this.$parsed = declarations(text); }
+      if (this.$seen !== text) this.$keep(text, declarations(text), false);
       return this.$parsed;
     }
-    get cssText() { return this.$all().map(function (d) { return d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';'; }).join(' '); }
+    // `ours`: the text is exactly how `all` is written, so one can be appended.
+    $keep(text, all, ours) {
+      var at = new Map();
+      for (var i = 0; i < all.length; i += 1) at.set(all[i][0], i);
+      this.$seen = text; this.$parsed = all; this.$at = at; this.$ours = ours;
+    }
+    get cssText() { return this.$all().map(written).join(' '); }
     set cssText(value) { this.$save(declarations(String(value))); }
     $save(all) {
-      this.$store(all.map(function (d) { return d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';'; }).join(' '));
+      var text = all.map(written).join(' ');
+      this.$store(text);
+      this.$keep(this.$text(), all, this.$text() === text);
     }
     get length() { return this.$all().length; }
     get parentRule() { return null; }
@@ -570,16 +587,22 @@
       value = value === null || value === undefined ? '' : String(value).trim();
       if (!value) { this.removeProperty(name); return; }
       if (/[;{}]/.test(splitCss(value, ';')[1] === undefined ? '' : ';')) return;
-      var all = this.$all().slice(), entry = [name, value, priority ? 'important' : ''];
-      for (var i = 0; i < all.length; i += 1) {
-        if (all[i][0] === name) {
-          if (all[i][1] === value && all[i][2] === entry[2]) return;
-          all[i] = entry;
-          return this.$save(all);
-        }
+      var all = this.$all(), entry = [name, value, priority ? 'important' : ''], i = this.$at.get(name);
+      if (i !== undefined) {
+        if (all[i][1] === value && all[i][2] === entry[2]) return;
+        all = all.slice();
+        all[i] = entry;
+        return this.$save(all);
       }
+      if (!this.$ours || !all.length) return this.$save(all.concat([entry]));
+      // A new name goes at the end: a script that sets thousands of custom
+      // properties does not write the earlier ones again each time.
+      var text = this.$seen + ' ' + written(entry);
+      this.$store(text);
+      if (this.$text() !== text) { this.$seen = undefined; return; }
+      this.$at.set(name, all.length);
       all.push(entry);
-      this.$save(all);
+      this.$seen = text;
     }
     removeProperty(name) {
       name = this.$name(name);
@@ -1786,6 +1809,18 @@
   reflect(HTMLScriptElement, 'text', 'type charset crossOrigin integrity referrerPolicy fetchPriority event htmlFor:for');
   reflect(HTMLScriptElement, 'flag', 'defer noModule');
   var webgl, evaluate = w.eval;
+  // XPath is evaluated only for the pages that use it.
+  var paths;
+  function xpath() { return paths || (paths = evaluate(dom.gl('xpath'))(w)); }
+  class XPathEvaluator {
+    evaluate(expression, context, resolver, type) { return xpath().evaluate(expression, context, type); }
+    createExpression(expression) { return xpath().compile(expression); }
+    createNSResolver(node) { return node; }
+  }
+  w.XPathEvaluator = XPathEvaluator;
+  w.XPathResult = { ANY_TYPE: 0, NUMBER_TYPE: 1, STRING_TYPE: 2, BOOLEAN_TYPE: 3, UNORDERED_NODE_ITERATOR_TYPE: 4,
+    ORDERED_NODE_ITERATOR_TYPE: 5, UNORDERED_NODE_SNAPSHOT_TYPE: 6, ORDERED_NODE_SNAPSHOT_TYPE: 7,
+    ANY_UNORDERED_NODE_TYPE: 8, FIRST_ORDERED_NODE_TYPE: 9 };
   var HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', {
     getContext: function getContext(kind, attributes) {
       // WebGL is evaluated only for the pages that ask for it.
@@ -2011,10 +2046,33 @@
     }
   }
 
+  class CanvasPattern {
+    constructor(image, x, y) { this.$image = image; this.$x = x; this.$y = y; this.$m = [1, 0, 0, 1, 0, 0]; }
+    setTransform(o) {
+      o = o || {};
+      var m = [o.a === undefined ? 1 : +o.a, +o.b || 0, +o.c || 0, o.d === undefined ? 1 : +o.d, +o.e || 0, +o.f || 0];
+      if (finite(m)) this.$m = m;
+    }
+  }
+  var COMPOSITES = ('source-over source-in source-out source-atop destination-over destination-in destination-out ' +
+    'destination-atop lighter copy xor multiply screen overlay darken lighten difference').split(' ');
+  function winds(subs, x, y, even) {
+    var turns = 0;
+    subs.forEach(function (s) {
+      for (var i = 0; i < s.p.length; i++) {
+        var a = s.p[i], b = s.p[(i + 1) % s.p.length];
+        if ((a[1] <= y) === (b[1] <= y)) continue;
+        if (x < a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])) turns += b[1] > a[1] ? 1 : -1;
+      }
+    });
+    return even ? !!(turns & 1) : turns !== 0;
+  }
+
   var START = {
     fill: '#000000', stroke: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10,
     globalAlpha: 1, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
-    m: [1, 0, 0, 1, 0, 0], clips: ''
+    globalCompositeOperation: 'source-over', filter: 'none', shadowColor: 'rgba(0, 0, 0, 0)', shadowBlur: 0,
+    shadowOffsetX: 0, shadowOffsetY: 0, m: [1, 0, 0, 1, 0, 0], clips: ''
   };
   class CanvasRenderingContext2D {
     constructor(canvas) { this.canvas = canvas; this.$size(); }
@@ -2049,6 +2107,12 @@
     rotate(a) { this.transform(Math.cos(a), Math.sin(a), -Math.sin(a), Math.cos(a), 0, 0); }
     beginPath() { this.$check(); this.$path = new Path2D(); this.$path.$m = this.$s.m; }
     $paint(style) {
+      if (style instanceof CanvasPattern) {
+        var undo = inverse(mul(this.$s.m, style.$m)), image = style.$image;
+        var shown = image instanceof HTMLCanvasElement ? [1, 1, 1, 1] : dom.canvas.call(image, 'source');
+        if (!undo || !shown) return null;
+        return { source: image, text: [3].concat(undo, style.$x, style.$y, shown[2] / shown[0], shown[3] / shown[1]).join(' ') };
+      }
       if (style instanceof CanvasGradient) {
         var back = inverse(this.$s.m);
         if (!back || !style.$stops.length) return null;
@@ -2058,8 +2122,14 @@
     }
     $fill(subs, paint, rule, erase, source, alpha) {
       if (paint === null) return;
-      dom.canvas.call(this.canvas, 'fill', join(subs), paint, alpha === undefined ? this.$s.globalAlpha : alpha,
-        rule || 'nonzero', erase || '', this.$s.clips, source);
+      if (typeof paint === 'object') { source = paint.source; paint = paint.text; }
+      var s = this.$s, effects = s.filter === 'none' ? '' : s.filter, c = color(s.shadowColor);
+      if (c && c[3] && (s.shadowBlur || s.shadowOffsetX || s.shadowOffsetY)) {
+        effects += ' drop-shadow(' + Math.round(s.shadowOffsetX) + 'px ' + Math.round(s.shadowOffsetY) + 'px ' +
+          Math.round(s.shadowBlur / 2) + 'px rgba(' + c[0] + ', ' + c[1] + ', ' + c[2] + ', ' + c[3] / 255 + '))';
+      }
+      dom.canvas.call(this.canvas, 'fill', join(subs), paint, alpha === undefined ? s.globalAlpha : alpha,
+        rule || 'nonzero', erase || '', s.clips, source, s.globalCompositeOperation, effects.trim());
     }
     // A Path2D is in the canvas's space; the current path is already placed.
     $subs(path) {
@@ -2097,6 +2167,28 @@
     createLinearGradient(x0, y0, x1, y1) {
       if (!finite([x0, y0, x1, y1])) throw new TypeError('The gradient line is not finite.');
       return new CanvasGradient(0, [+x0, +y0, 0, +x1, +y1, 0]);
+    }
+    createConicGradient(start, x, y) {
+      if (!finite([start, x, y])) throw new TypeError('The conic gradient is not finite.');
+      return new CanvasGradient(2, [+x, +y, +start, 0, 0, 0]);
+    }
+    createPattern(image, repetition) {
+      if (image && image.$canvas) image = image.$canvas;
+      var how = { '': [1, 1], repeat: [1, 1], 'repeat-x': [1, 0], 'repeat-y': [0, 1], 'no-repeat': [0, 0] }[repetition || ''];
+      if (!how) throw new DOMException('Not a repetition.', 'SyntaxError');
+      if (!(image instanceof HTMLCanvasElement || image instanceof HTMLImageElement)) throw new TypeError('createPattern takes an image or a canvas.');
+      return new CanvasPattern(image, how[0], how[1]);
+    }
+    isPointInPath(path, x, y, rule) {
+      this.$check();
+      if (!(path instanceof Path2D)) { rule = y; y = x; x = path; path = null; }
+      return finite([x, y]) && winds(this.$subs(path), +x, +y, rule === 'evenodd');
+    }
+    isPointInStroke(path, x, y) {
+      this.$check();
+      if (!(path instanceof Path2D)) { y = x; x = path; path = null; }
+      var s = this.$s, m = s.m, width = s.lineWidth * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+      return finite([x, y]) && winds(outline(this.$subs(path), width, s.lineCap, s.lineJoin, s.miterLimit), +x, +y);
     }
     createRadialGradient(x0, y0, r0, x1, y1, r1) {
       if (!finite([x0, y0, r0, x1, y1, r1])) throw new TypeError('The gradient circles are not finite.');
@@ -2149,6 +2241,8 @@
     }
     drawImage(image, a, b, c, d, e, f, g, h) {
       this.$check();
+      // An OffscreenCanvas and an ImageBitmap hold their pixels in a canvas.
+      if (image && image.$canvas) image = image.$canvas;
       var nw, nh, kx = 1, ky = 1;
       if (image instanceof HTMLCanvasElement) { nw = image.width; nh = image.height; }
       else if (image instanceof HTMLImageElement) {
@@ -2198,18 +2292,22 @@
     var name = pair.split(':')[0], key = pair.split(':')[1];
     Object.defineProperty(CanvasRenderingContext2D.prototype, name, {
       get: function () { return this.$s[key]; },
-      set: function (v) { if (v instanceof CanvasGradient || typeof v === 'string' && color(v)) this.$s[key] = v; }
+      set: function (v) { if (v instanceof CanvasGradient || v instanceof CanvasPattern || typeof v === 'string' && color(v)) this.$s[key] = v; }
     });
   });
-  ['lineWidth', 'miterLimit', 'globalAlpha', 'lineCap', 'lineJoin', 'font', 'textAlign', 'textBaseline'].forEach(function (name) {
+  ['lineWidth', 'miterLimit', 'globalAlpha', 'lineCap', 'lineJoin', 'font', 'textAlign', 'textBaseline',
+    'globalCompositeOperation', 'filter', 'shadowColor', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY'].forEach(function (name) {
     Object.defineProperty(CanvasRenderingContext2D.prototype, name, {
       get: function () { return this.$s[name]; },
       set: function (v) {
         var old = START[name];
         if (typeof old === 'number') {
           v = +v;
-          if (!(isFinite(v) && (name === 'globalAlpha' ? v >= 0 && v <= 1 : v > 0))) return;
-        }
+          var fits = name === 'globalAlpha' ? v >= 0 && v <= 1 : name === 'shadowBlur' ? v >= 0 :
+            name.indexOf('shadowOffset') === 0 || v > 0;
+          if (!(isFinite(v) && fits)) return;
+        } else if (name === 'globalCompositeOperation' && COMPOSITES.indexOf(v) < 0 ||
+          name === 'shadowColor' && !color(String(v))) return;
         this.$s[name] = v;
       }
     });
@@ -2223,6 +2321,66 @@
   });
   w.Path2D = Path2D;
   w.CanvasGradient = CanvasGradient;
+  w.CanvasPattern = CanvasPattern;
+
+  // A canvas nobody sees stands behind an OffscreenCanvas and an ImageBitmap.
+  function unseen(width, height) {
+    var el = w.document.createElement('canvas');
+    el.width = width; el.height = height;
+    return el;
+  }
+  class OffscreenCanvas extends w.EventTarget {
+    constructor(width, height) { super(); this.$canvas = unseen(width, height); }
+    get width() { return this.$canvas.width; }
+    set width(v) { this.$canvas.width = v; }
+    get height() { return this.$canvas.height; }
+    set height(v) { this.$canvas.height = v; }
+    // shortcut: `context.canvas` is the element behind.
+    getContext(kind, attributes) { return this.$canvas.getContext(kind, attributes); }
+    convertToBlob() {
+      var el = this.$canvas;
+      return new Promise(function (resolve, reject) {
+        el.toBlob(function (blob) { if (blob) resolve(blob); else reject(new DOMException('No picture.', 'EncodingError')); });
+      });
+    }
+    transferToImageBitmap() {
+      var taken = new ImageBitmap(this.$canvas);
+      this.$canvas = unseen(this.width, this.height);
+      return taken;
+    }
+  }
+  class ImageBitmap {
+    constructor(canvas) { if (!(canvas instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); this.$canvas = canvas; }
+    get width() { return this.$canvas ? this.$canvas.width : 0; }
+    get height() { return this.$canvas ? this.$canvas.height : 0; }
+    close() { if (this.$canvas) this.$canvas.width = 0; this.$canvas = null; }
+  }
+  function createImageBitmap(source, sx, sy, sw, sh, options) {
+    var args = arguments;
+    function bitmap(from) {
+      var crop = typeof sx === 'number', o = (crop ? options : sx) || {};
+      var width = crop ? Math.abs(sw) : from.naturalWidth || from.videoWidth || from.width;
+      var height = crop ? Math.abs(sh) : from.naturalHeight || from.videoHeight || from.height;
+      if (!width || !height) throw new DOMException('The source has no size.', 'InvalidStateError');
+      var out = unseen(o.resizeWidth || width, o.resizeHeight || height), pen = out.getContext('2d');
+      var whole = from.data && !from.tagName;
+      if (whole) { from = unseen(from.width, from.height); from.getContext('2d').putImageData(source, 0, 0); }
+      if (crop) pen.drawImage(from, sx, sy, sw, sh, 0, 0, out.width, out.height);
+      else pen.drawImage(from, 0, 0, out.width, out.height);
+      return new ImageBitmap(out);
+    }
+    return new Promise(function (resolve, reject) {
+      if (args.length === 0 || !source) throw new TypeError('createImageBitmap takes a picture.');
+      if (!(source instanceof w.Blob)) return resolve(bitmap(source.$canvas || source));
+      var image = w.document.createElement('img'), url = w.URL.createObjectURL(source);
+      image.onload = function () { w.URL.revokeObjectURL(url); try { resolve(bitmap(image)); } catch (e) { reject(e); } };
+      image.onerror = function () { w.URL.revokeObjectURL(url); reject(new DOMException('Not a picture.', 'InvalidStateError')); };
+      image.src = url;
+    });
+  }
+  w.OffscreenCanvas = OffscreenCanvas;
+  w.ImageBitmap = ImageBitmap;
+  w.createImageBitmap = createImageBitmap;
   w.CanvasRenderingContext2D = CanvasRenderingContext2D;
   var HTMLMediaElement = html('HTMLMediaElement', '', {
     get textTracks() { return Array.prototype.map.call(this.querySelectorAll('track'), function (each) { return each.track; }); },
@@ -2865,6 +3023,55 @@
       }
     });
   }
+  // The Navigation API over the same entries. shortcut: `navigate` fires for
+  // calls on this object only; a followed link loads its page as before.
+  class Navigation extends w.EventTarget {
+    entries() {
+      return entries.map(function (e, i) {
+        return { url: e.url, key: 'k' + i, id: 'i' + i, index: i, sameDocument: true,
+          getState: function () { return e.state === null ? undefined : structuredClone(e.state); } };
+      });
+    }
+    get currentEntry() { return this.entries()[entry]; }
+    get canGoBack() { return entry > 0; }
+    get canGoForward() { return entry + 1 < entries.length; }
+    get transition() { return null; }
+    navigate(url, options) {
+      var to = new URL(url, here.href), o = options || {}, handlers = [], stopped = false, from = this.currentEntry;
+      var replace = o.history === 'replace';
+      var event = new w.Event('navigate', { cancelable: true });
+      Object.assign(event, { navigationType: replace ? 'replace' : 'push', canIntercept: to.origin === here.origin,
+        userInitiated: false, hashChange: to.href.split('#')[0] === here.href.split('#')[0] && !!to.hash,
+        formData: null, downloadRequest: null, info: o.info,
+        destination: { url: to.href, sameDocument: false, getState: function () { return o.state; } },
+        intercept: function (how) { stopped = true; if (how && how.handler) handlers.push(how.handler); },
+        scroll: function () {} });
+      var done;
+      if (!this.dispatchEvent(event)) done = Promise.reject(new DOMException('The navigation was cancelled.', 'AbortError'));
+      else if (stopped || event.hashChange) {
+        push(o.state, to.href, replace);
+        this.$changed(replace ? 'replace' : 'push', from);
+        done = Promise.all(handlers.map(function (h) { return h(); }));
+      } else {
+        if (replace) location.replace(to.href); else location.assign(to.href);
+        done = new Promise(function () {});
+      }
+      var self = this, finished = done.then(function () { return self.currentEntry; });
+      return { committed: finished, finished: finished };
+    }
+    $changed(type, from) {
+      var event = new w.Event('currententrychange');
+      event.navigationType = type; event.from = from;
+      this.dispatchEvent(event);
+    }
+    updateCurrentEntry(options) { entries[entry].state = structuredClone(options.state); this.$changed(null, this.currentEntry); }
+    reload() { location.reload(); }
+    back() { travel(-1); return this.$gone(); }
+    forward() { travel(1); return this.$gone(); }
+    traverseTo(key) { travel(Number(String(key).slice(1)) - entry); return this.$gone(); }
+    $gone() { var p = Promise.resolve(this.currentEntry); return { committed: p, finished: p }; }
+  }
+  w.navigation = new Navigation();
   class History {
     constructor() { illegal(); }
     get length() { return entries.length; }
@@ -2990,6 +3197,9 @@
       return new w[Class]('');
     }
     createRange() { return new Range(); }
+    evaluate(expression, context, resolver, type) { return xpath().evaluate(expression, context || this, type); }
+    createExpression(expression) { return xpath().compile(expression); }
+    createNSResolver(node) { return node; }
     createTreeWalker(root, show, filter) { return new TreeWalker(root, show, filter); }
     createNodeIterator(root, show, filter) { return new NodeIterator(root, show, filter); }
     importNode(node, deep) {
@@ -3690,6 +3900,50 @@
       return Promise.resolve({ supported: supported, smooth: supported, powerEfficient: false, configuration: config });
     }
   };
+  // Kept for the page; this browser has no media controls outside it.
+  var actions = {};
+  navigator.mediaSession = { metadata: null, playbackState: 'none',
+    setActionHandler: function (name, handler) { actions[name] = handler; }, setPositionState: function () {},
+    setCameraActive: function () {}, setMicrophoneActive: function () {} };
+  w.MediaMetadata = function MediaMetadata(init) {
+    var from = init || {};
+    this.title = String(from.title || ''); this.artist = String(from.artist || ''); this.album = String(from.album || '');
+    this.artwork = Array.from(from.artwork || []);
+  };
+  // shortcut: `require-trusted-types-for` is not enforced, so a policy only
+  // wraps what its rules return.
+  class Trusted {
+    constructor(value) { this.$value = value; }
+    toString() { return this.$value; }
+    toJSON() { return this.$value; }
+  }
+  class TrustedHTML extends Trusted {}
+  class TrustedScript extends Trusted {}
+  class TrustedScriptURL extends Trusted {}
+  var defaultPolicy = null;
+  w.trustedTypes = {
+    createPolicy: function (name, rules) {
+      var policy = { name: String(name) };
+      [['createHTML', TrustedHTML], ['createScript', TrustedScript], ['createScriptURL', TrustedScriptURL]].forEach(function (pair) {
+        policy[pair[0]] = function (input) {
+          var rule = rules && rules[pair[0]];
+          if (!rule) throw new TypeError('The policy ' + name + ' has no ' + pair[0] + '.');
+          return new pair[1](String(rule.apply(null, [String(input)].concat([].slice.call(arguments, 1)))));
+        };
+      });
+      if (policy.name === 'default') defaultPolicy = policy;
+      return policy;
+    },
+    isHTML: function (v) { return v instanceof TrustedHTML; },
+    isScript: function (v) { return v instanceof TrustedScript; },
+    isScriptURL: function (v) { return v instanceof TrustedScriptURL; },
+    emptyHTML: new TrustedHTML(''),
+    emptyScript: new TrustedScript(''),
+    get defaultPolicy() { return defaultPolicy; },
+    getAttributeType: function () { return null; },
+    getPropertyType: function () { return null; }
+  };
+  w.TrustedHTML = TrustedHTML; w.TrustedScript = TrustedScript; w.TrustedScriptURL = TrustedScriptURL;
   navigator.storage = { estimate: function () { return Promise.resolve({ quota: 0, usage: 0 }); },
     persist: function () { return Promise.resolve(false); }, persisted: function () { return Promise.resolve(false); } };
   navigator.geolocation = {

@@ -221,6 +221,33 @@ fn apply(layer: &mut Layer, filters: &[Filter]) {
     }
 }
 
+/// Applies CSS filters to straight-alpha RGBA pixels, `width` to a row.
+pub fn filter_rgba(width: usize, rgba: &mut [u8], filters: &[Filter]) {
+    if width == 0 || filters.is_empty() {
+        return;
+    }
+    let pixels = rgba.as_chunks::<4>().0.iter().map(|p| {
+        let a = u32::from(p[3]);
+        let part = |v: u8| div255(u32::from(v) * a);
+        [part(p[0]), part(p[1]), part(p[2]), p[3]]
+    });
+    let mut layer = Layer {
+        rect: Rect {
+            x: 0,
+            y: 0,
+            w: width as i32,
+            h: (rgba.len() / 4 / width) as i32,
+        },
+        pixels: pixels.collect(),
+    };
+    apply(&mut layer, filters);
+    for (to, from) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&layer.pixels) {
+        let a = u32::from(from[3]).max(1);
+        let plain = |v: u8| (u32::from(v) * 255 / a).min(255) as u8;
+        *to = [plain(from[0]), plain(from[1]), plain(from[2]), from[3]];
+    }
+}
+
 /// Whether the centre of pixel (`x`, `y`) is inside the shape laid over `area`.
 fn inside(shape: &ClipPath, area: Rect, x: i32, y: i32) -> f32 {
     let (px, py) = ((x - area.x) as f32 + 0.5, (y - area.y) as f32 + 0.5);

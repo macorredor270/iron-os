@@ -78,3 +78,36 @@ fn block_functions_reach_the_function_only_in_sloppy_mode() {
         .unwrap();
     assert_eq!(out, Value::str("undefined,function,undefined undefined"));
 }
+
+/// Minified sites nest these; a parser that tries twice per level never ends.
+#[test]
+fn nesting_parses_in_linear_time() {
+    // The parser recurses per level; the point here is time, not stack.
+    let thread = std::thread::Builder::new().stack_size(64 << 20);
+    thread.spawn(nested_forms).unwrap().join().unwrap();
+}
+
+fn nested_forms() {
+    let forms = [
+        ("(a=", "1", ")"),
+        ("async(", "1", ")"),
+        ("((a=", "1", ")=>a)"),
+        ("async(a=", "1", ")"),
+        ("(`${", "1", "}`)"),
+        ("(/[(]/,", "1", ")"),
+        ("[a=", "1", "]"),
+        ("({a=", "1", "}={})"),
+        ("([a,b=", "1", "]=[])"),
+    ];
+    for (open, middle, close) in forms {
+        let source = format!(
+            "var a, b, async = x => x; x = {}{middle}{}",
+            open.repeat(300),
+            close.repeat(300)
+        );
+        let start = std::time::Instant::now();
+        // What matters is that it answers; deep code may be refused.
+        let _ = Engine::new(Limits::default()).eval(&source);
+        assert!(start.elapsed().as_secs() < 5, "{open}");
+    }
+}
