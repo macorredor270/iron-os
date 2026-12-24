@@ -765,8 +765,6 @@ fn key_of(keysym: u32, state: u16) -> Option<browser::Key> {
     })
 }
 
-/// Graphical browser in an X11 window (B2).
-/// Runs of rows that differ between `old` (empty: nothing shown) and `new`.
 /// The command of a key with Ctrl or Alt, and F5 and F10.
 fn shortcut_of(sym: u32, state: u16) -> Option<core::tabs::Shortcut> {
     use core::tabs::Shortcut;
@@ -787,6 +785,7 @@ fn shortcut_of(sym: u32, state: u16) -> Option<core::tabs::Shortcut> {
     }
 }
 
+/// Runs of rows that differ between `old` (empty: nothing shown) and `new`.
 fn changed_rows(old: &[u32], new: &[u32], w: usize, h: usize) -> Vec<(usize, usize)> {
     let differs = |y: usize| old.is_empty() || old[y * w..(y + 1) * w] != new[y * w..(y + 1) * w];
     let mut runs = Vec::new();
@@ -805,6 +804,7 @@ fn changed_rows(old: &[u32], new: &[u32], w: usize, h: usize) -> Vec<(usize, usi
     runs
 }
 
+/// Graphical browser in an X11 window (B2).
 fn run_window(target: &str) -> ExitCode {
     use core::gui::{Event, Gui};
     let mut display = match x11::Display::open() {

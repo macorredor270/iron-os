@@ -230,19 +230,21 @@ fn turn(right: f32, up: f32) -> f32 {
 fn gradient_at(g: &Gradient, rect: Rect, x: f32, y: f32) -> Color {
     let (w, h) = (rect.w as f32, rect.h as f32);
     let (x, y) = (x - rect.x as f32, y - rect.y as f32);
-    let at = match g.shape {
+    // How far along, and how long the gradient line is in pixels.
+    let (at, length) = match g.shape {
         Shape::Conic { from, center } => {
             let resolve = |l: Length, of: i32| l.resolve(of).unwrap_or(0) as f32;
             let (cx, cy) = (resolve(center[0], rect.w), resolve(center[1], rect.h));
             // Turns clockwise from straight up.
             let at = turn(x - cx, cy - y) - (from.rem_euclid(360)) as f32 / 360.0;
-            if at < 0.0 { at + 1.0 } else { at }
+            (if at < 0.0 { at + 1.0 } else { at }, 1.0)
         }
         Shape::Linear(dx, dy) => {
             let (dx, dy) = (dx as f32 / 1000.0, dy as f32 / 1000.0);
             // The line spans the box's projection on its direction.
             let length = (w * dx.abs() + h * dy.abs()).max(1.0);
-            ((x - w / 2.0) * dx + (y - h / 2.0) * dy) / length + 0.5
+            let at = ((x - w / 2.0) * dx + (y - h / 2.0) * dy) / length + 0.5;
+            (at, length)
         }
         Shape::Radial {
             center,
@@ -269,11 +271,12 @@ fn gradient_at(g: &Gradient, rect: Rect, x: f32, y: f32) -> Color {
                 false => (rx, ry),
             };
             let (dx, dy) = ((x - cx) / rx.max(0.5), (y - cy) / ry.max(0.5));
-            iron_font::math::sqrt(dx * dx + dy * dy)
+            (iron_font::math::sqrt(dx * dx + dy * dy), rx)
         }
     };
     let mut at = (at.clamp(-100.0, 100.0) * 100_000.0) as i32;
-    let stops = &g.stops[..usize::from(g.len)];
+    let resolved = g.stops_along(length as i32);
+    let stops = &resolved[..usize::from(g.len)];
     if g.repeating {
         let (first, last) = (stops[0].1, stops[stops.len() - 1].1);
         at = first + (at - first).rem_euclid((last - first).max(1));
@@ -1314,6 +1317,7 @@ mod tests {
             stops,
             len: 2,
             repeating: false,
+            px: 0,
         };
         let rect = Rect {
             x: 0,

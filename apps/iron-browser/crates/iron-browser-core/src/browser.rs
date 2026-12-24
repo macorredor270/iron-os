@@ -715,6 +715,10 @@ pub fn resolve_href(base: &str, href: &str) -> Target {
     {
         return Target::Unsupported(String::from(href));
     }
+    // A site must not open the files of this machine.
+    if href.starts_with("file://") && Url::parse(base).is_some() {
+        return Target::Unsupported(String::from(href));
+    }
     if href.starts_with("iron://") || href.starts_with("file://") {
         return classify_input(href);
     }
@@ -3219,6 +3223,10 @@ mod tests {
         assert_eq!(
             resolve_href("https://a.org/", "javascript:void(0)"),
             Target::Unsupported("javascript:void(0)".into())
+        );
+        assert_eq!(
+            resolve_href("https://a.org/", "file:///etc/passwd"),
+            Target::Unsupported("file:///etc/passwd".into())
         );
         assert_eq!(
             resolve_href("https://a.org/", "iron-form:2:3"),

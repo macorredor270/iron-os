@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 
 use iron_layout::{
     BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, Display, Face, Layers,
-    Layout, LayoutBox, Length, ListStyle, Marker, ObjectFit, Position, Rect, TextFragment,
+    Layout, LayoutBox, Length, LineStyle, ListStyle, Marker, ObjectFit, Position, Rect,
+    TextFragment,
 };
 
 use crate::{Backgrounds, DisplayItem, Images, no_images};
@@ -62,6 +63,23 @@ impl Painter<'_> {
             // The inline-block paints itself as a child box.
             return;
         }
+        let extras = f.style.extras;
+        if let Some((dx, dy, color)) = extras.shadow {
+            list.push(DisplayItem::Text {
+                x: f.rect.x + dx,
+                y: text.y + dy,
+                text: f.text.clone(),
+                color,
+                scale: f.style.scale,
+                bold: f.style.bold,
+                px: match f.style.face {
+                    Face::Mono => 0,
+                    Face::Sans => f.style.px.max(1),
+                },
+                font: f.style.font.clone(),
+                spacing: f.style.spacing,
+            });
+        }
         list.push(DisplayItem::Text {
             x: f.rect.x,
             y: text.y,
@@ -81,18 +99,25 @@ impl Painter<'_> {
             Face::Mono => 0,
             Face::Sans => stroke,
         };
+        let thick = match i32::from(extras.thickness) {
+            0 => stroke,
+            t => t.max(1),
+        };
         let lines = [
-            f.style.underline.then_some(f.style.ascent() + gap),
+            f.style
+                .underline
+                .then_some(f.style.ascent() + gap + i32::from(extras.offset)),
             // About half the height of the small letters.
             f.style.strike.then_some(f.style.ascent() * 2 / 3),
         ];
+        let color = extras.line_color.unwrap_or(f.style.color);
         for y in lines.into_iter().flatten() {
             let line = Rect {
                 y: f.rect.y + y,
-                h: stroke,
+                h: thick,
                 ..f.rect
             };
-            push_rect(list, line, f.style.color);
+            decoration(list, line, color, extras.line_style);
         }
     }
 
@@ -360,24 +385,30 @@ impl Painter<'_> {
             });
         }
         let ring = b.style.outline.used_width();
-        if ring > 0 {
-            // shortcut: drawn under the background, so a negative offset is
-            // taken as none.
-            let out = b.style.outline_offset.max(0) + ring;
-            list.push(DisplayItem::RoundRect {
+        let offset = b.style.outline_offset;
+        let outline = (ring > 0).then(|| {
+            // A negative offset draws it inside the box, down to its middle.
+            let out = offset.max(-(bb.w.min(bb.h) / 2)) + ring;
+            DisplayItem::RoundRect {
                 rect: Rect {
                     x: bb.x - out,
                     y: bb.y - out,
                     w: bb.w + out * 2,
                     h: bb.h + out * 2,
                 },
-                radius: radius.map(|r| if r > 0 { r + out } else { 0 }),
+                radius: radius.map(|r| if r > 0 { (r + out).max(0) } else { 0 }),
                 fill: Color::TRANSPARENT,
                 border: ring,
                 border_color: b.style.outline.color.unwrap_or(b.style.color),
                 gradient: None,
-            });
-        }
+            }
+        });
+        // Outside the box it goes under the background, inside over it.
+        let (under, over) = match offset < 0 {
+            true => (None, outline),
+            false => (outline, None),
+        };
+        list.extend(under);
         let shape = |fill, border, border_color| DisplayItem::RoundRect {
             rect: bb,
             radius,
@@ -460,6 +491,7 @@ impl Painter<'_> {
         for shadow in shadows.iter().rev().filter(|s| s.inset) {
             push_inset(list, b.padding_box(), radius, widths, shadow);
         }
+        list.extend(over);
     }
 
     fn content(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
@@ -799,6 +831,47 @@ fn push_clip(list: &mut Vec<DisplayItem>, b: &LayoutBox) -> bool {
         radius,
     });
     true
+}
+
+/// Most dots or dashes one line decoration takes.
+const MAX_PIECES: usize = 2048;
+
+/// One underline or line-through, as a row of rectangles.
+fn decoration(list: &mut Vec<DisplayItem>, line: Rect, color: Color, style: LineStyle) {
+    let t = line.h;
+    // Length of a piece, distance to the next.
+    let (dash, step) = match style {
+        LineStyle::Solid => return push_rect(list, line, color),
+        LineStyle::Double => {
+            push_rect(list, line, color);
+            let second = Rect {
+                y: line.y + t * 2,
+                ..line
+            };
+            return push_rect(list, second, color);
+        }
+        LineStyle::Dotted => (t, t * 2),
+        LineStyle::Dashed => (t * 3, t * 5),
+        LineStyle::Wavy => (t * 2, t * 2),
+    };
+    let right = line.x.saturating_add(line.w);
+    let pieces = (line.x..right).step_by(step.max(1) as usize);
+    // A line wider than any screen stops being dotted there.
+    for (i, x) in pieces.take(MAX_PIECES).enumerate() {
+        let rect = Rect {
+            x,
+            w: dash.min(right - x),
+            // A wave as a zigzag of short steps.
+            y: line.y
+                + if style == LineStyle::Wavy {
+                    t * (i as i32 % 2)
+                } else {
+                    0
+                },
+            ..line
+        };
+        push_rect(list, rect, color);
+    }
 }
 
 /// The smallest rectangle holding everything the subtree of `b` paints.

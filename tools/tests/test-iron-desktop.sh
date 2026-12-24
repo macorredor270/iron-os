@@ -93,11 +93,12 @@ run_case() {
         sleep 8
         monitor "$sock" "screendump $dir/desktop.ppm"
         alive "$dir" "boot"
-        # Menu button of the taskbar (bottom, y 736..764), then "Terminal".
-        pointer_to "$sock" 20 740
+        # IRON button of the floating taskbar (y 718..762), then "Terminal" in
+        # the launcher grid (cells 104 wide from x 252, y 250..338).
+        pointer_to "$sock" 60 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 40 660
+        pointer_to "$sock" 408 294
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 6
         monitor "$sock" "screendump $dir/terminal.ppm"
@@ -115,27 +116,27 @@ run_case() {
         type_text "$sock" "exit"
         sleep 4
         alive "$dir" "Ctrl-C and exit in the shell"
-        # Menu, "Navegador".
-        pointer_to "$sock" 20 740
+        # Launcher, "Navegador".
+        pointer_to "$sock" 60 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 40 620
+        pointer_to "$sock" 304 294
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 8
         monitor "$sock" "screendump $dir/browser.ppm"
         alive "$dir" "opening the browser"
-        # Menu, "Imágenes": the picture folder, with
+        # Launcher, "Imágenes": the picture folder, with
         # thumbnails of the sample images (PNG, JPEG, GIF, WebP and SVG).
-        pointer_to "$sock" 20 740
+        pointer_to "$sock" 60 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
-        pointer_to "$sock" 40 680
+        pointer_to "$sock" 616 294
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 10
         monitor "$sock" "screendump $dir/images.ppm"
         alive "$dir" "opening the images"
-        # "Salir" (x 958..1016, taskbar).
-        pointer_to "$sock" 980 740
+        # "Salir", the power button at the right end of the taskbar.
+        pointer_to "$sock" 992 740
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
         # Power menu: "Salir a la consola", then confirm.

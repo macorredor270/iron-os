@@ -380,6 +380,62 @@ impl<'a> LineBuilder<'a> {
         self.x += w;
     }
 
+    /// Puts what fits of a word that has soft hyphens, ending those lines
+    /// with a hyphen, and returns what is left for the next one.
+    fn hyphenate<'w>(&mut self, mut word: &'w str, style: &TextStyle) -> &'w str {
+        const SOFT: char = '\u{ad}';
+        let plain = |w: &str| w.chars().filter(|&c| c != SOFT).collect::<String>();
+        while word.contains(SOFT) {
+            let space = match self.pending_space && !self.fragments.is_empty() {
+                true => self.gap,
+                false => 0,
+            };
+            let room = self.hi - self.x - space;
+            if style.width(&plain(word)) <= room {
+                break;
+            }
+            let cut = word
+                .rmatch_indices(SOFT)
+                .find(|&(i, _)| i > 0 && style.width(&(plain(&word[..i]) + "-")) <= room);
+            if let Some((i, _)) = cut {
+                self.push_word(&(plain(&word[..i]) + "-"), style);
+                word = &word[i + SOFT.len_utf8()..];
+            } else if self.fragments.is_empty() {
+                // Not even the first syllable fits a whole line.
+                break;
+            }
+            self.finish_line();
+        }
+        word
+    }
+
+    /// A word wider than the line, cut into pieces that fit when
+    /// `overflow-wrap` or `word-break` allows it.
+    fn push_breakable(&mut self, word: &str, style: &TextStyle) {
+        let room = self.hi - self.lo;
+        // Measuring min-content lays out in a line of no width, where only
+        // `anywhere` may break.
+        let allowed = match style.extras.wrap.max(style.extras.word_break) {
+            0 => false,
+            1 => room > 1,
+            _ => true,
+        };
+        if !allowed || style.width(word) <= room {
+            return self.push_word(word, style);
+        }
+        let (mut start, mut used) = (0, 0);
+        for (i, c) in word.char_indices() {
+            let w = style.width(c.encode_utf8(&mut [0; 4]));
+            if i > start && used + w > room {
+                self.push_word(&word[start..i], style);
+                self.finish_line();
+                (start, used) = (i, 0);
+            }
+            used += w;
+        }
+        self.push_word(&word[start..], style);
+    }
+
     /// Places an image of `w`×`h` like a word.
     fn push_image(&mut self, node: NodeId, w: i32, h: i32, style: TextStyle) {
         self.put_lead();
@@ -513,9 +569,10 @@ impl<'a> LineBuilder<'a> {
                     self.wait_space(ts);
                 }
                 for part in word.split('\u{200b}') {
-                    let part: String = part.chars().filter_map(shown).collect();
+                    let rest = self.hyphenate(part, ts);
+                    let part: String = rest.chars().filter_map(shown).collect();
                     if !part.is_empty() {
-                        self.push_word(&part, ts);
+                        self.push_breakable(&part, ts);
                         self.joined = false;
                     }
                 }
@@ -596,6 +653,7 @@ pub(super) fn text_style(style: &ComputedStyle, paint: InlinePaint, fonts: Fonts
         bold: style.bold,
         underline: style.underline,
         strike: style.strike,
+        extras: style.text_extras,
         object_fit: style.object_fit,
         object_position: style.object_position,
         background: paint.background,

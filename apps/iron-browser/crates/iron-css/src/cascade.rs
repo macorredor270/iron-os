@@ -16,6 +16,7 @@ use crate::color::Color;
 use crate::counters::{CALL, PART};
 use crate::hints::presentational_hints;
 use crate::media::Environment;
+use crate::restyle::Deps;
 use crate::selector::{Compound, Names, PseudoClass, PseudoElement, Selector, Specificity};
 use crate::sheet::{Declaration, Rule, SHEET_END, SHEET_TREES, Stylesheet, parse_declarations};
 use crate::style::{ComputedStyle, Container, Display, Style};
@@ -33,6 +34,14 @@ pub struct StyleMap {
     /// Custom properties in force at each node.
     custom: Vec<Rc<Vars>>,
     uses_containers: bool,
+    /// `pseudo` as it was before counters were written into its texts.
+    uncounted: BTreeMap<(usize, bool), (Style, String)>,
+    /// The container sizes it was worked out with.
+    sizes: BTreeMap<usize, (i32, i32)>,
+    dark_page: bool,
+    quirks: bool,
+    /// Elements taken from the previous cascade.
+    pub(crate) reused: usize,
 }
 
 impl StyleMap {
@@ -302,6 +311,7 @@ struct RuleIndex<'a, 'c> {
 struct Buckets {
     keyed: [BTreeMap<String, Vec<(u32, u32)>>; 5],
     anything: Vec<(u32, u32)>,
+    deps: Deps,
 }
 
 /// The buckets of the last cascade, kept while the sheets stay: filling them
@@ -318,6 +328,7 @@ impl Buckets {
                 if selector.never() {
                     continue;
                 }
+                index.deps.add(selector);
                 let entry = (at as u32, i as u32);
                 found.clear();
                 let keyed = selector
@@ -640,7 +651,22 @@ pub fn cascade_cached(
     cache: &mut RuleCache,
 ) -> StyleMap {
     let all = doc.descendants(Document::ROOT);
-    cascade_nodes(doc, user_agent, author, env, sizes, &all, cache)
+    cascade_nodes(doc, user_agent, author, env, sizes, &all, None, cache)
+}
+
+/// [`cascade_cached`] that takes from `previous`, an earlier document and its
+/// styles under the same sheets and environment, what did not change.
+pub fn cascade_after(
+    doc: &Document,
+    user_agent: &Stylesheet,
+    author: &[Stylesheet],
+    env: &Environment,
+    sizes: &BTreeMap<usize, (i32, i32)>,
+    previous: Option<(&Document, &StyleMap)>,
+    cache: &mut RuleCache,
+) -> StyleMap {
+    let all = doc.descendants(Document::ROOT);
+    cascade_nodes(doc, user_agent, author, env, sizes, &all, previous, cache)
 }
 
 /// [`cascade_cached`] of one element and those above it only.
@@ -662,10 +688,11 @@ pub fn cascade_of(
     if line[0] != Document::ROOT || line[..line.len() - 1].iter().any(is_content) {
         line.clear();
     }
-    cascade_nodes(doc, user_agent, author, env, sizes, &line, cache)
+    cascade_nodes(doc, user_agent, author, env, sizes, &line, None, cache)
 }
 
 /// Of `nodes`, where each comes after the one above it.
+#[allow(clippy::too_many_arguments)]
 fn cascade_nodes(
     doc: &Document,
     user_agent: &Stylesheet,
@@ -673,6 +700,7 @@ fn cascade_nodes(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
     nodes: &[NodeId],
+    previous: Option<(&Document, &StyleMap)>,
     cached: &mut RuleCache,
 ) -> StyleMap {
     let sheets = core::iter::once((Level::UserAgent, user_agent))
@@ -698,16 +726,59 @@ fn cascade_nodes(
         urls: BTreeMap::new(),
         custom: alloc::vec![Rc::clone(&base); doc.len()],
         uses_containers: false,
+        uncounted: BTreeMap::new(),
+        sizes: sizes.clone(),
+        dark_page: meta_dark(doc),
+        quirks: doc.quirks,
+        reused: 0,
     };
+    let mut reuse = previous
+        .filter(|(_, old)| old.dark_page == out.dark_page && old.quirks == out.quirks)
+        .and_then(|(then, old)| Some((old, crate::restyle::dirty(then, doc, &buckets.deps)?)));
+    if let Some((old, dirty)) = &mut reuse {
+        // What is under a container that changed size is styled again.
+        for &node in old.sizes.keys().chain(sizes.keys()) {
+            if node < dirty.len() && old.sizes.get(&node) != sizes.get(&node) {
+                dirty[node] = true;
+            }
+        }
+        out.uses_containers = old.uses_containers;
+        // May name images no longer used: loading one too many is harmless.
+        out.urls = old.urls.clone();
+    }
     // Of each element, with its own.
     let mut names = alloc::vec![Names::default(); doc.len()];
     let mut default = Style::default();
-    Rc::make_mut(&mut default).dark = meta_dark(doc);
+    Rc::make_mut(&mut default).dark = out.dark_page;
     for &node in nodes {
         let Some(element) = doc.element(node) else {
             continue;
         };
         let above = doc.parent(node);
+        if let Some((old, dirty)) = &mut reuse {
+            let style = old.styles.get(node.0).and_then(Option::as_ref);
+            dirty[node.0] |= style.is_none() || above.is_some_and(|p| dirty[p.0]);
+            if !dirty[node.0]
+                && let Some(style) = style
+            {
+                names[node.0] = above
+                    .map_or_else(Names::default, |p| names[p.0])
+                    .with(element);
+                if element.tag == "html" {
+                    root_font = style.font_size;
+                }
+                out.styles[node.0] = Some(Rc::clone(style));
+                out.custom[node.0] = Rc::clone(&old.custom[node.0]);
+                for after in [false, true] {
+                    let key = (node.0, after);
+                    if let Some(text) = old.uncounted.get(&key).or_else(|| old.pseudo.get(&key)) {
+                        out.pseudo.insert(key, text.clone());
+                    }
+                }
+                out.reused += 1;
+                continue;
+            }
+        }
         let parent = above
             .and_then(|p| out.styles[p.0].clone())
             .unwrap_or_else(|| Rc::clone(&default));
@@ -878,6 +949,12 @@ fn cascade_nodes(
         }
         out.styles[node.0] = Some(style);
         out.custom[node.0] = vars;
+    }
+    if out
+        .pseudo_texts()
+        .any(|t| t.contains(crate::counters::CALL))
+    {
+        out.uncounted = out.pseudo.clone();
     }
     crate::counters::number(doc, &mut out);
     out

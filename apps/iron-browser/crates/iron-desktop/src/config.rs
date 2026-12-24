@@ -92,6 +92,32 @@ pub struct Config {
     pub keys: Vec<(Command, Chord)>,
 }
 
+impl Theme {
+    /// `theme = dark`, the default.
+    pub fn dark() -> Theme {
+        Theme {
+            background: Color::rgb(0x0f, 0x11, 0x15),
+            gradient: Some(Color::rgb(0x1D, 0x22, 0x33)),
+            surface: Color::rgb(0x17, 0x1a, 0x21),
+            accent: Color::rgb(0xff, 0x7a, 0x1a),
+            text: Color::rgb(0xd7, 0xda, 0xe0),
+            muted: Color::rgb(0x8b, 0x90, 0x9a),
+        }
+    }
+
+    /// `theme = light`: the accent is darker to stay readable on white.
+    pub fn light() -> Theme {
+        Theme {
+            background: Color::rgb(0xe9, 0xeb, 0xf0),
+            gradient: Some(Color::rgb(0xd3, 0xd8, 0xe3)),
+            surface: Color::rgb(0xfb, 0xfb, 0xfd),
+            accent: Color::rgb(0xb4, 0x4b, 0x06),
+            text: Color::rgb(0x1c, 0x1f, 0x26),
+            muted: Color::rgb(0x55, 0x5b, 0x66),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         use Module::*;
@@ -130,14 +156,14 @@ impl Default for Config {
             tiling: true,
             gap: 8,
             radius: 8,
-            border: 2,
+            border: 1,
             master: 50,
             taskbar: Bar {
                 top: false,
-                height: 36,
+                height: 44,
                 left: alloc::vec![Menu, Windows],
                 center: Vec::new(),
-                right: alloc::vec![Workspaces, Clock, Power],
+                right: alloc::vec![Workspaces, Cpu, Memory, Clock, Power],
             },
             waybar: Bar {
                 top: true,
@@ -146,14 +172,7 @@ impl Default for Config {
                 center: alloc::vec![Clock],
                 right: alloc::vec![Cpu, Memory, Network, Power],
             },
-            theme: Theme {
-                background: Color::rgb(0x0f, 0x11, 0x15),
-                gradient: Some(Color::rgb(0x1D, 0x22, 0x33)),
-                surface: Color::rgb(0x17, 0x1a, 0x21),
-                accent: Color::rgb(0xff, 0x7a, 0x1a),
-                text: Color::rgb(0xd7, 0xda, 0xe0),
-                muted: Color::rgb(0x8b, 0x90, 0x9a),
-            },
+            theme: Theme::dark(),
             leader: 1, // ctrl-a
             keys,
             launcher_dir: String::from("/bin"),
@@ -337,6 +356,7 @@ pub fn parse_color(value: &str) -> Option<iron_layout::Color> {
 /// Whether the parser would take `value` for one of the editable keys.
 pub fn valid(section: &str, key: &str, value: &str) -> bool {
     match section {
+        "tema" if key == "theme" => matches!(value, "dark" | "light"),
         "tema" => {
             (key == "degradado" && value == "no")
                 || value.len() == 7
@@ -383,6 +403,10 @@ fn command(name: &str) -> Option<Command> {
 impl Config {
     pub fn parse(text: &str) -> Config {
         let mut c = Config::default();
+        // The palette goes first, so a written colour wins wherever it is.
+        if get(text, "tema", "theme") == Some("light") {
+            c.theme = Theme::light();
+        }
         let mut section = "";
         for line in text.lines() {
             let line = line.trim();
@@ -521,5 +545,18 @@ mod tests {
         assert!(c.keys.contains(&(Command::Close, Chord::Ctrl(23))));
         assert_eq!(chord("super+shift+1"), Some(Chord::Mod(SUPER | SHIFT, '1')));
         assert_eq!(chord("super+f9"), None);
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn written_colours_override_the_theme() {
+        let light = Config::parse("[tema]\nacento = #010203\ntheme = light\n").theme;
+        assert_eq!(light.accent, Color::rgb(1, 2, 3));
+        assert_eq!(light.surface, Theme::light().surface);
+        assert_eq!(Config::parse("").theme.surface, Theme::dark().surface);
     }
 }
