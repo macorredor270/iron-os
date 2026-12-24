@@ -31,18 +31,42 @@
     },
   });
   add(Array, {
-    async fromAsync(items, callback, self) {
-      var out = [], index = 0;
-      if (items[Symbol.asyncIterator] || items[Symbol.iterator]) {
-        for await (var item of items) {
-          out.push(callback ? await callback.call(self, item, index++) : item);
+    async fromAsync(items, callback = undefined, self = undefined) {
+      var C = this, out, n = 0;
+      if (callback !== undefined && typeof callback !== 'function') {
+        throw new TypeError('the mapping function is not callable');
+      }
+      var later = items[Symbol.asyncIterator], now;
+      if (later === undefined || later === null) now = items[Symbol.iterator];
+      var method = later ?? now;
+      // Asks whether `C` builds things without running any of it.
+      var builds = typeof C === 'function';
+      if (builds) {
+        try { new (new Proxy(C, { construct() { return {} } }))() } catch { builds = false }
+      }
+      function put(value) {
+        Object.defineProperty(out, n, { value, writable: true, enumerable: true, configurable: true });
+        n++;
+      }
+      if (method !== undefined && method !== null) {
+        out = builds ? new C() : [];
+        var source = {
+          [later === undefined || later === null ? Symbol.iterator : Symbol.asyncIterator]:
+            () => Reflect.apply(method, items, []),
+        };
+        for await (var item of source) {
+          put(callback ? await Reflect.apply(callback, self, [item, n]) : item);
         }
       } else {
-        for (; index < items.length; index++) {
-          var value = await items[index];
-          out.push(callback ? await callback.call(self, value, index) : value);
+        var list = Object(items);
+        var length = Math.min(Math.max(Math.trunc(+list.length) || 0, 0), Number.MAX_SAFE_INTEGER);
+        out = builds ? new C(length) : new Array(length);
+        while (n < length) {
+          var value = await list[n];
+          put(callback ? await Reflect.apply(callback, self, [value, n]) : value);
         }
       }
+      if (!Reflect.set(out, 'length', n)) throw new TypeError('cannot set length');
       return out;
     },
   });
