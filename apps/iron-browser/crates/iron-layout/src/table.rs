@@ -120,18 +120,15 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
         return lb.content.w;
     }
     if lb.style.grid_container || (lb.style.flex_container && !lb.style.flex.column) {
-        // Measured rows are packed at the start: the last right edge.
-        return lb
-            .children
-            .iter()
-            .filter(|c| !c.style.out_of_flow())
-            .map(|c| {
-                let m = c.margin_box();
-                m.x + m.w - lb.content.x
-            })
-            .max()
-            .unwrap_or(0)
-            .max(0);
+        // A measured row has no free space between its items. `row-reverse`
+        // packs them at the far end, so take both edges from the items.
+        let items = || {
+            let flow = lb.children.iter().filter(|c| !c.style.out_of_flow());
+            flow.map(LayoutBox::margin_box)
+        };
+        let right = items().map(|m| m.x + m.w).max().unwrap_or(0);
+        let left = items().map(|m| m.x).min().unwrap_or(0);
+        return (right - left).max(0);
     }
     let mut w = 0;
     let indent = lb.style.text_indent.resolve(0).unwrap_or(0);

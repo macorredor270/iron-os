@@ -403,6 +403,17 @@ fn a_relative_inline_moves_without_its_siblings() {
     assert_eq!(line.fragments[0].rect.y, line.fragments[1].rect.y + 9);
 }
 
+#[test]
+fn a_reversed_row_wants_only_the_width_of_its_items() {
+    let l = run(
+        "<html><body style=\"margin: 0\"><div style=\"float: left\">\
+         <div style=\"display: flex; flex-direction: row-reverse\">\
+         <div style=\"width: 40px\"></div></div></div></body></html>",
+        300,
+    );
+    assert_eq!(body(&l).children[0].border_box().w, 40);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }
