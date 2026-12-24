@@ -327,3 +327,14 @@ fn generator_parameters_run_at_the_call() {
         function* h(x = r.push('p')) { r.push('b') } var i = h(); r.push('c'); i.next(); r.join()";
     assert_eq!(text(&mut engine(), code), "TypeError,1,true,p,c,b");
 }
+
+#[test]
+fn empty_patterns_refuse_nullish() {
+    let code = "var r = [];
+        for (var s of ['({} = null) => 1', 'var {} = undefined']) {
+            try { var v = eval(s); if (typeof v === 'function') v(); r.push('no') }
+            catch (e) { r.push(e.name) }
+        }
+        r.join()";
+    assert_eq!(text(&mut engine(), code), "TypeError,TypeError");
+}

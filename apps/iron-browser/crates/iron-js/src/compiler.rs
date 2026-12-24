@@ -1426,6 +1426,13 @@ impl Compiler {
                 }
             }
             Pattern::Object(props) => {
+                // `{} = null` reads nothing but still throws.
+                if props.is_empty() {
+                    let key = self.chunk.string("");
+                    for op in [Op::GetLocal(source), Op::Const(key), Op::GetProp, Op::Pop] {
+                        self.chunk.push(op);
+                    }
+                }
                 for prop in props {
                     match prop {
                         ObjectPatternProp::Key { key, value } => {
