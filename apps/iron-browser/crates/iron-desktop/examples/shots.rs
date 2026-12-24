@@ -281,6 +281,19 @@ fn main() {
             save(&mut d, &format!("t-{theme}-ventanas"));
             chord(&mut d, 'd');
             save(&mut d, &format!("t-{theme}-lanzador"));
+            // Quick settings and overview, past their opening motion.
+            chord(&mut d, 'd');
+            for (name, x) in [("panel", w - 36), ("escritorios", w - 440)] {
+                d.handle(Input::Press(x, h - 36), &mut Fake);
+                d.handle(Input::Release(8, 8), &mut Fake);
+                d.tick(1000);
+                d.tick(2000);
+                save(&mut d, &format!("t-{theme}-{name}"));
+                d.handle(Input::Press(8, 8), &mut Fake);
+                d.handle(Input::Release(8, 8), &mut Fake);
+            }
+            chord(&mut d, ',');
+            save(&mut d, &format!("t-{theme}-ajustes"));
         }
 
         let mut d = desktop(w, h, "ambas");
