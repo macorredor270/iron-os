@@ -1369,13 +1369,18 @@ fn columns_put_lines_side_by_side() {
 #[test]
 fn a_closed_details_shows_only_its_summary() {
     let closed = pieces("<details>x<summary>s</summary><div>y</div></details>", 200);
-    assert_eq!(closed.len(), 1, "{closed:?}");
-    assert_eq!(closed[0].2, "s");
+    // The marker and the summary.
+    assert_eq!(closed.len(), 2, "{closed:?}");
+    assert!(
+        closed[0].2 == "\u{25b8}" && closed[1].2 == "s",
+        "{closed:?}"
+    );
     let open = pieces(
         "<details open><summary>s</summary><div>y</div></details>",
         200,
     );
-    assert_eq!(open.len(), 2, "{open:?}");
+    assert_eq!(open.len(), 3, "{open:?}");
+    assert_eq!(open[0].2, "\u{25be}");
 }
 
 #[test]
@@ -1452,4 +1457,13 @@ fn a_small_scrolling_box_is_cut_and_can_be_scrolled() {
     let (_, tall) = b.scroll_size();
     assert!(tall > 40, "{tall}");
     assert_eq!(b.scroll_content(0, 1000), (0, tall - 40));
+}
+
+#[test]
+fn a_soft_hyphen_shows_only_where_the_line_breaks() {
+    let html = "<div>abcdef\u{ad}ghijkl</div>";
+    let cut = pieces(html, 120);
+    assert_eq!(cut[0].2, "abcdef-", "{cut:?}");
+    assert_eq!(cut[1].2, "ghijkl", "{cut:?}");
+    assert_eq!(pieces(html, 400)[0].2, "abcdefghijkl");
 }

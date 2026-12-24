@@ -380,6 +380,35 @@ impl<'a> LineBuilder<'a> {
         self.x += w;
     }
 
+    /// Puts what fits of a word that has soft hyphens, ending those lines
+    /// with a hyphen, and returns what is left for the next one.
+    fn hyphenate<'w>(&mut self, mut word: &'w str, style: &TextStyle) -> &'w str {
+        const SOFT: char = '\u{ad}';
+        let plain = |w: &str| w.chars().filter(|&c| c != SOFT).collect::<String>();
+        while word.contains(SOFT) {
+            let space = match self.pending_space && !self.fragments.is_empty() {
+                true => self.gap,
+                false => 0,
+            };
+            let room = self.hi - self.x - space;
+            if style.width(&plain(word)) <= room {
+                break;
+            }
+            let cut = word
+                .rmatch_indices(SOFT)
+                .find(|&(i, _)| i > 0 && style.width(&(plain(&word[..i]) + "-")) <= room);
+            if let Some((i, _)) = cut {
+                self.push_word(&(plain(&word[..i]) + "-"), style);
+                word = &word[i + SOFT.len_utf8()..];
+            } else if self.fragments.is_empty() {
+                // Not even the first syllable fits a whole line.
+                break;
+            }
+            self.finish_line();
+        }
+        word
+    }
+
     /// A word wider than the line, cut into pieces that fit when
     /// `overflow-wrap` or `word-break` allows it.
     fn push_breakable(&mut self, word: &str, style: &TextStyle) {
@@ -540,7 +569,8 @@ impl<'a> LineBuilder<'a> {
                     self.wait_space(ts);
                 }
                 for part in word.split('\u{200b}') {
-                    let part: String = part.chars().filter_map(shown).collect();
+                    let rest = self.hyphenate(part, ts);
+                    let part: String = rest.chars().filter_map(shown).collect();
                     if !part.is_empty() {
                         self.push_breakable(&part, ts);
                         self.joined = false;
