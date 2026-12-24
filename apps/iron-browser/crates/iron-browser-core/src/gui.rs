@@ -2234,4 +2234,25 @@ mod tests {
         assert_eq!(gui.tick(&mut clock).next, None);
         assert_eq!(opacity(&gui), 255);
     }
+
+    #[test]
+    fn a_box_nobody_sees_has_no_scrollbar() {
+        let page = "<style>div{height:20px;overflow:auto}p{height:200px}</style>\
+            <div><p></p></div><div style='opacity:0'><p></p></div>\
+            <section style='visibility:hidden'><div><p></p></div></section>";
+        let dom = iron_html::parse(page).unwrap();
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
+        let (_, layout) = crate::lay_out(
+            &dom,
+            &ua,
+            &[author],
+            (400, 300),
+            &|_| None,
+            &Default::default(),
+            &mut BTreeMap::new(),
+            None,
+        );
+        assert_eq!(scrollers::all(&layout, &Default::default()).len(), 1);
+    }
 }
