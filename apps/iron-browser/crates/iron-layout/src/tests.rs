@@ -1365,3 +1365,43 @@ fn columns_put_lines_side_by_side() {
     assert!(!right.is_empty(), "{lines:?}");
     assert_eq!(right[0].1, lines[0].1, "{lines:?}");
 }
+
+#[test]
+fn a_closed_details_shows_only_its_summary() {
+    let closed = pieces("<details>x<summary>s</summary><div>y</div></details>", 200);
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].2, "s");
+    let open = pieces(
+        "<details open><summary>s</summary><div>y</div></details>",
+        200,
+    );
+    assert_eq!(open.len(), 2, "{open:?}");
+}
+
+#[test]
+fn text_decoration_details_and_shadow_reach_the_text() {
+    let html = "<style>div { text-decoration: underline wavy red 3px; \
+                text-shadow: 1px 2px 4px blue }</style><div>a</div>";
+    let layout = run(html, 200);
+    fn first(b: &LayoutBox) -> Option<TextExtras> {
+        let own = b.lines.iter().flat_map(|l| &l.fragments).next();
+        own.map(|f| f.style.extras)
+            .or_else(|| b.children.iter().find_map(first))
+    }
+    let extras = first(layout.root.as_ref().unwrap()).unwrap();
+    assert_eq!(extras.line_style, LineStyle::Wavy);
+    assert_eq!(extras.thickness, 3);
+    assert!(extras.line_color.is_some());
+    assert!(matches!(extras.shadow, Some((1, 2, _))));
+}
+
+#[test]
+fn balanced_text_evens_out_its_lines() {
+    let text = "<div>aaaa bbbb cccc dddd eeee</div>";
+    let second = |css: &str| {
+        pieces(&format!("<style>{css}</style>{text}"), 200)[1]
+            .2
+            .len()
+    };
+    assert!(second("div { text-wrap: balance }") > second(""));
+}

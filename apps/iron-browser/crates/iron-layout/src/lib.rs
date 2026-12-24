@@ -534,6 +534,15 @@ fn flat_children(ctx: &Ctx<'_>, node: NodeId) -> Vec<Flat> {
         out.push(Flat::Pseudo(owner, true));
     }
     let mut out = Vec::new();
+    // A closed `<details>` shows its summary and nothing else.
+    let tag = |n| ctx.doc.element(n).map(|e| e.tag.as_str());
+    let closed = ctx.doc.element(node);
+    if closed.is_some_and(|e| e.tag == "details" && e.attr("open").is_none()) {
+        let summary = ctx.doc.children(node).iter().copied();
+        let summary = summary.filter(|&c| tag(c) == Some("summary")).take(1);
+        out.extend(summary.map(|c| Flat::Node(c, node)));
+        return out;
+    }
     // Drawings are not text: one that did not load shows nothing.
     if ctx.doc.element(node).is_none_or(|e| e.tag != "svg") {
         walk(ctx, node, 0, &mut out);

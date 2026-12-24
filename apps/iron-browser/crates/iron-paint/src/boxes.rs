@@ -385,24 +385,30 @@ impl Painter<'_> {
             });
         }
         let ring = b.style.outline.used_width();
-        if ring > 0 {
-            // shortcut: drawn under the background, so a negative offset is
-            // taken as none.
-            let out = b.style.outline_offset.max(0) + ring;
-            list.push(DisplayItem::RoundRect {
+        let offset = b.style.outline_offset;
+        let outline = (ring > 0).then(|| {
+            // A negative offset draws it inside the box, down to its middle.
+            let out = offset.max(-(bb.w.min(bb.h) / 2)) + ring;
+            DisplayItem::RoundRect {
                 rect: Rect {
                     x: bb.x - out,
                     y: bb.y - out,
                     w: bb.w + out * 2,
                     h: bb.h + out * 2,
                 },
-                radius: radius.map(|r| if r > 0 { r + out } else { 0 }),
+                radius: radius.map(|r| if r > 0 { (r + out).max(0) } else { 0 }),
                 fill: Color::TRANSPARENT,
                 border: ring,
                 border_color: b.style.outline.color.unwrap_or(b.style.color),
                 gradient: None,
-            });
-        }
+            }
+        });
+        // Outside the box it goes under the background, inside over it.
+        let (under, over) = match offset < 0 {
+            true => (None, outline),
+            false => (outline, None),
+        };
+        list.extend(under);
         let shape = |fill, border, border_color| DisplayItem::RoundRect {
             rect: bb,
             radius,
@@ -485,6 +491,7 @@ impl Painter<'_> {
         for shadow in shadows.iter().rev().filter(|s| s.inset) {
             push_inset(list, b.padding_box(), radius, widths, shadow);
         }
+        list.extend(over);
     }
 
     fn content(&self, list: &mut Vec<DisplayItem>, b: &LayoutBox) {
