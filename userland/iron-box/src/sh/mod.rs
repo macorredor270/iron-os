@@ -483,7 +483,7 @@ pub fn main() -> i32 {
         name: String::from("iron-shell"),
         ..Shell::default()
     };
-    for entry in (0..).map_while(iron_rt::env) {
+    for entry in iron_rt::envs() {
         if let Some((name, value)) = entry.split_once('=')
             && shell.set(name, value).is_ok()
         {

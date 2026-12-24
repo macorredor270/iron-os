@@ -296,22 +296,28 @@ macro_rules! eprintln {
     }};
 }
 
-/// Returns environment entry `index` (`NAME=value`), if it is UTF-8.
-/// Indices past the terminating null pointer yield `None`.
-pub fn env(index: usize) -> Option<&'static str> {
+/// The `NAME=value` strings of the environment (empty outside a real start).
+pub fn envs() -> impl Iterator<Item = &'static str> {
     let argv = ARGV.load(Ordering::Acquire);
-    if argv.is_null() {
-        return None;
-    }
-    for position in 0..=index {
-        // SAFETY: envp follows argv and its null; the walk stops at its own null.
-        let ptr = unsafe { *argv.add(argc() + 1 + position) };
+    let mut index = argc() + 1;
+    core::iter::from_fn(move || {
+        if argv.is_null() {
+            return None;
+        }
+        // SAFETY: `envp` follows `argv` and its NULL, and ends with a NULL.
+        let ptr = unsafe { *argv.add(index) };
         if ptr.is_null() {
             return None;
         }
-        if position == index {
-            return core::str::from_utf8(unsafe { cstr_bytes(ptr) }).ok();
-        }
-    }
-    None
+        index += 1;
+        // SAFETY: NUL-terminated string from the process stack.
+        Some(core::str::from_utf8(unsafe { cstr_bytes(ptr) }).unwrap_or(""))
+    })
+}
+
+/// Value of an environment variable.
+pub fn env(name: &str) -> Option<&'static str> {
+    envs()
+        .filter_map(|entry| entry.split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
 }

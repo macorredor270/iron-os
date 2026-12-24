@@ -73,13 +73,18 @@ pub fn emit_rerun(repo_root: &Path) {
     for rel in [
         "userland/iron-rt/Cargo.toml",
         "userland/iron-box/Cargo.toml",
+        "userland/iron-nettools/Cargo.toml",
     ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(rel).display());
     }
     // Cargo does not recursively watch file contents when a directory is
     // passed as a single rerun input. Track every source file so a change to
     // check.rs, applets.rs or the runtime reliably rebuilds the packaged /bin.
-    for rel in ["userland/iron-rt/src", "userland/iron-box/src"] {
+    for rel in [
+        "userland/iron-rt/src",
+        "userland/iron-box/src",
+        "userland/iron-nettools/src",
+    ] {
         emit_rerun_tree(&repo_root.join(rel));
     }
     for rel in ["tools/pack.rs", "kernel/src/pack.rs"] {
@@ -112,6 +117,26 @@ fn build_browser(repo_root: &Path, out_dir: &Path, target: &str, rustflags: &str
         .join(target)
         .join("release")
         .join("iron-browser-iron");
+    fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// Builds `userland/iron-nettools` (`traer`/`curl`, `conectar`/`ssh`).
+fn build_nettools(repo_root: &Path, out_dir: &Path, target: &str, rustflags: &str) -> Vec<u8> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target_dir = out_dir.join("iron-nettools-target");
+    let manifest = repo_root.join("userland/iron-nettools/Cargo.toml");
+    let mut cmd = Command::new(cargo);
+    cmd.args(["build", "--release", "--locked", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--target", target, "--target-dir"])
+        .arg(&target_dir)
+        .env("RUSTFLAGS", rustflags)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    run(&mut cmd, &format!("cargo build iron-nettools ({target})"));
+    let path = target_dir
+        .join(target)
+        .join("release")
+        .join("iron-nettools");
     fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
@@ -150,6 +175,8 @@ pub fn pack_arch_initramfs(
         fs::read(&shell_path).unwrap_or_else(|e| panic!("read {}: {e}", shell_path.display()));
     let browser_data = build_browser(repo_root, out_dir, target, rustflags);
 
+    let nettools_data = build_nettools(repo_root, out_dir, target, rustflags);
+
     let mut archive = Vec::new();
     let mut ino = 1000u32;
     let mut next_ino = || {
@@ -186,6 +213,22 @@ pub fn pack_arch_initramfs(
         "bin/iron-browser",
         &browser_data,
     );
+    cpio_entry(
+        &mut archive,
+        next_ino(),
+        0o100_755,
+        "bin/iron-nettools",
+        &nettools_data,
+    );
+    for name in ["traer", "curl", "conectar", "ssh", "instalar", "pkg"] {
+        cpio_entry(
+            &mut archive,
+            next_ino(),
+            0o120_777,
+            &format!("bin/{name}"),
+            b"iron-nettools",
+        );
+    }
     // Trusted root certificates for the browser's TLS (H10). Public data,
     // not code: taken from the build machine (or IRON_CA_BUNDLE), and left
     // out when absent so the build stays possible everywhere; the browser
