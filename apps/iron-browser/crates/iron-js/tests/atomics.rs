@@ -1,0 +1,47 @@
+use iron_js::{Engine, Limits};
+
+fn text(source: &str) -> String {
+    let mut engine = Engine::new(Limits::default());
+    let value = engine.eval(source).expect(source);
+    value.to_js_string(engine.heap())
+}
+
+#[test]
+fn atomics_on_shared_memory() {
+    let out = text(
+        "var b = new SharedArrayBuffer(8, {maxByteLength: 16}); var a = new Int32Array(b);
+         Atomics.add(a, 0, 5); Atomics.compareExchange(a, 0, 5, 9); b.grow(12);
+         [Atomics.load(a, 0), a.length, Atomics.wait(a, 0, 1), Atomics.notify(a, 0),
+          Object.prototype.toString.call(b)].join()",
+    );
+    assert_eq!(out, "9,3,not-equal,0,[object SharedArrayBuffer]");
+}
+
+#[test]
+fn lazy_globals_look_like_data() {
+    let out = text(
+        "['Atomics','Intl','Temporal'].map(n =>
+           'value' in Object.getOwnPropertyDescriptor(globalThis, n)).join()",
+    );
+    assert_eq!(out, "true,true,true");
+}
+
+#[test]
+fn half_floats_and_copy_within() {
+    let out = text(
+        "var h = new Float16Array([1.5, 65520, -0.00006, NaN]);
+         var t = new Uint8Array([1,2,3,4,5]).copyWithin(1, 3);
+         [h[0], h[1], h[2] < 0, h[3], h.byteLength, t.join('')].join()",
+    );
+    assert_eq!(out, "1.5,Infinity,true,NaN,8,14545");
+}
+
+#[test]
+fn symbols_have_wrapper_objects() {
+    let out = text(
+        "var s = Symbol('d'); var w = Object(s); var o = {}; o[w] = 1;
+         [typeof w, w instanceof Symbol, w.valueOf() === s, w == s, o[s], w.description,
+          w.toString()].join()",
+    );
+    assert_eq!(out, "object,true,true,true,1,d,Symbol(d)");
+}

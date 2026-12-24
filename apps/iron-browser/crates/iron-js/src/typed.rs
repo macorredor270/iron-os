@@ -13,8 +13,8 @@ pub type Bytes = Rc<RefCell<Vec<u8>>>;
 
 /// shortcut: a flat cap per buffer and per page (never given back when a
 /// buffer is collected), upgrade when a page streams more than this.
-const MAX_BUFFER: usize = 16 << 20;
-const MAX_TOTAL: usize = 128 << 20;
+pub(crate) const MAX_BUFFER: usize = 16 << 20;
+pub(crate) const MAX_TOTAL: usize = 128 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -25,6 +25,7 @@ pub enum Kind {
     I16,
     U32,
     I32,
+    F16,
     F32,
     F64,
     I64,
@@ -33,7 +34,7 @@ pub enum Kind {
     View,
 }
 
-pub const KINDS: [(Kind, &str, &str); 11] = [
+pub const KINDS: [(Kind, &str, &str); 12] = [
     (Kind::U8, "Uint8Array", "Uint8"),
     (Kind::U8Clamped, "Uint8ClampedArray", "Uint8Clamped"),
     (Kind::I8, "Int8Array", "Int8"),
@@ -41,17 +42,47 @@ pub const KINDS: [(Kind, &str, &str); 11] = [
     (Kind::I16, "Int16Array", "Int16"),
     (Kind::U32, "Uint32Array", "Uint32"),
     (Kind::I32, "Int32Array", "Int32"),
+    (Kind::F16, "Float16Array", "Float16"),
     (Kind::F32, "Float32Array", "Float32"),
     (Kind::F64, "Float64Array", "Float64"),
     (Kind::I64, "BigInt64Array", "BigInt64"),
     (Kind::U64, "BigUint64Array", "BigUint64"),
 ];
 
+/// A half-precision float from its bits.
+fn half(bits: u16) -> f64 {
+    let sign = u64::from(bits & 0x8000) << 48;
+    let exponent = u64::from(bits >> 10 & 0x1f);
+    let fraction = u64::from(bits & 0x3ff);
+    let size = match exponent {
+        0 => fraction as f64 / 16_777_216.0,
+        0x1f => f64::from_bits(0x7ff0_0000_0000_0000 | fraction << 42),
+        _ => f64::from_bits((exponent + 1008) << 52 | fraction << 42),
+    };
+    f64::from_bits(size.to_bits() | sign)
+}
+
+fn half_bits(number: f64) -> u16 {
+    let rounded = crate::number::f16round(number);
+    let sign = (rounded.to_bits() >> 48) as u16 & 0x8000;
+    let size = crate::math::abs(rounded);
+    sign | if size.is_nan() {
+        0x7e00
+    } else if size.is_infinite() {
+        0x7c00
+    } else if size < 1.0 / 16384.0 {
+        (size * 16_777_216.0) as u16
+    } else {
+        let bits = size.to_bits();
+        (((bits >> 52) - 1008) << 10 | bits >> 42 & 0x3ff) as u16
+    }
+}
+
 impl Kind {
     pub fn size(self) -> usize {
         match self {
             Kind::U8 | Kind::U8Clamped | Kind::I8 | Kind::View => 1,
-            Kind::U16 | Kind::I16 => 2,
+            Kind::U16 | Kind::I16 | Kind::F16 => 2,
             Kind::U32 | Kind::I32 | Kind::F32 => 4,
             Kind::F64 | Kind::I64 | Kind::U64 => 8,
         }
@@ -68,6 +99,7 @@ impl Kind {
             Kind::I16 => f64::from(i16::from_le_bytes(two)),
             Kind::U32 => f64::from(u32::from_le_bytes(four)),
             Kind::I32 => f64::from(i32::from_le_bytes(four)),
+            Kind::F16 => half(u16::from_le_bytes(two)),
             Kind::F32 => f64::from(f32::from_le_bytes(four)),
             Kind::F64 => f64::from_le_bytes(raw),
             Kind::I64 => return crate::bigint::value(i128::from(i64::from_le_bytes(raw))),
@@ -75,7 +107,11 @@ impl Kind {
         })
     }
 
-    fn encode(self, value: &Value, heap: &crate::value::Heap) -> Result<[u8; 8], JsError> {
+    pub(crate) fn encode(
+        self,
+        value: &Value,
+        heap: &crate::value::Heap,
+    ) -> Result<[u8; 8], JsError> {
         let mut raw = [0; 8];
         if matches!(self, Kind::I64 | Kind::U64) {
             // ToBigInt: unlike `BigInt()`, it refuses a Number.
@@ -87,6 +123,7 @@ impl Kind {
         }
         let number = value.to_number(heap)?;
         match self {
+            Kind::F16 => raw[..2].copy_from_slice(&half_bits(number).to_le_bytes()),
             Kind::F32 => raw[..4].copy_from_slice(&(number as f32).to_le_bytes()),
             Kind::F64 => raw = number.to_le_bytes(),
             Kind::U8Clamped => {
@@ -173,12 +210,16 @@ fn argument(args: &[Value], index: usize) -> Value {
 }
 
 /// A non-negative integer argument (`ToIndex`).
-fn index_of(engine: &Engine, value: &Value) -> Result<usize, JsError> {
+pub(crate) fn index_of(engine: &mut Engine, value: &Value) -> Result<usize, JsError> {
     if matches!(value, Value::Undefined) {
         return Ok(0);
     }
-    let number = value.to_number(engine.heap())?;
-    let number = if number.is_nan() { 0.0 } else { number };
+    let number = engine.number_of(value)?;
+    let number = if number.is_nan() {
+        0.0
+    } else {
+        crate::math::trunc(number)
+    };
     if !(0.0..=4294967295.0).contains(&number) {
         return Err(range_error("invalid index"));
     }
@@ -186,20 +227,45 @@ fn index_of(engine: &Engine, value: &Value) -> Result<usize, JsError> {
 }
 
 /// A `slice` bound: negative counts from the end, always within `0..=len`.
-fn bound(engine: &Engine, value: &Value, len: usize, default: usize) -> Result<usize, JsError> {
+pub(crate) fn bound(
+    engine: &mut Engine,
+    value: &Value,
+    len: usize,
+    default: usize,
+) -> Result<usize, JsError> {
     if matches!(value, Value::Undefined) {
         return Ok(default);
     }
-    let number = value.to_number(engine.heap())?;
+    let number = engine.number_of(value)?;
+    if number.is_nan() {
+        return Ok(0);
+    }
     let number = if number < 0.0 {
         (len as f64 + number).max(0.0)
     } else {
         number.min(len as f64)
     };
-    Ok(if number.is_nan() { 0 } else { number as usize })
+    Ok(number as usize)
 }
 
-fn typed(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
+/// `value` as the element type takes it: `ToNumber` or `ToBigInt`.
+pub(crate) fn element(engine: &mut Engine, kind: Kind, value: &Value) -> Result<Value, JsError> {
+    if matches!(kind, Kind::I64 | Kind::U64) {
+        let primitive = engine.primitive_of(value)?;
+        let big = crate::bigint::to_big(engine.heap(), &primitive)?;
+        return Ok(Value::BigInt(Rc::new(big)));
+    }
+    Ok(Value::Number(engine.number_of(value)?))
+}
+
+/// Whether a resizable buffer shrank from under the view.
+fn out_of_bounds(view: &Typed) -> bool {
+    let total = view.data.borrow().len();
+    let fixed = view.fixed.map_or(0, |len| len * view.kind.size());
+    view.offset.saturating_add(fixed) > total
+}
+
+pub(crate) fn typed(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
     match this {
         Value::Object(id) => match engine.heap().get(*id) {
             Some(Object::Typed(typed)) => Ok((**typed).clone()),
@@ -210,9 +276,12 @@ fn typed(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
 }
 
 /// [`typed`] for the methods, which refuse a detached buffer.
-fn attached_view(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
+pub(crate) fn attached_view(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
     let view = typed(engine, this)?;
     attached(engine, view.buffer)?;
+    if out_of_bounds(&view) {
+        return Err(type_error("the view is out of bounds"));
+    }
     Ok(view)
 }
 
@@ -240,7 +309,7 @@ pub(crate) fn new_buffer(engine: &mut Engine, bytes: Vec<u8>) -> Result<(ObjId, 
     Ok((id, data))
 }
 
-fn zeros(len: usize) -> Result<Vec<u8>, JsError> {
+pub(crate) fn zeros(len: usize) -> Result<Vec<u8>, JsError> {
     if len > MAX_BUFFER {
         return Err(range_error("array buffer too large"));
     }
@@ -285,7 +354,8 @@ pub(crate) fn from_values(
     let array = alloc_view(engine, kind, buffer, data, 0, values.len())?;
     let view = typed(engine, &array)?;
     for (index, value) in values.iter().enumerate() {
-        view.set(index, value, engine.heap())?;
+        let value = element(engine, kind, value)?;
+        view.set(index, &value, engine.heap())?;
     }
     Ok(array)
 }
@@ -326,6 +396,9 @@ fn window(
 }
 
 fn construct(engine: &mut Engine, kind: Kind, args: &[Value]) -> Result<Value, JsError> {
+    if engine.new_target.is_none() {
+        return Err(type_error("a typed array constructor needs new"));
+    }
     let source = argument(args, 0);
     let Value::Object(id) = source else {
         let len = index_of(engine, &source)?;
@@ -361,14 +434,17 @@ macro_rules! constructors {
         $(fn $name(e: &mut Engine, _: Value, a: &[Value]) -> Result<Value, JsError> {
             construct(e, Kind::$kind, a)
         })*
-        pub(crate) const CONSTRUCTORS: [crate::vm::NativeFn; 11] = [$($name),*];
+        pub(crate) const CONSTRUCTORS: [crate::vm::NativeFn; 12] = [$($name),*];
     };
 }
 // In the order of `KINDS`.
-constructors!(c0 U8, c1 U8Clamped, c2 I8, c3 U16, c4 I16, c5 U32, c6 I32, c7 F32, c8 F64,
-    c9 I64, c10 U64);
+constructors!(c0 U8, c1 U8Clamped, c2 I8, c3 U16, c4 I16, c5 U32, c6 I32, c7 F16, c8 F32,
+    c9 F64, c10 I64, c11 U64);
 
 pub(crate) fn array_buffer(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
+    if e.new_target.is_none() {
+        return Err(type_error("ArrayBuffer needs new"));
+    }
     let len = index_of(e, &argument(args, 0))?;
     let max = match argument(args, 1) {
         Value::Object(options) => match e.read(&Value::Object(options), "maxByteLength")? {
@@ -394,11 +470,15 @@ fn set_max(e: &mut Engine, buffer: ObjId, max: usize) {
 }
 
 /// The `maxByteLength` of a resizable buffer.
-fn max_of(e: &Engine, buffer: ObjId) -> Option<usize> {
+pub(crate) fn max_of(e: &Engine, buffer: ObjId) -> Option<usize> {
     match e.heap().get_property(buffer, "$max") {
         Value::Number(max) => Some(max as usize),
         _ => None,
     }
+}
+
+pub(crate) fn is_shared(e: &Engine, buffer: ObjId) -> bool {
+    e.heap().get_property(buffer, "$shared") != Value::Undefined
 }
 
 fn detached(e: &Engine, buffer: ObjId) -> bool {
@@ -415,6 +495,7 @@ fn attached(e: &Engine, buffer: ObjId) -> Result<(), JsError> {
 fn buffer_of(e: &Engine, this: &Value) -> Result<(ObjId, Bytes), JsError> {
     if let Value::Object(id) = this
         && let Some(Object::Buffer { data, .. }) = e.heap().get(*id)
+        && !is_shared(e, *id)
     {
         return Ok((*id, data.clone()));
     }
@@ -423,7 +504,7 @@ fn buffer_of(e: &Engine, this: &Value) -> Result<(ObjId, Bytes), JsError> {
 
 /// Gives the views of `buffer` the length its new size leaves them.
 // shortcut: walks the whole heap, as resizing and detaching are rare.
-fn refit(e: &mut Engine, buffer: ObjId) {
+pub(crate) fn refit(e: &mut Engine, buffer: ObjId) {
     for slot in e.heap_mut().objects.iter_mut() {
         if let Some(Object::Typed(view)) = slot
             && view.buffer == buffer
@@ -523,15 +604,23 @@ pub(crate) fn buffer_slice(e: &mut Engine, this: Value, args: &[Value]) -> Resul
         return Err(type_error("not an ArrayBuffer"));
     };
     let data = data.clone();
+    if is_shared(e, id) {
+        return Err(type_error("not an ArrayBuffer"));
+    }
     attached(e, id)?;
     let len = data.borrow().len();
     let start = bound(e, &argument(args, 0), len, 0)?;
     let end = bound(e, &argument(args, 1), len, len)?;
-    let copy = data.borrow()[start..end.max(start)].to_vec();
+    attached(e, id)?;
+    let end = end.min(data.borrow().len());
+    let copy = data.borrow()[start.min(end)..end].to_vec();
     new_buffer(e, copy).map(|(id, _)| Value::Object(id))
 }
 
 pub(crate) fn data_view(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
+    if e.new_target.is_none() {
+        return Err(type_error("DataView needs new"));
+    }
     let Value::Object(id) = argument(args, 0) else {
         return Err(type_error("DataView needs an ArrayBuffer"));
     };
@@ -542,18 +631,25 @@ pub(crate) fn data_view(e: &mut Engine, _: Value, args: &[Value]) -> Result<Valu
     window(e, id, data, Kind::View, args)
 }
 
-/// The bytes a `DataView` access of `size` covers, if all inside the view.
-fn view_range(
-    e: &Engine,
-    view: &Typed,
-    offset: &Value,
-    size: usize,
-) -> Result<core::ops::Range<usize>, JsError> {
-    let at = index_of(e, offset)?;
+/// The `DataView` receiver and the byte asked for, before anything else runs.
+fn view_at(e: &mut Engine, this: &Value, offset: &Value) -> Result<(Typed, usize), JsError> {
+    let view = typed(e, this)?;
     if view.kind != Kind::View {
         return Err(type_error("not a DataView"));
     }
-    attached(e, view.buffer)?;
+    let at = index_of(e, offset)?;
+    Ok((view, at))
+}
+
+/// The bytes an access of `size` covers, if all inside the view.
+fn view_range(
+    e: &Engine,
+    this: &Value,
+    at: usize,
+    size: usize,
+) -> Result<core::ops::Range<usize>, JsError> {
+    // Read again: the conversions may have resized the buffer.
+    let view = attached_view(e, this)?;
     if at.checked_add(size).is_none_or(|end| end > view.len) {
         return Err(range_error("offset is outside the DataView"));
     }
@@ -561,8 +657,8 @@ fn view_range(
 }
 
 fn view_get(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
-    let range = view_range(e, &view, &argument(args, 0), kind.size())?;
+    let (view, at) = view_at(e, &this, &argument(args, 0))?;
+    let range = view_range(e, &this, at, kind.size())?;
     let mut raw = [0; 8];
     raw[..kind.size()].copy_from_slice(&view.data.borrow()[range]);
     if !argument(args, 1).truthy() {
@@ -572,9 +668,10 @@ fn view_get(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<V
 }
 
 fn view_set(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<Value, JsError> {
-    let view = typed(e, &this)?;
-    let range = view_range(e, &view, &argument(args, 0), kind.size())?;
-    let mut raw = kind.encode(&argument(args, 1), e.heap())?;
+    let (view, at) = view_at(e, &this, &argument(args, 0))?;
+    let value = element(e, kind, &argument(args, 1))?;
+    let range = view_range(e, &this, at, kind.size())?;
+    let mut raw = kind.encode(&value, e.heap())?;
     if !argument(args, 2).truthy() {
         raw[..kind.size()].reverse();
     }
@@ -593,12 +690,12 @@ macro_rules! accessors {
             }
         )*
         /// Getter and setter per element type, named after `KINDS`.
-        pub(crate) const ACCESSORS: [(Kind, crate::vm::NativeFn, crate::vm::NativeFn); 10] =
+        pub(crate) const ACCESSORS: [(Kind, crate::vm::NativeFn, crate::vm::NativeFn); 11] =
             [$((Kind::$kind, $get, $set)),*];
     };
 }
 accessors!(g0 s0 U8, g2 s2 I8, g3 s3 U16, g4 s4 I16, g5 s5 U32, g6 s6 I32, g7 s7 F32,
-    g8 s8 F64, g9 s9 I64, g10 s10 U64);
+    g8 s8 F64, g9 s9 I64, g10 s10 U64, g11 s11 F16);
 
 /// `set(array, offset)`.
 fn set(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -613,9 +710,30 @@ fn set(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
         return Err(range_error("source does not fit"));
     }
     for (index, value) in values.iter().enumerate() {
-        target.set(offset + index, value, e.heap())?;
+        let value = element(e, target.kind, value)?;
+        attached_view(e, &this)?.set(offset + index, &value, e.heap())?;
     }
     Ok(Value::Undefined)
+}
+
+fn copy_within(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let len = attached_view(e, &this)?.len;
+    let target = bound(e, &argument(args, 0), len, 0)?;
+    let start = bound(e, &argument(args, 1), len, 0)?;
+    let end = bound(e, &argument(args, 2), len, len)?;
+    let mut count = end.saturating_sub(start).min(len - target);
+    if count > 0 {
+        // The arguments may have shrunk the buffer under us.
+        let view = attached_view(e, &this)?;
+        count = count.min(view.len.saturating_sub(start.max(target)));
+        let size = view.kind.size();
+        let from = view.offset + start * size;
+        let to = view.offset + target * size;
+        view.data
+            .borrow_mut()
+            .copy_within(from..from + count * size, to);
+    }
+    Ok(this)
 }
 
 fn subarray(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -696,7 +814,9 @@ fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let start = bound(e, &argument(args, 1), view.len, 0)?;
     let end = bound(e, &argument(args, 2), view.len, view.len)?;
     let value = argument(args, 0);
-    for index in start..end {
+    let value = element(e, view.kind, &value)?;
+    let view = attached_view(e, &this)?;
+    for index in start..end.min(view.len) {
         view.set(index, &value, e.heap())?;
     }
     Ok(this)
@@ -714,6 +834,9 @@ fn sort(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
     let mut values = view.values();
     let compare = argument(args, 0);
+    if compare != Value::Undefined && !crate::stdlib::is_callable(e, &compare) {
+        return Err(type_error("the comparator must be a function"));
+    }
     if matches!(compare, Value::Object(_)) {
         // shortcut: insertion sort, so that the callback may fail; quadratic.
         for i in 1..values.len() {
@@ -743,7 +866,7 @@ fn sort(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
 
 fn map(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
-    let callback = argument(args, 0);
+    let callback = crate::stdlib::callback(e, args, 0)?;
     let mut out = Vec::new();
     for (index, value) in view.values().into_iter().enumerate() {
         let call = alloc::vec![value, Value::Number(index as f64), this.clone()];
@@ -754,7 +877,7 @@ fn map(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
 
 fn filter(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
-    let callback = argument(args, 0);
+    let callback = crate::stdlib::callback(e, args, 0)?;
     let mut out = Vec::new();
     for (index, value) in view.values().into_iter().enumerate() {
         let call = alloc::vec![value.clone(), Value::Number(index as f64), this.clone()];
@@ -790,8 +913,9 @@ pub(crate) fn field<const F: usize>(
     }
 }
 
-pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 8] = [
+pub(crate) const METHODS: [(&str, crate::vm::NativeFn); 9] = [
     ("set", set),
+    ("copyWithin", copy_within),
     ("subarray", subarray),
     ("slice", slice),
     ("fill", fill),

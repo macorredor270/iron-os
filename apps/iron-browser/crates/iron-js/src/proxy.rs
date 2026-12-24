@@ -105,6 +105,9 @@ impl Engine {
     }
 
     pub(crate) fn own_descriptor(&mut self, id: ObjId, key: &str) -> Res<Option<Desc>> {
+        if let Err(error) = crate::builtin::materialize(self, id, key) {
+            return Err(error.into());
+        }
         let Some((target, handler, trap)) = self.trap(id, "getOwnPropertyDescriptor")? else {
             self.ensure_own_prototype(id, key);
             let Some(attr) = self.heap().attributes(id, key) else {
@@ -198,6 +201,9 @@ impl Engine {
     }
 
     pub(crate) fn define(&mut self, id: ObjId, key: &str, attributes: ObjId) -> Res<bool> {
+        if let Err(error) = crate::builtin::materialize(self, id, key) {
+            return Err(error.into());
+        }
         let desc = self.read_desc(attributes)?;
         let Some((target, handler, trap)) = self.trap(id, "defineProperty")? else {
             self.ensure_own_prototype(id, key);

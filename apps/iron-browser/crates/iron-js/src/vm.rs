@@ -448,6 +448,10 @@ impl Engine {
         engine
     }
 
+    pub(crate) fn global_object(&self) -> ObjId {
+        self.global_object
+    }
+
     /// Store a global from a native or the host.
     pub fn set_global_value(&mut self, name: &str, value: Value) {
         self.lexicals.remove(name);
@@ -505,6 +509,19 @@ impl Engine {
         );
         for name in names {
             if self.heap.attributes(object, &name).is_none() {
+                // A lazy built-in moves as the accessor it still is.
+                if let Some((_, Slot::Accessor(Some(getter)))) =
+                    self.heap.find(self.global_object, &name)
+                {
+                    self.heap
+                        .define_accessor(object, &name, getter, true, Attr::hidden());
+                    let setter = self.heap.setter(self.global_object, &name);
+                    if let Some(setter) = setter {
+                        self.heap
+                            .define_accessor(object, &name, setter, false, Attr::hidden());
+                    }
+                    continue;
+                }
                 let value = self.heap.get_property(self.global_object, &name);
                 self.heap.define(object, &name, value, Attr::hidden());
             }
