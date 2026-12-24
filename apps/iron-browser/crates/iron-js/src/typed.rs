@@ -286,6 +286,14 @@ pub(crate) fn typed(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
 
 /// [`typed`] for the methods, which refuse a detached buffer.
 pub(crate) fn attached_view(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
+    let view = live(engine, this)?;
+    if view.kind == Kind::View {
+        return Err(type_error("a DataView is not a typed array"));
+    }
+    Ok(view)
+}
+
+fn live(engine: &Engine, this: &Value) -> Result<Typed, JsError> {
     let view = typed(engine, this)?;
     attached(engine, view.buffer)?;
     if out_of_bounds(&view) {
@@ -658,7 +666,7 @@ fn view_range(
     size: usize,
 ) -> Result<core::ops::Range<usize>, JsError> {
     // Read again: the conversions may have resized the buffer.
-    let view = attached_view(e, this)?;
+    let view = live(e, this)?;
     if at.checked_add(size).is_none_or(|end| end > view.len) {
         return Err(range_error("offset is outside the DataView"));
     }

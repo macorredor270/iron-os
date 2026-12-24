@@ -36,6 +36,25 @@ fn modules_link_cycles_namespaces_json_and_import() {
     assert!(missing.unwrap_err().message.contains("SyntaxError"));
 }
 
+/// `import()` resolves against the module it is written in, also in a function
+/// long enough to be compiled on its first call.
+#[test]
+fn import_in_a_deferred_function_knows_its_module() {
+    fn tell(_: &mut Engine, _: &str, referrer: &str) -> Result<(String, String), String> {
+        let source = format!("export default '{referrer}'");
+        Ok((format!("{referrer}/x"), source))
+    }
+    let mut engine = Engine::new(Limits::default());
+    engine.set_module_loader(tell, "page").unwrap();
+    let pad = "/* long enough to wait */".repeat(10);
+    let source = format!(
+        "async function ask() {{ {pad} out = (await import('./x')).default }}
+         globalThis.out = 0; await ask();"
+    );
+    engine.eval_module("dir/module", &source).unwrap();
+    assert_eq!(engine.global_value("out"), Value::str("dir/module"));
+}
+
 #[test]
 fn early_errors() {
     for source in [
@@ -353,6 +372,9 @@ fn a_function_compiled_on_its_first_call_sees_what_it_would_have() {
         "x: break y",
         "s: { continue s }",
         "switch (1) { case 1: continue }",
+        "for (;;) { (class { static { break } }) }",
+        "x: { (class { static { break x } }) }",
+        "for (;;) { (class { static { continue } }) }",
     ] {
         let source = alloc_source(bad, pad);
         assert!(
