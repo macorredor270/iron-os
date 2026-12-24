@@ -1992,6 +1992,24 @@ mod tests {
     }
 
     #[test]
+    fn what_sites_probe_for_in_urls_attributes_and_storage() {
+        let source = "<body><p id='a' data-z='1'></p><script>\
+            var a=document.getElementById('a'),r='',p=new URL('http://a/?a=1&b=2&c=3').searchParams;\
+            p.forEach(function(v,k){p.delete('b');r+=k+v});\
+            var q;try{localStorage.setItem('k','x'.repeat(6e6))}catch(e){q=e.name}\
+            a.animate([{opacity:0},{opacity:0.5}],{duration:1,fill:'forwards'});\
+            a.textContent=[r,a.attributes['data-z'].value,new URL('http://b\\u00fccher.de').host,\
+            URL.parse('x'),q,getComputedStyle(a).opacity,Object(Symbol()) instanceof Symbol].join();</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "a1c3,1,xn--bcher-kva.de,,QuotaExceededError,0.5,true"
+        );
+    }
+
+    #[test]
     fn math_elements_have_their_own_class() {
         let source = "<body><p id='a'></p><math id='m'></math><script>\
             document.getElementById('a').textContent=\

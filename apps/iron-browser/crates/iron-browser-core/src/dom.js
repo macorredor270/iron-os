@@ -82,6 +82,10 @@
       if (typeof key === 'string' && !(key in cell) && cell instanceof HTMLCollection) {
         return find(cell, key) || undefined;
       }
+      // `element.attributes.name`, which jQuery 1.x reads at start-up.
+      if (typeof key === 'string' && !(key in cell) && cell instanceof NamedNodeMap) {
+        return cell.$owner.getAttributeNode(key) || undefined;
+      }
       return cell[key];
     },
     has: function (cell, key) {
@@ -1012,7 +1016,7 @@
       scrollPage(block === 'end' ? b[1] + b[3] - view[1] : block === 'center' ? b[1] - (view[1] - b[3]) / 2 : b[1]);
     }
     checkVisibility() { return !!dom.rect.call(this) && dom.computed.call(this, 'visibility') === 'visible'; }
-    animate(_, options) { return new Animation(this, options); }
+    animate(frames, options) { fillForwards(this, frames, options); return new Animation(this, options); }
     getAnimations() { return []; }
     setPointerCapture() {}
     releasePointerCapture() {}
@@ -1044,7 +1048,20 @@
       default: throw domError('SyntaxError', "'" + where + "' is not a position");
     }
   }
-  // shortcut: nothing moves; an animation is over as soon as it starts.
+  // shortcut: nothing moves; an animation is over as soon as it starts, and
+  // `fill` leaves its end state in the element's inline style.
+  function fillForwards(target, frames, options) {
+    var fill = options && options.fill;
+    if ((fill !== 'forwards' && fill !== 'both') || options.iterations === Infinity || !frames || !target.style) return;
+    var last = frames;
+    if (typeof frames.length === 'number') last = frames[frames.length - 1] || {};
+    Object.keys(last).forEach(function (key) {
+      if (key === 'offset' || key === 'easing' || key === 'composite') return;
+      var value = last[key];
+      if (Array.isArray(value)) value = value[value.length - 1];
+      target.style[key] = value;
+    });
+  }
   class Animation extends EventTarget {
     constructor(target, options) {
       super();
@@ -3457,10 +3474,17 @@
     getItem(key) { key = String(key); return this.$data.has(key) ? this.$data.get(key) : null; }
     setItem(key, value) {
       if (arguments.length < 2) throw new TypeError('2 arguments required');
-      this.$data.set(String(key), String(value));
+      put(this.$data, String(key), String(value));
     }
     removeItem(key) { this.$data.delete(String(key)); }
     clear() { this.$data.clear(); }
+  }
+  // Five million code units an area, as other browsers allow about.
+  function put(data, key, value) {
+    var size = key.length + value.length;
+    data.forEach(function (v, k) { if (k !== key) size += k.length + v.length; });
+    if (size > 5242880) throw domError('QuotaExceededError', 'the storage area is full');
+    data.set(key, value);
   }
   function storage() {
     var target = make(Storage), data = new Map();
@@ -3473,7 +3497,7 @@
         }
         return data.get(key);
       },
-      set: function (_, key, value) { data.set(String(key), String(value)); return true; },
+      set: function (_, key, value) { put(data, String(key), String(value)); return true; },
       has: function (_, key) { return key in target || data.has(key); },
       deleteProperty: function (_, key) { data.delete(key); return true; },
       ownKeys: function () { return Array.from(data.keys()); },
