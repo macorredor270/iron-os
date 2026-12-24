@@ -885,6 +885,14 @@ impl Canvas {
         if rect.w <= 0 || rect.h <= 0 || image.width == 0 || image.height == 0 {
             return;
         }
+        // A drawing shown larger than it is kept is drawn again at that size.
+        let (w, h) = (rect.w as usize, rect.h as usize);
+        let redrawn = image
+            .vector
+            .as_ref()
+            .filter(|_| w > image.width || h > image.height)
+            .and_then(|v| v.at(w, h));
+        let image = redrawn.as_deref().unwrap_or(image);
         let (cw, ch) = (self.width as i32, self.height as i32);
         let (mut x0, mut x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
         let (mut y0, mut y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
@@ -1704,6 +1712,7 @@ mod corner_tests {
             height: 1,
             rgba: alloc::vec![255, 0, 0, 255],
             density: 1,
+            vector: None,
         });
         let rect = Rect {
             x: 0,
@@ -1736,6 +1745,7 @@ mod corner_tests {
             height: 1,
             rgba: alloc::vec![255, 0, 0, 255],
             density: 1,
+            vector: None,
         };
         let rect = Rect {
             x: 0,
