@@ -4118,7 +4118,8 @@ impl Engine {
         let regex = self.compiled_regex(pattern, flags)?;
         let id = self.heap.alloc(Object::RegExp {
             regex,
-            last_index: 0,
+            last_index: Value::Number(0.0),
+            fixed: false,
         });
         Ok(Value::Object(id))
     }
