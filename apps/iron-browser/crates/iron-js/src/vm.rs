@@ -396,6 +396,8 @@ pub struct Engine {
     last_caught: Option<Value>,
     /// See [`Engine::chars_of`].
     last_text: Option<(Text, Rc<[char]>)>,
+    /// Compiled patterns by source and flags: a literal in a loop is compiled once.
+    regexes: BTreeMap<(String, String), Rc<crate::regex::Regex>>,
 }
 
 impl Engine {
@@ -438,6 +440,7 @@ impl Engine {
             missing: VecDeque::new(),
             last_caught: None,
             last_text: None,
+            regexes: BTreeMap::new(),
         };
         engine.set_global_value("globalThis", Value::Object(global_object));
         install_core(&mut engine);
@@ -3465,13 +3468,32 @@ impl Engine {
 
     /// Compiles a regular expression, reporting the usual `SyntaxError`.
     pub fn make_regex(&mut self, pattern: &str, flags: &str) -> Result<Value, JsError> {
-        let regex = crate::regex::Regex::new(pattern, flags)
-            .map_err(|message| JsError::new(message, 0, 0))?;
+        let regex = self.compiled_regex(pattern, flags)?;
         let id = self.heap.alloc(Object::RegExp {
-            regex: Rc::new(regex),
+            regex,
             last_index: 0,
         });
         Ok(Value::Object(id))
+    }
+
+    pub(crate) fn compiled_regex(
+        &mut self,
+        pattern: &str,
+        flags: &str,
+    ) -> Result<Rc<crate::regex::Regex>, JsError> {
+        let key = (String::from(pattern), String::from(flags));
+        if let Some(known) = self.regexes.get(&key) {
+            return Ok(known.clone());
+        }
+        let regex = crate::regex::Regex::new(pattern, flags)
+            .map_err(|message| JsError::new(message, 0, 0))?;
+        // shortcut: forgets everything when full; an LRU if a page needs more.
+        if self.regexes.len() >= 64 {
+            self.regexes.clear();
+        }
+        let regex = Rc::new(regex);
+        self.regexes.insert(key, regex.clone());
+        Ok(regex)
     }
 
     // ---------------------------------------------------------------- errors

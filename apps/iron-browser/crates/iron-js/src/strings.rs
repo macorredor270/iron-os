@@ -76,9 +76,7 @@ fn sits_at(text: &Text, needle: &str, at: usize) -> bool {
 
 /// The needle of `includes` and company, which cannot be a regular expression.
 fn needle(engine: &mut Engine, args: &[Value]) -> Result<String, JsError> {
-    if let Some(Value::Object(id)) = args.first()
-        && matches!(engine.heap().get(*id), Some(Object::RegExp { .. }))
-    {
+    if is_regexp(engine, &argument(args, 0))? {
         return fail("TypeError: First argument must not be a regular expression");
     }
     text_argument(engine, args, 0)
@@ -585,14 +583,15 @@ fn with_pattern<const HOW: u8>(engine: &mut Engine, this: Value, args: &[Value])
     engine.call_function(method, regex, vec![Value::Str(text)])
 }
 
-fn check_global(engine: &Engine, args: &[Value], method: &str) -> Result<(), JsError> {
-    if let Some(Value::Object(id)) = args.first()
-        && let Some(Object::RegExp { regex, .. }) = engine.heap().get(*id)
-        && !regex.is_global()
-    {
-        return fail(format!(
-            "TypeError: String.prototype.{method} called with a non-global RegExp argument"
-        ));
+fn check_global(engine: &mut Engine, args: &[Value], method: &str) -> Result<(), JsError> {
+    let pattern = argument(args, 0);
+    if is_regexp(engine, &pattern)? {
+        let flags = engine.read(&pattern, "flags")?;
+        if flags.is_nullish() || !engine.text_of(&flags)?.contains('g') {
+            return fail(format!(
+                "TypeError: String.prototype.{method} called with a non-global RegExp argument"
+            ));
+        }
     }
     Ok(())
 }
@@ -886,17 +885,6 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     Ok(make_array(engine, items))
 }
 
-fn regex_match_all(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let (_, regex, from) = regex_of(engine, &this)?;
-    let text: Text = text_argument(engine, args, 0)?.into();
-    let chars = engine.chars_of(&text);
-    let mut items = Vec::new();
-    for found in matches(&regex, &chars, from) {
-        items.push(result_of(engine, &regex, &text, &found));
-    }
-    Ok(engine.iterator_over(items))
-}
-
 fn regex_search(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex, _) = regex_of(engine, &this)?;
     let text: Text = text_argument(engine, args, 0)?.into();
@@ -954,6 +942,83 @@ fn regex_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
     let flags = engine.read(&this, "flags")?;
     let (source, flags) = (engine.text_of(&source)?, engine.text_of(&flags)?);
     Ok(Value::str(&format!("/{source}/{flags}")))
+}
+
+/// Whether the built-in protocol methods may skip the observable steps: a
+/// `RegExp` as it was made, with nothing of its own and the usual prototype.
+/// shortcut: flag getters replaced on the prototype go unnoticed.
+fn plain(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    let plain = matches!(args.first(), Some(Value::Object(id))
+        if matches!(engine.heap().get(*id), Some(Object::RegExp { .. }))
+            && !engine.heap().has_extras(*id)
+            && engine.heap().prototype(*id) == Some(Proto::RegExp.id()));
+    Ok(Value::Bool(plain))
+}
+
+/// The annex B `compile`: the same object with another pattern.
+fn compile(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let (id, ..) = regex_of(engine, &this)?;
+    let (pattern, flags) = (argument(args, 0), argument(args, 1));
+    let (source, flags) = match &pattern {
+        Value::Object(other)
+            if let Some(Object::RegExp { regex, .. }) = engine.heap().get(*other) =>
+        {
+            if flags != Value::Undefined {
+                return fail("TypeError: cannot give flags with a pattern object");
+            }
+            (String::from(regex.source()), String::from(regex.flags()))
+        }
+        _ => {
+            let mut text = |value: &Value| match value {
+                Value::Undefined => Ok(String::new()),
+                value => engine.text_of(value),
+            };
+            (text(&pattern)?, text(&flags)?)
+        }
+    };
+    let compiled = engine.compiled_regex(&source, &flags)?;
+    if let Some(Object::RegExp { regex, .. }) = engine.heap_mut().get_mut(id) {
+        *regex = compiled;
+    }
+    crate::object::write(engine, &this, "lastIndex", Value::Number(0.0))?;
+    Ok(this)
+}
+
+/// One of the flag accessors, named by its letter.
+fn flag<const LETTER: u8>(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
+    if let Value::Object(id) = this {
+        if let Some(Object::RegExp { regex, .. }) = engine.heap().get(id) {
+            return Ok(Value::Bool(regex.flags().contains(char::from(LETTER))));
+        }
+        if id == Proto::RegExp.id() {
+            return Ok(Value::Undefined);
+        }
+    }
+    fail("TypeError: this is not a RegExp object")
+}
+
+fn source(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
+    if let Value::Object(id) = this {
+        if let Some(Object::RegExp { regex, .. }) = engine.heap().get(id) {
+            return Ok(Value::str(regex.source()));
+        }
+        if id == Proto::RegExp.id() {
+            return Ok(Value::str("(?:)"));
+        }
+    }
+    fail("TypeError: this is not a RegExp object")
+}
+
+/// `IsRegExp`: what `Symbol.match` says, else whether it is one.
+fn is_regexp(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
+    let Value::Object(id) = value else {
+        return Ok(false);
+    };
+    let matcher = engine.read(value, "@@match")?;
+    Ok(match matcher {
+        Value::Undefined => matches!(engine.heap().get(*id), Some(Object::RegExp { .. })),
+        matcher => matcher.truthy(),
+    })
 }
 
 fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
@@ -1089,7 +1154,8 @@ const REGEX_METHODS: &[(&str, NativeFn)] = &[
     ("test", test),
     ("toString", regex_text),
     ("@@match", regex_match),
-    ("@@matchAll", regex_match_all),
+    ("$plain", plain),
+    ("compile", compile),
     ("@@replace", regex_replace),
     ("@@search", regex_search),
     ("@@split", regex_split),
@@ -1110,5 +1176,19 @@ pub(crate) fn install(engine: &mut Engine) {
         REGEX_METHODS,
         &[],
     );
+    let getters: &[(&str, NativeFn)] = &[
+        ("source", source),
+        ("hasIndices", flag::<b'd'>),
+        ("global", flag::<b'g'>),
+        ("ignoreCase", flag::<b'i'>),
+        ("multiline", flag::<b'm'>),
+        ("dotAll", flag::<b's'>),
+        ("unicode", flag::<b'u'>),
+        ("unicodeSets", flag::<b'v'>),
+        ("sticky", flag::<b'y'>),
+    ];
+    for (name, code) in getters {
+        crate::builtin::getter(engine, Proto::RegExp.id(), name, *code);
+    }
     crate::collections::species(engine, "RegExp");
 }

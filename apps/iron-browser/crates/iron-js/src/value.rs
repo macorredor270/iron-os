@@ -1428,16 +1428,7 @@ impl Heap {
             Object::Symbol { description, .. } if key == "description" => {
                 (Value::str(description), FIXED)
             }
-            Object::RegExp { regex, last_index } => match key {
-                "source" => (Value::str(regex.source()), FIXED),
-                "flags" => (Value::str(regex.flags()), FIXED),
-                "global" => (Value::Bool(regex.is_global()), FIXED),
-                "sticky" => (Value::Bool(regex.is_sticky()), FIXED),
-                "ignoreCase" => (Value::Bool(regex.is_case_insensitive()), FIXED),
-                "multiline" => (Value::Bool(regex.flags().contains('m')), FIXED),
-                "dotAll" => (Value::Bool(regex.flags().contains('s')), FIXED),
-                "unicode" => (Value::Bool(regex.flags().contains('u')), FIXED),
-                "hasIndices" => (Value::Bool(regex.flags().contains('d')), FIXED),
+            Object::RegExp { last_index, .. } => match key {
                 "lastIndex" => (count(*last_index), LENGTH),
                 _ => return None,
             },
