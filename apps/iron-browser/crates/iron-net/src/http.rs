@@ -651,7 +651,7 @@ impl<P: Platform> Client<P> {
         if let Some(c) = self.cookies.header_for(url) {
             req.push_str(&format!("Cookie: {c}\r\n"));
         }
-        if let Some((_, ct, data, headers)) = post {
+        if let Some((method, ct, data, headers)) = post {
             for (name, value) in headers {
                 let lower = name.to_ascii_lowercase();
                 if matches!(
@@ -664,10 +664,12 @@ impl<P: Platform> Client<P> {
                 }
                 req.push_str(&format!("{name}: {value}\r\n"));
             }
-            req.push_str(&format!(
-                "Content-Type: {ct}\r\nContent-Length: {}\r\n",
-                data.len()
-            ));
+            if !ct.is_empty() {
+                req.push_str(&format!("Content-Type: {ct}\r\n"));
+            }
+            if !(data.is_empty() && matches!(method.as_str(), "GET" | "HEAD")) {
+                req.push_str(&format!("Content-Length: {}\r\n", data.len()));
+            }
         }
         req.push_str("\r\n");
         let mut bytes = req.into_bytes();

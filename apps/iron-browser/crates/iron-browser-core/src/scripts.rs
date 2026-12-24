@@ -1164,8 +1164,12 @@ fn answer(
     match resolve_source(page_url, &request.url).ok_or("URL no soportada")? {
         Resolved::Network(target) => {
             let mut headers = request.headers.clone();
+            // A page may not claim to be another one.
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("origin"));
+            let reads = matches!(method, "GET" | "HEAD");
             let own = origin_of(page_url);
-            if let Some(own) = own.filter(|own| origin_of(&target).as_ref() != Some(own)) {
+            if let Some(own) = own.filter(|own| !reads || origin_of(&target).as_ref() != Some(own))
+            {
                 headers.push((String::from("Origin"), own));
             }
             let plain = method == "GET" && request.headers.is_empty();
