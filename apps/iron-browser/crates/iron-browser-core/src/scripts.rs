@@ -244,6 +244,9 @@ const ROUNDS: usize = 16;
 const LOAD_WAIT_MS: u64 = 30_000;
 /// ... and how long with no answer at all.
 const LOAD_QUIET_MS: u64 = 10_000;
+/// How long a load keeps running timers before the page is shown: an animation
+/// would otherwise play out, frame by frame, before anybody sees it.
+const LOAD_BUSY_MS: u64 = 10_000;
 
 /// Brings what scripts wait for until none is left; whether any did.
 fn pump(
@@ -310,8 +313,15 @@ fn settle(
         // Time only jumps to a later timer with nothing in the air: a
         // timeout must not beat the answer it guards.
         let limit = waiting.then(|| clock.saturating_sub(mark));
+        let mut late = false;
         let timers;
-        (timers, next) = run_timers(engine, now, limit, errors);
+        (timers, next) = run_timers(engine, now, limit, errors, &mut || {
+            late = now.is_none()
+                && began.is_some_and(|began| {
+                    time(loader).unwrap_or(0).saturating_sub(began) >= LOAD_BUSY_MS
+                });
+            late
+        });
         if timers {
             mark = clock;
         }
@@ -324,7 +334,7 @@ fn settle(
             {
                 loader.wait_fetch();
             }
-        } else if !(ran || timers || unsent) {
+        } else if late || !(ran || timers || unsent) {
             break;
         }
         // Without a clock the rounds are the only bound.
@@ -976,19 +986,34 @@ fn run_timers(
     now: Option<u64>,
     limit: Option<u64>,
     errors: &mut Vec<String>,
+    late: &mut dyn FnMut() -> bool,
 ) -> (bool, Option<u64>) {
     let value = |ms: Option<u64>| ms.map_or(Value::Null, |ms| Value::Number(ms as f64));
-    let args = vec![value(now), value(limit)];
-    let Value::Object(result) = call(engine, "$iron_timers", args, errors) else {
-        // Look again soon: the wait is unknown after a failure.
-        return (false, Some(4));
-    };
-    let number = |at| match engine.heap().get_property(result, at) {
-        Value::Number(number) => number,
-        _ => -1.0,
-    };
-    let next = number("1");
-    (number("0") > 0.0, (next >= 0.0).then_some(next as u64))
+    let mut ran = false;
+    // One timer a task, so that its microtasks run before the next one and
+    // what it dropped can be collected.
+    for first in core::iter::once(true).chain(core::iter::repeat(false)) {
+        engine.collect_if_due();
+        let args = vec![value(now), value(limit), Value::Bool(first)];
+        let Value::Object(result) = call(engine, "$iron_timers", args, errors) else {
+            // Look again soon: the wait is unknown after a failure.
+            return (ran, Some(4));
+        };
+        let number = |at| match engine.heap().get_property(result, at) {
+            Value::Number(number) => number,
+            _ => -1.0,
+        };
+        let next = number("1");
+        let next = (next >= 0.0).then_some(next as u64);
+        if number("0") <= 0.0 {
+            return (ran, next);
+        }
+        ran = true;
+        if late() {
+            return (ran, next);
+        }
+    }
+    unreachable!("the chain never ends")
 }
 
 /// What a turn of a resting page's event loop did.
@@ -1023,7 +1048,7 @@ pub fn poll_page(
     }
     if now.is_some() {
         let timers;
-        (timers, turn.next) = run_timers(engine, now, None, &mut turn.errors);
+        (timers, turn.next) = run_timers(engine, now, None, &mut turn.errors, &mut || false);
         turn.ran |= timers;
     }
     if turn.ran || !turn.errors.is_empty() {
@@ -2050,6 +2075,20 @@ mod tests {
     }
 
     #[test]
+    fn each_svg_tag_has_its_interface() {
+        let source = "<body><p id='a'></p><svg><a id='l'></a><clipPath id='c'></clipPath><tspan id='t'></tspan></svg><script>\
+            var g=function(i){return document.getElementById(i)};\
+            g('a').textContent=[g('l') instanceof SVGAElement,g('l') instanceof SVGGraphicsElement,\
+              g('c') instanceof SVGClipPathElement,g('t') instanceof SVGTSpanElement,SVGAElement.name].join(' ');</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "true true true true SVGAElement"
+        );
+    }
+
+    #[test]
     fn a_rejection_nobody_handles_is_an_error_and_an_event() {
         let source = "<body><p id='a'></p><script>var seen=[];\
             addEventListener('unhandledrejection',function(e){seen.push('u:'+e.reason.message);\
@@ -2071,6 +2110,53 @@ mod tests {
             dom.text_content(element_with_id(&dom, "a")),
             "u:late u:quiet u:lost h"
         );
+    }
+
+    #[test]
+    fn each_timer_is_a_task_with_its_microtasks_and_its_garbage_goes() {
+        // 4 million objects dropped by the timers, more than may live at once.
+        let source = "<body><p id='a'></p><script>var seen=[],i=0;\
+            setTimeout(function(){seen.push('a');Promise.resolve().then(function(){seen.push('micro')})},1);\
+            setTimeout(function(){seen.push('b')},1);\
+            function frame(){for(var j=0;j<400000;j++)[j];\
+              if(++i<10)requestAnimationFrame(frame);\
+              else document.getElementById('a').textContent=seen.join(' ')+' '+i}\
+            requestAnimationFrame(frame);</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.errors, Vec::<String>::new());
+        assert_eq!(dom.text_content(element_with_id(&dom, "a")), "a micro b 10");
+    }
+
+    #[test]
+    fn a_load_does_not_wait_for_an_animation_to_end() {
+        /// Each look at the clock is three seconds after the one before.
+        struct Slow(u64);
+        impl Loader for Slow {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Err(String::new())
+            }
+            fn now_ms(&mut self) -> Option<u64> {
+                self.0 += 3000;
+                Some(self.0)
+            }
+        }
+        let mut dom = iron_html::parse(
+            "<p id='a'>0</p><script>var n=0;(function frame(){\
+             document.getElementById('a').textContent=++n;requestAnimationFrame(frame)})();</script>",
+        )
+        .unwrap();
+        run_live(
+            &mut dom,
+            "https://example.test/",
+            View::default(),
+            &mut Slow(0),
+        );
+        let frames: u32 = dom
+            .text_content(element_with_id(&dom, "a"))
+            .parse()
+            .unwrap();
+        assert!((2..8).contains(&frames), "{frames}");
     }
 
     #[test]

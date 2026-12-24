@@ -2926,11 +2926,31 @@
     }
   }
   prototypes['xml:*'] = XMLElement.prototype;
+  // The interface of each SVG tag, which scripts test with `instanceof`.
+  var svgInterfaces = {};
+  words('a:A:G circle:Circle:S ellipse:Ellipse:S line:Line:S polygon:Polygon:S polyline:Polyline:S rect:Rect:S ' +
+    'g:G:G defs:Defs:G image:Image:G use:Use:G symbol:Symbol:G text:Text:G tspan:TSpan:G textPath:TextPath:G ' +
+    'foreignObject:ForeignObject:G switch:Switch:G clipPath:ClipPath:E mask:Mask:E pattern:Pattern:E marker:Marker:E ' +
+    'linearGradient:LinearGradient:E radialGradient:RadialGradient:E stop:Stop:E filter:Filter:E style:Style:E ' +
+    'script:Script:E title:Title:E desc:Desc:E metadata:Metadata:E animate:Animate:E animateMotion:AnimateMotion:E ' +
+    'animateTransform:AnimateTransform:E set:Set:E view:View:E').forEach(function (entry) {
+    var part = entry.split(':');
+    var base = part[2] === 'S' ? SVGGeometryElement : part[2] === 'G' ? SVGGraphicsElement : SVGElement;
+    var type = class extends base {};
+    var name = 'SVG' + part[1] + 'Element';
+    Object.defineProperty(type, 'name', { value: name, configurable: true });
+    svgInterfaces[name] = type;
+  });
   prototypes['svg:*'] = SVGElement.prototype;
   prototypes['svg:svg'] = SVGSVGElement.prototype;
   prototypes['svg:path'] = SVGPathElement.prototype;
   words('circle ellipse line polygon polyline rect').forEach(function (t) { prototypes['svg:' + t] = SVGGeometryElement.prototype; });
   words('a g defs image use symbol text tspan textPath foreignObject switch').forEach(function (t) { prototypes['svg:' + t] = SVGGraphicsElement.prototype; });
+  Object.keys(svgInterfaces).forEach(function (name) {
+    var tag = name.slice(3, -7);
+    tag = tag === 'TSpan' ? 'tspan' : tag[0].toLowerCase() + tag.slice(1);
+    prototypes['svg:' + tag] = svgInterfaces[name].prototype;
+  });
 
   // ---- scripts and what else loads ----
   // Scripts the page adds: those the host must bring wait in `wanted`.
@@ -4084,6 +4104,7 @@
     ResizeObserver: ResizeObserver, MutationObserver: MutationObserver, MutationRecord: MutationRecord,
     MediaQueryList: MediaQueryList, Storage: Storage, FileReader: FileReader, Navigator: Navigator, Window: Window });
   Object.keys(classes).forEach(function (name) { publish(name, classes[name]); });
+  Object.keys(svgInterfaces).forEach(function (name) { publish(name, svgInterfaces[name]); });
 
   class Screen {}
   mix(Screen, { get width() { return dom.view()[0]; }, get height() { return dom.view()[1]; },
