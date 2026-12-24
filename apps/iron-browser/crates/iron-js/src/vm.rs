@@ -2996,8 +2996,10 @@ impl Engine {
                     // A native with state of its own receives itself; one
                     // without must see `toString.call(null)` as it is.
                     let own = &props.props;
-                    let stateful =
-                        own.get("$target").is_some() || (this.is_nullish() && !own.is_empty());
+                    // Its state is in `$` names; a redefined `length` is none.
+                    let stateful = own.get("$target").is_some()
+                        || (this.is_nullish()
+                            && own.iter().any(|(name, ..)| name.starts_with('$')));
                     (*function, stateful)
                 }
                 Some(Object::Proxy { .. }) => {
@@ -3179,10 +3181,12 @@ impl Engine {
         };
         let mut slot = 0;
         if !proto.is_arrow {
-            let this = if this.is_nullish() && !proto.strict {
-                self.global_this.clone()
-            } else {
-                this
+            // Sloppy code sees an object: the global one, or a wrapper.
+            let this = match this {
+                Value::Object(_) => this,
+                _ if proto.strict => this,
+                Value::Undefined | Value::Null => self.global_this.clone(),
+                _ => Value::Object(crate::object::to_object(self, &this)?),
             };
             set(0, this);
             if proto.uses_arguments {
@@ -4046,10 +4050,20 @@ impl Engine {
         }
         let is_date = matches!(value, Value::Object(id)
             if matches!(self.heap.get(*id), Some(Object::Date { .. })));
-        let methods = match hint {
-            Hint::Text => ["toString", "valueOf"],
-            Hint::Default if is_date => ["toString", "valueOf"],
-            _ => ["valueOf", "toString"],
+        let text_first = matches!(hint, Hint::Text) || (is_date && matches!(hint, Hint::Default));
+        self.ordinary_to_primitive(value, text_first)
+    }
+
+    /// `OrdinaryToPrimitive`: `toString` and `valueOf`, in the order asked for.
+    pub(crate) fn ordinary_to_primitive(
+        &mut self,
+        value: &Value,
+        text_first: bool,
+    ) -> Result<Value, Unwind> {
+        let methods = if text_first {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
         };
         for name in methods {
             let method = self.get_property(value, name)?;
