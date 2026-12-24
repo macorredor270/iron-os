@@ -25,7 +25,13 @@ use crate::lexer::{Keyword, Punct, Token, TokenKind};
 
 /// Parse a whole script.
 pub fn parse(src: &str) -> Result<Program, JsError> {
+    parse_from(src, crate::stack_mark())
+}
+
+/// [`parse`], for source met while a script that started at `stack` runs.
+pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
+    parser.stack = stack;
     let program = parser.parse_program()?;
     if !parser.private_uses.is_empty() {
         return Err(parser.error("this private name is not declared"));
@@ -38,6 +44,8 @@ pub fn parse(src: &str) -> Result<Program, JsError> {
 /// What the code around a direct `eval` lets its source say.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EvalContext {
+    /// Where the running script's stack started; 0 means here.
+    pub stack: usize,
     pub new_target: bool,
     pub super_property: bool,
     pub super_call: bool,
@@ -50,6 +58,9 @@ pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsE
     parser.super_property = context.super_property;
     parser.super_call = context.super_call;
     parser.field_value = context.field;
+    if context.stack != 0 {
+        parser.stack = context.stack;
+    }
     parser.parse_program()
 }
 
@@ -57,6 +68,9 @@ pub struct Parser {
     source: Rc<str>,
     tokens: Vec<Token>,
     pos: usize,
+    /// Where the stack was at the start, and how long a chain has grown.
+    stack: usize,
+    links: usize,
     /// Each `(` token and its `)`, in the order the `(` come.
     parens: Vec<(usize, usize)>,
     /// Set while parsing the init of a `for` head, where `in` is not an
@@ -115,6 +129,8 @@ impl Parser {
             }
         }
         let mut parser = Parser {
+            stack: crate::stack_mark(),
+            links: 0,
             parens,
             source: Rc::from(src),
             tokens,
@@ -316,7 +332,10 @@ impl Parser {
     }
 
     fn at_ident(&self, name: &str) -> bool {
+        // Spelled with escapes it is only a name, never a contextual keyword.
+        let span = &self.peek().span;
         matches!(&self.peek().kind, TokenKind::Ident(n) if n == name)
+            && span.end - span.start == name.len()
     }
 
     /// The token that ends a statement by itself: `;`, `}`, end of input, or a
@@ -358,6 +377,7 @@ impl Parser {
     // ------------------------------------------------------------- statements
 
     fn parse_statement(&mut self) -> Result<Stmt, JsError> {
+        self.descend()?;
         if self.at_punct(Punct::LBrace) {
             return self.parse_nested_block();
         }
@@ -1291,6 +1311,14 @@ impl Parser {
                 } else {
                     Expr::Ident(String::from("undefined"))
                 };
+                // shortcut: `accessor x` (decorators proposal) stays two fields.
+                if !matches!(&key, PropKey::Ident(n) if n == "accessor")
+                    && !self.at_punct(Punct::Semicolon)
+                    && !self.at_punct(Punct::RBrace)
+                    && !self.peek().nl_before
+                {
+                    return Err(self.error("expected `;` after a field"));
+                }
                 let property = match key.clone() {
                     // Computed, so that defining a private field is not
                     // taken for a write to one that must already be there.
@@ -1354,6 +1382,16 @@ impl Parser {
                 | TokenKind::Number(_)
                 | TokenKind::Punct(Punct::LBracket)
         )
+    }
+
+    /// `#x` names a class member, not a property of a literal or a pattern.
+    fn check_not_private(&self, key: &PropKey) -> Result<(), JsError> {
+        match key {
+            PropKey::Ident(n) if n.starts_with("@@#") => {
+                Err(self.error("a private name is not allowed here"))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn parse_property_key(&mut self) -> Result<PropKey, JsError> {
@@ -1624,6 +1662,7 @@ impl Parser {
     }
 
     fn parse_binding_target(&mut self) -> Result<Pattern, JsError> {
+        self.descend()?;
         match self.current_kind() {
             TokenKind::Ident(name) => {
                 self.check_name(&name, true)?;
@@ -1670,6 +1709,8 @@ impl Parser {
                         }
                     } else {
                         let key = self.parse_property_key()?;
+                        self.check_not_private(&key)?;
+                        self.check_not_private(&key)?;
                         if self.eat_punct(Punct::Colon) {
                             let value = self.parse_binding_pattern()?;
                             props.push(ObjectPatternProp::Key { key, value });
@@ -1726,7 +1767,33 @@ impl Parser {
         result
     }
 
+    /// Refuses source that would overflow the stack.
+    fn descend(&self) -> Result<(), JsError> {
+        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+            return Err(self.error(crate::TOO_DEEP));
+        }
+        Ok(())
+    }
+
+    /// One more node over the last one, in a loop.
+    fn link(&mut self) -> Result<(), JsError> {
+        self.links += 1;
+        if self.links > crate::MAX_CHAIN {
+            return Err(self.error(crate::TOO_DEEP));
+        }
+        Ok(())
+    }
+
     fn parse_assignment(&mut self) -> Result<Expr, JsError> {
+        self.descend()?;
+        // `links` ends as the longest chain inside, not the sum of them.
+        let outer = core::mem::take(&mut self.links);
+        let expr = self.parse_assignment_here();
+        self.links = self.links.max(outer);
+        expr
+    }
+
+    fn parse_assignment_here(&mut self) -> Result<Expr, JsError> {
         if let Some(arrow) = self.try_parse_arrow()? {
             return Ok(arrow);
         }
@@ -1881,6 +1948,7 @@ impl Parser {
     fn parse_binary(&mut self, min_precedence: u8) -> Result<Expr, JsError> {
         let mut left = self.parse_unary()?;
         while let Some((precedence, right_associative, op)) = self.binary_op() {
+            self.link()?;
             if precedence < min_precedence {
                 break;
             }
@@ -1901,6 +1969,7 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, JsError> {
+        self.descend()?;
         let op = match &self.peek().kind {
             TokenKind::Punct(Punct::Not) => Some(UnaryOp::Not),
             TokenKind::Punct(Punct::BitNot) => Some(UnaryOp::BitNot),
@@ -1955,6 +2024,7 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         let mut chain = false;
         loop {
+            self.link()?;
             if self.at_punct(Punct::Dot) {
                 self.bump();
                 let name = self.expect_property_name()?;
@@ -2114,6 +2184,11 @@ impl Parser {
                 if !self.at_punct(Punct::LParen) && !self.super_property {
                     return Err(self.error("`super` outside a method"));
                 }
+                if self.at_punct(Punct::Dot)
+                    && matches!(&self.at(1).kind, TokenKind::Ident(n) if n.starts_with("@@#"))
+                {
+                    return Err(self.error("`super` has no private members"));
+                }
                 Ok(Expr::Super)
             }
             TokenKind::Keyword(Keyword::True) => {
@@ -2200,6 +2275,7 @@ impl Parser {
     }
 
     fn parse_new(&mut self) -> Result<Expr, JsError> {
+        self.descend()?;
         self.bump();
         if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
             && matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
@@ -2217,6 +2293,7 @@ impl Parser {
         }
         let mut callee = self.parse_primary()?;
         loop {
+            self.link()?;
             if self.at_punct(Punct::Dot) {
                 self.bump();
                 let name = self.expect_property_name()?;

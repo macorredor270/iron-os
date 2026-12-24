@@ -26,7 +26,6 @@ struct Motion {
 #[derive(Default)]
 pub(crate) struct Motions {
     list: Vec<Motion>,
-    sheets: Vec<Stylesheet>,
 }
 
 fn each<'a>(b: &'a LayoutBox, f: &mut impl FnMut(&'a LayoutBox)) {
@@ -44,12 +43,11 @@ fn find(b: &LayoutBox, node: NodeId) -> Option<&LayoutBox> {
 impl Motions {
     /// Follows a new layout. `old` is the previous one of the same page, with
     /// the styles on screen.
-    pub(crate) fn keep(&mut self, old: Option<&Layout>, new: &Layout, sheets: Vec<Stylesheet>) {
+    pub(crate) fn keep(&mut self, old: Option<&Layout>, new: &Layout) {
         let mut before = core::mem::take(&mut self.list);
         if old.is_none() {
             before.clear();
         }
-        self.sheets = sheets;
         let Some(root) = new.root.as_ref() else {
             return;
         };
@@ -98,6 +96,7 @@ impl Motions {
         &mut self,
         layout: &mut Layout,
         view: Option<&Layout>,
+        sheets: &[Stylesheet],
         (top, bottom): (i32, i32),
         now: u64,
     ) -> (bool, bool) {
@@ -122,7 +121,7 @@ impl Motions {
                 m.from = None;
             }
             if m.base.animation.name != 0 || m.base.more_animations.iter().any(|t| t.name != 0) {
-                let (next, going) = iron_css::animate(&style, &self.sheets, elapsed, false);
+                let (next, going) = iron_css::animate(&style, sheets, elapsed, false);
                 style = next;
                 more |= going;
             }

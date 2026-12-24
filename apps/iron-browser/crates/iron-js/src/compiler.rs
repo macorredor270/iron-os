@@ -57,6 +57,8 @@ struct With {
     /// The object stands for the names around a direct `eval`, not for a
     /// `with` of the page: functions found in it get no `this`.
     is_eval: bool,
+    /// The object holds the `var`s a sloppy direct `eval` adds to a function.
+    vars: bool,
 }
 
 struct LoopContext {
@@ -129,6 +131,8 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// The class being compiled has fields, which its constructor creates.
     has_fields: bool,
+    /// Where the stack was at the start.
+    stack: usize,
     /// For a direct `eval`: the code around may call `super()`, or is a field
     /// initialiser. `next_*` is for the function about to be compiled.
     super_call: bool,
@@ -179,6 +183,7 @@ impl Compiler {
             binds_arguments: false,
             let_slots: Vec::new(),
             has_fields: false,
+            stack: crate::stack_mark(),
             super_call: false,
             in_field: false,
             eval: false,
@@ -203,6 +208,16 @@ impl Compiler {
         Compiler::compile_with(program, BTreeMap::new(), has_use_strict(&program.body))
     }
 
+    /// The names eval code declares with `var` or a function.
+    pub fn var_names_of(program: &Program) -> Vec<String> {
+        let mut vars = Compiler::new();
+        vars.scopes.push(Scope::function());
+        vars.hoist_vars(&program.body, Vec::new());
+        vars.scopes
+            .pop()
+            .map_or_else(Vec::new, |scope| scope.names.into_keys().collect())
+    }
+
     /// The code of a direct `eval`. The global `scope` holds an object with
     /// the names it sees.
     pub fn compile_eval(
@@ -210,6 +225,8 @@ impl Compiler {
         scope: Option<&str>,
         strict: bool,
         binds_arguments: bool,
+        stack: usize,
+        outer_vars: bool,
     ) -> Result<Chunk, JsError> {
         // Parameter initializers cannot declare over the `arguments` in scope.
         if binds_arguments {
@@ -222,7 +239,13 @@ impl Compiler {
             }
         }
         let strict = strict || has_use_strict(&program.body);
-        Compiler::compile_in(program, BTreeMap::new(), strict, scope, true)
+        Compiler::compile_in(
+            program,
+            BTreeMap::new(),
+            strict,
+            scope,
+            Some((stack, outer_vars)),
+        )
     }
 
     fn compile_with(
@@ -230,7 +253,7 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
     ) -> Result<Chunk, JsError> {
-        Compiler::compile_in(program, imports, strict, None, false)
+        Compiler::compile_in(program, imports, strict, None, None)
     }
 
     fn compile_in(
@@ -238,7 +261,7 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
         scope: Option<&str>,
-        eval: bool,
+        eval_stack: Option<(usize, bool)>,
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
         compiler.imports = imports;
@@ -258,10 +281,14 @@ impl Compiler {
         hoisted.sort_unstable();
         compiler.scopes[0].names.insert(String::from("this"), 0);
         let mut declared = hoisted.split_off(1);
-        if !(eval && strict) {
+        if !(eval_stack.is_some() && strict) {
+            // A function's `eval` has declared them already, see `var_names_of`.
+            let outer_vars = eval_stack.is_some_and(|eval| eval.1);
             for (_, name) in declared.drain(..) {
-                let index = compiler.chunk.string(&name);
-                compiler.chunk.push(Op::DeclareGlobal(index));
+                if !outer_vars {
+                    let index = compiler.chunk.string(&name);
+                    compiler.chunk.push(Op::DeclareGlobal(index));
+                }
             }
         }
         compiler.slot_count = 1 + declared.len() as u16;
@@ -271,7 +298,8 @@ impl Compiler {
             compiler.enter_with(true);
         }
         // Eval code keeps what it declares to itself: `let`, and all if strict.
-        compiler.eval = eval;
+        compiler.eval = eval_stack.is_some();
+        compiler.stack = eval_stack.map_or(compiler.stack, |eval| eval.0);
         for (slot, name) in declared {
             compiler.eval_own.insert(name.clone());
             compiler.scopes[0].names.insert(name, slot);
@@ -607,8 +635,32 @@ impl Compiler {
         self.chunk.push(Op::SetLocal(slot));
         self.chunk.push(Op::Pop);
         if let Some(scope) = self.scopes.last_mut() {
-            scope.with = Some(With { variable, is_eval });
+            scope.with = Some(With {
+                variable,
+                is_eval,
+                vars: false,
+            });
         }
+    }
+
+    /// Where a direct `eval` in this function will keep the `var`s it adds.
+    fn eval_vars(&mut self) -> Result<(), JsError> {
+        let variable = alloc::format!("$iron_vars{}", self.scopes.len());
+        let slot = self.declare(&variable);
+        self.expression(&Expr::Object(alloc::vec![ObjectProp::KeyValue {
+            key: PropKey::Ident(String::from("__proto__")),
+            value: Expr::Null,
+        }]))?;
+        self.chunk.push(Op::SetLocal(slot));
+        self.chunk.push(Op::Pop);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.with = Some(With {
+                variable,
+                is_eval: true,
+                vars: true,
+            });
+        }
+        Ok(())
     }
 
     /// The `with` objects that may have `name`, before its own declaration.
@@ -622,6 +674,8 @@ impl Compiler {
             if let Some(with) = &scope.with
                 && (with.is_eval || !hidden)
                 && !(with.is_eval && self.eval_own.contains(name))
+                // Eval's vars never cover a name the function declares.
+                && !(with.vars && (hidden || scope.names.contains_key(name)))
             {
                 found.push(with.clone());
                 if hidden {
@@ -698,6 +752,7 @@ impl Compiler {
         for name in names {
             match name {
                 "this" | "new.target" => {}
+                name if name.starts_with("$iron_vars") => {}
                 "arguments" => source.push_str("arguments:[()=>arguments],"),
                 name => source.push_str(&alloc::format!(
                     "{name}:[()=>{name},$iron_v=>{name}=$iron_v],"
@@ -716,6 +771,18 @@ impl Compiler {
             if set {
                 source.push_str(marker);
             }
+        }
+        // Innermost first: that one takes the new names.
+        let vars: Vec<&str> = self
+            .scopes
+            .iter()
+            .rev()
+            .filter_map(|scope| scope.with.as_ref().filter(|with| with.vars))
+            .map(|with| with.variable.as_str())
+            .collect();
+        if !vars.is_empty() {
+            let list = vars.join(",");
+            source.push_str(&alloc::format!("'@vars':[()=>[{list}]],"));
         }
         if self.binds_arguments {
             source.push_str("'@arguments':[],");
@@ -862,6 +929,7 @@ impl Compiler {
     }
 
     fn statement(&mut self, statement: &Stmt) -> Result<(), JsError> {
+        self.descend()?;
         match statement {
             Stmt::Empty | Stmt::Debugger => Ok(()),
             Stmt::Block(body) => {
@@ -1840,7 +1908,10 @@ impl Compiler {
                 self.chunk.push(Op::StrictEq);
                 let skip = self.chunk.emit_jump(Op::JumpIfFalse(0));
                 self.chunk.push(Op::Pop);
-                self.expression(value)?;
+                match &**target {
+                    Expr::Ident(name) => self.named(value, name)?,
+                    _ => self.expression(value)?,
+                }
                 self.chunk.push(Op::SetLocal(chosen));
                 self.chunk.push(Op::Pop);
                 self.assign_expression(target, chosen)?;
@@ -2093,7 +2164,15 @@ impl Compiler {
 
     // ------------------------------------------------------------- expressions
 
+    fn descend(&self) -> Result<(), JsError> {
+        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+            return Err(JsError::new(crate::TOO_DEEP, 0, 0));
+        }
+        Ok(())
+    }
+
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
+        self.descend()?;
         match expr {
             Expr::BigInt(value) => {
                 let index = self.chunk.big_int(value.clone());
@@ -3241,7 +3320,14 @@ impl Compiler {
                 crate::parser::bound(parameter, &mut params);
             }
             self.hoist_vars(body, params);
+            let sloppy = !self.strict;
             self.strict = strict;
+            // shortcut: any `eval(` in the text costs the function's free names
+            // a lookup, even one that is not a call.
+            let text = self.source.get(function.span.clone());
+            if sloppy && text.is_some_and(|text| text.contains("eval(")) {
+                self.eval_vars()?;
+            }
         }
         let outer_binds = self.binds_arguments;
         self.binds_arguments = self.resolve_here("arguments").is_some()
@@ -3374,7 +3460,7 @@ fn early(mut error: JsError) -> JsError {
 }
 
 /// `"use strict"` as the first statement of a body.
-fn has_use_strict(body: &[Stmt]) -> bool {
+pub(crate) fn has_use_strict(body: &[Stmt]) -> bool {
     match body.first() {
         Some(Stmt::Expr(Expr::Str(text))) => text == "use strict",
         _ => false,

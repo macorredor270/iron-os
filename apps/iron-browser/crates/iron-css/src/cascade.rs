@@ -102,7 +102,9 @@ impl StyleMap {
             style.accent = None;
             style
         };
-        let same = |a: &Style, b: &Style| Rc::ptr_eq(a, b) || unpainted(a) == unpainted(b);
+        // Equal styles need no copies to be compared.
+        let same =
+            |a: &Style, b: &Style| Rc::ptr_eq(a, b) || a == b || unpainted(a) == unpainted(b);
         let both = |a: Option<&Style>, b: Option<&Style>| match (a, b) {
             (Some(a), Some(b)) => same(a, b),
             (a, b) => a.is_none() && b.is_none(),

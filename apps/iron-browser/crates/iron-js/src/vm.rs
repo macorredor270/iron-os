@@ -395,6 +395,8 @@ pub struct Engine {
     modules: (usize, usize),
     pub(crate) modules_host: Option<crate::module::Modules>,
     /// Nesting in Rust, and calls in progress.
+    /// The stack mark of the outermost run.
+    stack: usize,
     depth: usize,
     /// Their code, for `Error.stack`.
     trace: Vec<Rc<Chunk>>,
@@ -458,6 +460,7 @@ impl Engine {
             spare: Vec::new(),
             modules: (0, 0),
             modules_host: None,
+            stack: 0,
             depth: 0,
             trace: Vec::new(),
             call_id: ObjId::MAX,
@@ -557,6 +560,7 @@ impl Engine {
                 "$iron_async_close",
                 "$iron_eval",
                 "$iron_eval_in",
+                "$iron_eval_vars",
             ]
             .map(String::from),
         );
@@ -765,8 +769,10 @@ impl Engine {
     /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
-        let program = crate::parser::parse(source)?;
-        let chunk = crate::compiler::Compiler::compile_eval(&program, None, false, false)?;
+        let stack = self.stack_base();
+        let program = crate::parser::parse_from(source, stack)?;
+        let chunk =
+            crate::compiler::Compiler::compile_eval(&program, None, false, false, stack, false)?;
         self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
@@ -791,23 +797,53 @@ impl Engine {
             },
             _ => None,
         };
+        let stack = self.stack_base();
         let context = crate::parser::EvalContext {
+            stack,
             new_target: has("new.target"),
             super_property: around.as_ref().is_some_and(|env| home_env(env).is_ok()),
             super_call: has("@super"),
             field: has("@field"),
         };
         let program = crate::parser::parse_eval(source, context)?;
+        let strict = has("@strict") || crate::compiler::has_use_strict(&program.body);
+        let outer_vars = has("@vars") && !strict;
         let chunk = crate::compiler::Compiler::compile_eval(
             &program,
             Some(SCOPE),
-            has("@strict"),
+            strict,
             has("@arguments"),
+            stack,
+            outer_vars,
         )?;
+        if has("@vars") {
+            let names = if outer_vars {
+                crate::compiler::Compiler::var_names_of(&program)
+            } else {
+                Vec::new()
+            };
+            self.eval_vars(&scope, names)
+                .map_err(|unwind| self.js_error(unwind))?;
+        }
         self.set_global_value(SCOPE, scope);
         let env = ScopeEnv::new(0, chunk.n_locals, around, &chunk.let_slots);
         self.run_in(chunk, env)
             .map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// Puts the names a function's `eval`s have added on `scope`, and adds
+    /// `names` to them.
+    fn eval_vars(&mut self, scope: &Value, names: Vec<String>) -> Result<(), Unwind> {
+        let vars = self.get_property(scope, "@vars")?;
+        let names = names.into_iter().map(|name| Value::Str(name.into()));
+        let names = Value::Object(self.heap.alloc_array(names.collect()));
+        let helper = self.global_value("$iron_eval_vars");
+        self.call_value(
+            helper,
+            Value::Undefined,
+            alloc::vec![scope.clone(), vars, names],
+        )?;
+        Ok(())
     }
 
     /// Compile an ES module to its factory function (see
@@ -845,6 +881,15 @@ impl Engine {
         match self.run_chunk(chunk) {
             Ok(factory) => Ok((factory, links)),
             Err(unwind) => Err(self.js_error(unwind)),
+        }
+    }
+
+    /// Where the stack of the running script started, or of this call.
+    fn stack_base(&self) -> usize {
+        if self.depth == 0 {
+            crate::stack_mark()
+        } else {
+            self.stack
         }
     }
 
@@ -1254,6 +1299,9 @@ impl Engine {
 
     /// Runs `base` until it stops, with the calls it makes.
     fn run(&mut self, base: &mut Frame) -> Result<Exit, Unwind> {
+        if self.depth == 0 {
+            self.stack = crate::stack_mark();
+        }
         self.nest(3)?;
         let frames = self.trace.len();
         self.trace.push(base.chunk.clone());
@@ -3432,6 +3480,7 @@ impl Engine {
             && matches!(self.heap.get(*id), Some(Object::Array(_)))
             && (self.heap.prototype(*id) == Some(Proto::Array.id()) || self.heap.is_arguments(*id))
             && self.iterates_as_built()
+            && self.keeps_iterator(*id)
         {
             let state = IterState::Array(*id, 0);
             return Ok(self.heap.alloc(Object::Iterator(state)));
@@ -3459,6 +3508,13 @@ impl Engine {
     fn iterates_as_built(&self) -> bool {
         let array = Proto::Array.id();
         self.heap.get_property(array, "@@iterator") == self.heap.get_property(array, "$!values")
+    }
+
+    /// Whether the array has no `@@iterator` of its own but the built-in one.
+    fn keeps_iterator(&self, id: ObjId) -> bool {
+        self.heap.attributes(id, "@@iterator").is_none()
+            || self.heap.get_property(id, "@@iterator")
+                == self.heap.get_property(Proto::Array.id(), "$!values")
     }
 
     /// Whether the engine can step it without going through its `next`.
@@ -3556,7 +3612,10 @@ impl Engine {
     fn close(&mut self, iterator: &Value) -> Result<(), Unwind> {
         let method = self.get_property(iterator, "return")?;
         if !method.is_nullish() {
-            self.call_value(method, iterator.clone(), Vec::new())?;
+            let result = self.call_value(method, iterator.clone(), Vec::new())?;
+            if !matches!(result, Value::Object(_)) {
+                return Err(type_error("iterator.return() must give an object"));
+            }
         }
         Ok(())
     }
