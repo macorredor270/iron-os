@@ -955,3 +955,48 @@ fn weak_values_live_as_long_as_their_keys() {
         .unwrap();
     assert_eq!(last.to_js_string(engine.heap()), "99");
 }
+
+#[test]
+fn a_long_script_collects_its_garbage() {
+    let mut engine = Engine::new(Limits {
+        max_steps: 1_000_000_000,
+        max_memory: 200_000,
+        ..Limits::default()
+    });
+    // Far more temporaries than the limit, some held only by a frame.
+    let source = "var keep = []; var n = N; function make(i) { var held = { i: i }; \
+        for (var j = 0; j < 3; j++) { [j, { j: j }] } return held } \
+        for (var i = 0; i < n; i++) { var o = make(i); if (i % 1000 == 0) keep.push(o) } \
+        keep.length + ':' + keep[keep.length - 1].i";
+    // Collecting at every step is slow: fewer rounds there.
+    let rounds = if cfg!(feature = "gc-stress") {
+        "3000"
+    } else {
+        "300000"
+    };
+    let source = &source.replace('N', rounds);
+    let value = engine
+        .eval(source)
+        .map(|value| value.to_js_string(engine.heap()));
+    assert_eq!(
+        value.as_deref(),
+        Ok(if cfg!(feature = "gc-stress") {
+            "3:2000"
+        } else {
+            "300:299000"
+        })
+    );
+}
+
+#[test]
+fn a_symbol_held_only_as_a_key_survives_a_collection() {
+    let mut engine = Engine::new(Limits::default());
+    engine
+        .eval("var o = {}; (function () { o[Symbol('kept')] = 1 })()")
+        .unwrap();
+    engine.collect();
+    let value = engine
+        .eval("Object.getOwnPropertySymbols(o)[0].description")
+        .map(|value| value.to_js_string(engine.heap()));
+    assert_eq!(value.as_deref(), Ok("kept"));
+}

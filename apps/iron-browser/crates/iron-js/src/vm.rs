@@ -257,6 +257,7 @@ impl Frame {
     fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
         self.stack.iter().chain(&self.regs).for_each(&mut *values);
         envs.push(self.env.clone());
+        envs.extend(self.construct.clone());
         envs.extend(self.handlers.iter().map(|handler| handler.env.clone()));
         for completion in self.completions.iter().flatten().chain(&self.pending) {
             values(completion.value());
@@ -278,6 +279,8 @@ enum Exit {
     Await(ObjId),
     /// Until this call returns.
     Call(Box<Frame>),
+    /// Until the collector has looked at the frames.
+    Safepoint,
 }
 
 /// What a paused frame goes on with.
@@ -387,6 +390,13 @@ pub struct Engine {
     pub(crate) wasm: Option<alloc::boxed::Box<crate::wasm::State>>,
     /// Live objects that make the next round of timers collect first.
     collect_at: usize,
+    /// The next `run` is one whose Rust callers hold no value the collector
+    /// cannot see, so it may collect while the script runs.
+    safe: bool,
+    /// The innermost `run` is such a one.
+    collectable: bool,
+    /// What the host job being run holds in Rust locals.
+    job: Vec<Value>,
     /// The time while it is held, and how often a script looked at it.
     held: Option<(u64, u32)>,
     /// How far the time of scripts is ahead of the host's.
@@ -467,6 +477,9 @@ impl Engine {
             steps: 0,
             wasm: None,
             collect_at: 0,
+            safe: false,
+            collectable: false,
+            job: Vec::new(),
             held: None,
             ahead: 0,
             stacks: Vec::new(),
@@ -739,16 +752,38 @@ impl Engine {
         ready.reverse();
         ready.sort_by_key(|timer| timer.due);
         let ran = ready.len();
+        // No longer among the timers, and not all called yet.
+        let held = self.job.len();
+        for timer in &ready {
+            self.job.push(timer.callback.clone());
+            self.job.extend(timer.args.iter().cloned());
+        }
         for mut timer in ready {
             let args = core::mem::take(&mut timer.args);
-            self.call_function(timer.callback.clone(), Value::Undefined, args)?;
+            self.safe = self.plain_closure(&timer.callback);
+            let called = self.call_function(timer.callback.clone(), Value::Undefined, args);
+            self.safe = false;
+            if let Err(error) = called {
+                self.job.truncate(held);
+                return Err(error);
+            }
             self.run_microtasks()?;
             if let Some(step) = timer.every {
                 timer.due = self.now_ms().saturating_add(step);
                 self.timers.push(timer);
             }
         }
+        self.job.truncate(held);
         Ok(ran)
+    }
+
+    /// Whether calling `callee` goes straight to `run`, with nothing kept
+    /// aside: not a native, proxy, bound, async or generator function.
+    fn plain_closure(&self, callee: &Value) -> bool {
+        matches!(callee, Value::Object(id) if matches!(
+            self.heap.get(*id),
+            Some(Object::Function { proto, .. }) if !proto.is_async && !proto.is_generator
+        ))
     }
 
     /// Record a line of `console.log` output.
@@ -770,9 +805,16 @@ impl Engine {
     pub fn eval(&mut self, source: &str) -> Result<Value, JsError> {
         self.steps = 0;
         self.missing.clear();
-        match self.run_global(source) {
+        self.safe = true;
+        let run = self.run_global(source);
+        self.safe = false;
+        match run {
             Ok(value) => {
-                self.run_microtasks()?;
+                let held = self.job.len();
+                self.job.push(value.clone());
+                let ran = self.run_microtasks();
+                self.job.truncate(held);
+                ran?;
                 if self.heap.live_len() > self.collect_at {
                     self.sweep_keeping(&value);
                 }
@@ -959,6 +1001,30 @@ impl Engine {
     /// Collects, keeping globals, pinned values, pending timers, queued promise
     /// work and `value`.
     fn sweep_keeping(&mut self, value: &Value) -> usize {
+        self.sweep_from(value, Vec::new(), Vec::new())
+    }
+
+    /// Whether the running script should stop for a collection.
+    #[inline]
+    fn due(&self) -> bool {
+        self.collectable && (cfg!(feature = "gc-stress") || self.heap.live_len() > self.collect_at)
+    }
+
+    /// Collects in the middle of a script, between two instructions.
+    #[cold]
+    #[inline(never)]
+    fn safepoint(&mut self, base: &Frame, calls: &[Box<Frame>]) {
+        let (mut values, mut envs) = (Vec::new(), Vec::new());
+        for frame in core::iter::once(base).chain(calls.iter().map(|frame| &**frame)) {
+            frame.trace(&mut |value| values.push(value.clone()), &mut envs);
+        }
+        values.extend(self.missing.iter().filter_map(|(object, _)| object.clone()));
+        self.sweep_from(&Value::Undefined, values, envs);
+        // Close to the memory limit, do not collect at every step.
+        self.collect_at = self.collect_at.max(self.heap.live_len() + 10_000);
+    }
+
+    fn sweep_from(&mut self, value: &Value, more: Vec<Value>, envs: Vec<Rc<ScopeEnv>>) -> usize {
         let mut roots: Vec<Value> = self.lexicals.values().cloned().collect();
         roots.extend([
             value.clone(),
@@ -991,7 +1057,9 @@ impl Engine {
         if let Some(wasm) = &self.wasm {
             wasm.roots(&mut roots);
         }
-        let collected = self.heap.collect(&roots);
+        roots.extend(more);
+        roots.extend(self.job.iter().cloned());
+        let collected = self.heap.collect_from(&roots, envs);
         crate::wasm::sweep(self);
         // Below the memory limit, so garbage alone never reaches it.
         self.collect_at = (self.heap.live_len() * 2 + 10_000).min(self.limits.max_memory / 4 * 3);
@@ -1018,8 +1086,12 @@ impl Engine {
                     true => Resume::Throw(task.value),
                     false => Resume::Next(task.value),
                 };
-                self.wake(id, input)
-                    .map_err(|unwind| self.js_error(unwind))?;
+                self.job.push(Value::Object(id));
+                self.safe = true;
+                let woken = self.wake(id, input);
+                self.safe = false;
+                self.job.pop();
+                woken.map_err(|unwind| self.js_error(unwind))?;
                 continue;
             }
             // `then` only runs its callback on fulfilment; `catch` only on
@@ -1031,7 +1103,13 @@ impl Engine {
                 }
                 continue;
             }
-            match self.call_value(task.callback, Value::Undefined, vec![task.value]) {
+            let held = self.job.len();
+            self.job.extend(task.child.map(Value::Object));
+            self.safe = self.plain_closure(&task.callback);
+            let called = self.call_value(task.callback, Value::Undefined, vec![task.value]);
+            self.safe = false;
+            self.job.truncate(held);
+            match called {
                 Ok(value) => {
                     if let Some(child) = task.child {
                         self.settle_with_value(child, value);
@@ -1415,7 +1493,10 @@ impl Engine {
         self.nest(3)?;
         let frames = self.trace.len();
         self.trace.push(base.chunk.clone());
+        let safe = core::mem::take(&mut self.safe) && self.depth == 3;
+        let outer = core::mem::replace(&mut self.collectable, safe);
         let exit = self.run_frames(base);
+        self.collectable = outer;
         self.trace.truncate(frames);
         self.depth -= 3;
         exit
@@ -1431,6 +1512,9 @@ impl Engine {
                     if self.trace.len() < MAX_FRAMES {
                         self.trace.push(next.chunk.clone());
                         calls.push(next);
+                        if self.due() {
+                            self.safepoint(base, &calls);
+                        }
                         continue;
                     }
                     stack_overflow()
@@ -1450,6 +1534,10 @@ impl Engine {
                         }
                         Err(unwind) => unwind,
                     }
+                }
+                Ok(Exit::Safepoint) => {
+                    self.safepoint(base, &calls);
+                    continue;
                 }
                 Ok(exit) => return Ok(exit),
                 Err(unwind) => unwind,
@@ -1583,7 +1671,12 @@ impl Engine {
                     self.push_reg(&chunk, frame, second)?;
                 }
                 // -------------------------------------------------- jumps
-                Op::Jump(offset) => self.jump(frame, offset)?,
+                Op::Jump(offset) => {
+                    self.jump(frame, offset)?;
+                    if offset < 0 && self.due() {
+                        return Ok(Exit::Safepoint);
+                    }
+                }
                 Op::JumpIfFalse(offset) => {
                     if !frame.stack.last().is_some_and(Value::truthy) {
                         self.jump(frame, offset)?;
@@ -1754,6 +1847,9 @@ impl Engine {
                 Op::JumpIfTrue(offset) => {
                     if frame.stack.last().is_some_and(Value::truthy) {
                         self.jump(frame, offset)?;
+                        if offset < 0 && self.due() {
+                            return Ok(Exit::Safepoint);
+                        }
                     }
                 }
                 Op::Dup => frame.push(frame.top()),
@@ -3425,6 +3521,8 @@ impl Engine {
 
     /// Goes on with a paused frame.
     fn resume(&mut self, frame: &mut Frame, mut input: Resume) -> Result<Exit, Unwind> {
+        // What delegation calls runs while nothing shows `frame`.
+        let safe = core::mem::take(&mut self.safe);
         if let Some((iterator, next, wait)) = frame.delegate.clone()
             && wait != Wait::Sync
         {
@@ -3466,6 +3564,7 @@ impl Engine {
                 }
             }
         }
+        self.safe = safe;
         self.run(frame)
     }
 

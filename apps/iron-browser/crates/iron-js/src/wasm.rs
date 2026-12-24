@@ -69,7 +69,9 @@ impl State {
 pub(crate) fn sweep(engine: &mut Engine) {
     if let Some(state) = &mut engine.wasm {
         let heap = &engine.heap;
-        state.kinds.retain(|&id, _| heap.get(id).is_some());
+        state
+            .kinds
+            .retain(|&id, _| matches!(heap.objects.get(id as usize), Some(Some(_))));
     }
 }
 

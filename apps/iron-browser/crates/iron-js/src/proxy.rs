@@ -69,7 +69,7 @@ impl Engine {
         if !key.starts_with("@@") {
             return Value::str(key);
         }
-        let is = |id: ObjId, heap: &Heap| matches!(heap.get(id), Some(Object::Symbol { key: own, .. }) if **own == *key);
+        let is = |id: ObjId, heap: &Heap| matches!(heap.peek(id), Some(Object::Symbol { key: own, .. }) if **own == *key);
         // A collected symbol's slot may hold something else by now: check.
         if let Some(&id) = self.heap().symbols.get(key)
             && is(id, self.heap())
