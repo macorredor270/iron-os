@@ -550,6 +550,7 @@ fn view_range(
     if view.kind != Kind::View {
         return Err(type_error("not a DataView"));
     }
+    attached(e, view.buffer)?;
     if at.checked_add(size).is_none_or(|end| end > view.len) {
         return Err(range_error("offset is outside the DataView"));
     }
@@ -558,7 +559,6 @@ fn view_range(
 
 fn view_get(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<Value, JsError> {
     let view = typed(e, &this)?;
-    attached(e, view.buffer)?;
     let range = view_range(e, &view, &argument(args, 0), kind.size())?;
     let mut raw = [0; 8];
     raw[..kind.size()].copy_from_slice(&view.data.borrow()[range]);
@@ -570,7 +570,6 @@ fn view_get(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<V
 
 fn view_set(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<Value, JsError> {
     let view = typed(e, &this)?;
-    attached(e, view.buffer)?;
     let range = view_range(e, &view, &argument(args, 0), kind.size())?;
     let mut raw = kind.encode(&argument(args, 1), e.heap())?;
     if !argument(args, 2).truthy() {
