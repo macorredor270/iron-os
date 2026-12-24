@@ -253,23 +253,38 @@ fn define_accessor<const GETTER: bool>(engine: &mut Engine, this: Value, args: &
     let id = to_object(engine, &this)?;
     let key = key_of(engine, &argument(args, 0))?;
     let function = crate::stdlib::callback(engine, args, 1)?;
-    engine
-        .heap_mut()
-        .define_accessor(id, &key, function, GETTER, Attr::data());
+    // The ordinary [[DefineOwnProperty]], so that proxies and fixed properties answer.
+    let attributes = engine.heap_mut().alloc_plain();
+    let name = if GETTER { "get" } else { "set" };
+    let heap = engine.heap_mut();
+    heap.set_property(attributes, name, function);
+    for flag in ["enumerable", "configurable"] {
+        heap.set_property(attributes, flag, Value::Bool(true));
+    }
+    let done = engine.define(id, &key, attributes);
+    if !done.map_err(|unwind| engine.js_error(unwind))? {
+        return fail(format!("TypeError: cannot redefine `{key}`"));
+    }
     Ok(Value::Undefined)
 }
 
 /// `__lookupGetter__` and `__lookupSetter__`.
 fn lookup_accessor<const GETTER: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let id = to_object(engine, &this)?;
+    let mut id = to_object(engine, &this)?;
     let key = key_of(engine, &argument(args, 0))?;
-    let heap = engine.heap();
-    let owner = heap.find(id, &key).map(|(owner, _)| owner);
-    let found = owner.and_then(|owner| match GETTER {
-        true => heap.getter(owner, &key),
-        false => heap.setter(owner, &key),
-    });
-    Ok(found.unwrap_or(Value::Undefined))
+    loop {
+        // An endless chain needs a trap per link, and calls are counted.
+        let own = engine.own_descriptor(id, &key);
+        if let Some(found) = own.map_err(|unwind| engine.js_error(unwind))? {
+            let accessor = if GETTER { found.get } else { found.set };
+            return Ok(accessor.unwrap_or(Value::Undefined));
+        }
+        let next = engine.prototype_of(id);
+        match next.map_err(|unwind| engine.js_error(unwind))? {
+            Value::Object(next) => id = next,
+            _ => return Ok(Value::Undefined),
+        }
+    }
 }
 
 const METHODS: &[(&str, NativeFn)] = &[
