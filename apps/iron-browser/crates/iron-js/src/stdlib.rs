@@ -156,10 +156,14 @@ fn make_function(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         .map(|arg| engine.text_of(arg))
         .collect::<Result<_, _>>()?;
     let body = parts.pop().unwrap_or_default();
-    engine.eval_nested(&format!(
-        "(function anonymous({}\n) {{\n{body}\n}})",
-        parts.join(",")
-    ))
+    let params = parts.join(",");
+    let source = format!("(function anonymous({params}\n) {{\n{body}\n}})");
+    // `AsyncFunction` is this same object: a body that awaits is made async.
+    // shortcut: an `async function` constructor of its own, when one is needed.
+    if body.contains("await") && crate::parser::parse(&source).is_err() {
+        return engine.eval_nested(&format!("(async {}", &source[1..]));
+    }
+    engine.eval_nested(&source)
 }
 
 fn function_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {

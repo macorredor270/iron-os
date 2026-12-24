@@ -30,7 +30,7 @@ fn resize<T>(
     if let Value::Object(id) = this
         && is_array(engine, this)
     {
-        if engine.heap().is_frozen_array(*id) {
+        if engine.heap().is_frozen_array(*id) || !engine.heap().is_writable(*id, "length") {
             return fail("TypeError: Cannot change a frozen array");
         }
         if let Some(items) = engine.heap_mut().array_mut(*id) {

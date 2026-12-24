@@ -120,6 +120,9 @@
     return Stack;
   }
 
+  Object.defineProperty(Object.getPrototypeOf(Uint8Array), Symbol.species,
+    { configurable: true, get() { return this } });
+
   // What a `using` declaration is compiled to.
     Object.defineProperty(global, '@@using', {
     value: function (async) {
