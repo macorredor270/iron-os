@@ -162,6 +162,19 @@ fn nested_forms() {
             check(format!("{open}{middle}{close}"));
         }
     }
+    // Long chains are not nesting.
+    let chains = format!(
+        "var n = 4000, x = 0; {}x = -1; if (x !== -1) throw 1; x = {}-2; if (x !== -2) throw 2;\
+         x = 0{}; if (x !== 4000) throw 3;",
+        "if (n === 0) x = 0; else ".repeat(4900),
+        "n === 0 ? 0 : ".repeat(4900),
+        " + 1".repeat(4000),
+    );
+    Engine::new(Limits::default()).eval(&chains).unwrap();
+    // `eval` in a string, a comment or a method costs a function nothing.
+    Engine::new(Limits::default())
+        .eval("function f(o) { /* eval( */ return o.eval('eval(') } f({ eval: String })")
+        .unwrap();
     // What minified bundles do has to be accepted.
     let bundle = format!(
         "var s = {}'x'; if (s.length !== 401) throw 1; var o = {}1{}; {}; var f = 0; {}f = 1;",

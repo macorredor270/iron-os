@@ -246,7 +246,7 @@ impl Shape {
         let mut next = self.next.borrow_mut();
         // In order of the key each adds, to be found by halves.
         let found = next.binary_search_by(|shape| match shape.keys.last() {
-            Some((name, a)) => (&**name).cmp(key).then(a.bits().cmp(&attr.bits())),
+            Some((name, a)) => (**name).cmp(key).then(a.bits().cmp(&attr.bits())),
             None => core::cmp::Ordering::Less,
         });
         let at = match found {
@@ -1771,6 +1771,26 @@ impl Heap {
     /// Whether an array has anything besides its elements, accessors included.
     pub(crate) fn has_extras(&self, id: ObjId) -> bool {
         self.extras.contains_key(&id)
+    }
+
+    /// Whether no prototype of `id` has an index property: a hole is then absent.
+    pub(crate) fn bare_prototypes(&self, id: ObjId) -> bool {
+        self.chain(id).skip(1).all(|owner| {
+            let (elements, named) = match self.get(owner) {
+                Some(Object::Array(elements)) => (elements.len(), self.extras.get(&owner)),
+                Some(Object::Plain(plain)) if self.primitive_of(owner).is_none() => {
+                    (0, Some(plain))
+                }
+                _ => return false,
+            };
+            elements == 0
+                && named.is_none_or(|object| {
+                    object
+                        .props
+                        .iter()
+                        .all(|(key, _, _)| array_index(key).is_none())
+                })
+        })
     }
 
     pub fn getter(&self, id: ObjId, key: &str) -> Option<Value> {
