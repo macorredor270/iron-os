@@ -308,6 +308,8 @@ pub enum TokenKind {
     /// End of input.
     Eof,
     /// Identifier, including `$`, `_` and Unicode escapes.
+    /// A reserved word written with escapes.
+    Reserved(String),
     Ident(String),
     /// Reserved word.
     Keyword(Keyword),
@@ -427,8 +429,15 @@ impl<'a> Lexer<'a> {
                     TokenKind::Ident(format!("@@#{name}"))
                 }
                 c if is_ident_start(c) || c == '\\' => {
+                    let start = self.pos;
                     let name = self.read_ident()?;
+                    let escaped = self.src[start..self.pos].contains('\\');
                     match Keyword::lookup(&name) {
+                        // A reserved word spelled with escapes is only a
+                        // property name. `yield` and `await` depend on context.
+                        Some(k) if escaped && !matches!(k, Keyword::Yield | Keyword::Await) => {
+                            TokenKind::Reserved(name)
+                        }
                         Some(keyword) => TokenKind::Keyword(keyword),
                         None => TokenKind::Ident(name),
                     }
