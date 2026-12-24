@@ -1,0 +1,4 @@
+[package]
+name = "iron-video"
+version.workspace = true
+edition.workspace = true
