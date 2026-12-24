@@ -569,3 +569,19 @@ fn proxies_keep_no_ordinary_property() {
         if (!threw) throw new Error('read a private setter');";
     Engine::new(Limits::default()).eval(source).unwrap();
 }
+
+#[test]
+fn yield_around_generators() {
+    Engine::new(Limits::default())
+        .eval("function* g() { (function yield() {}); } g().next();")
+        .unwrap();
+    for source in [
+        "function* g() { yield\n* 1 }",
+        "function* g() { ({ *m(x = yield) {} }) }",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+}

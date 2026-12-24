@@ -1784,6 +1784,10 @@ impl Parser {
         let name = if let TokenKind::Ident(n) = self.current_kind() {
             self.bump();
             Some(n)
+        } else if !is_generator && !self.strict && self.at_kw(Keyword::Yield) {
+            // A plain function expression names itself, outside any generator.
+            self.bump();
+            Some(String::from("yield"))
         } else {
             None
         };
@@ -2683,6 +2687,9 @@ impl Parser {
                     return Err(self.error("`yield` is reserved here"));
                 }
                 self.bump();
+                if self.at_punct(Punct::Star) && self.peek().nl_before {
+                    return Err(self.error("`*` cannot start a line after `yield`"));
+                }
                 if self.eat_punct(Punct::Star) {
                     return Ok(Expr::YieldStar(Box::new(self.parse_assignment()?)));
                 }
