@@ -606,7 +606,7 @@ pub fn cascade_cached(
     cascade_nodes(doc, user_agent, author, env, sizes, &all, cache)
 }
 
-/// [`cascade_sized`] of one element and those above it only.
+/// [`cascade_cached`] of one element and those above it only.
 pub fn cascade_of(
     doc: &Document,
     user_agent: &Stylesheet,
@@ -614,6 +614,7 @@ pub fn cascade_of(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
     node: NodeId,
+    cache: &mut RuleCache,
 ) -> StyleMap {
     let mut line = alloc::vec![node];
     while let Some(above) = doc.parent(line[line.len() - 1]) {
@@ -624,15 +625,7 @@ pub fn cascade_of(
     if line[0] != Document::ROOT || line[..line.len() - 1].iter().any(is_content) {
         line.clear();
     }
-    cascade_nodes(
-        doc,
-        user_agent,
-        author,
-        env,
-        sizes,
-        &line,
-        &mut RuleCache::default(),
-    )
+    cascade_nodes(doc, user_agent, author, env, sizes, &line, cache)
 }
 
 /// Of `nodes`, where each comes after the one above it.
