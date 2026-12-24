@@ -110,3 +110,15 @@ fn lazy_prelude_sections_look_like_methods() {
     );
     assert_eq!(out, "function,true,false,2,5,undefined");
 }
+
+#[test]
+fn more_lazy_sections_and_own_iterators() {
+    let out = text(
+        "var s = new DisposableStack(); var n = 0; s.defer(() => n++); s.dispose();
+         console.time('t'); var a = [1]; a[Symbol.iterator] = function* () { yield 7 };
+         var seen; for (var x of a) seen = x;
+         [n, 'a'.big(), typeof console.table, new Uint8Array([255]).toHex(), seen,
+          new SuppressedError(1, 2).error].join()",
+    );
+    assert_eq!(out, "1,<big>a</big>,function,ff,7,1");
+}
