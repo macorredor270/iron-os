@@ -729,7 +729,7 @@ impl Engine {
     // shortcut: its own top-level declarations become globals.
     pub(crate) fn eval_in(&mut self, source: &str, scope: Value) -> Result<Value, JsError> {
         const SCOPE: &str = "$iron_scope";
-        let program = crate::parser::parse(source)?;
+        let program = crate::parser::parse_eval(source)?;
         let binds_arguments = matches!(&scope, Value::Object(id)
             if self.heap.attributes(*id, "@arguments").is_some());
         let chunk = crate::compiler::Compiler::compile_eval(&program, SCOPE, binds_arguments)?;

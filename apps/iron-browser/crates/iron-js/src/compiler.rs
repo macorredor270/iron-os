@@ -402,7 +402,12 @@ impl Compiler {
             } => {
                 self.hoist_block(block, blocked);
                 if let Some(handler) = handler {
+                    let outer = blocked.len();
+                    if let Some(param @ (Pattern::Array(_) | Pattern::Object(_))) = &handler.param {
+                        crate::parser::bound(param, blocked);
+                    }
                     self.hoist_block(&handler.body, blocked);
+                    blocked.truncate(outer);
                 }
                 if let Some(finalizer) = finalizer {
                     self.hoist_block(finalizer, blocked);
