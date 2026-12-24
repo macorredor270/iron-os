@@ -397,6 +397,8 @@ pub struct Engine {
     modules: (usize, usize),
     pub(crate) modules_host: Option<crate::module::Modules>,
     /// Nesting in Rust, and calls in progress.
+    /// The stack mark of the outermost run.
+    stack: usize,
     depth: usize,
     /// Their code, for `Error.stack`.
     trace: Vec<Rc<Chunk>>,
@@ -459,6 +461,7 @@ impl Engine {
             spare: Vec::new(),
             modules: (0, 0),
             modules_host: None,
+            stack: 0,
             depth: 0,
             trace: Vec::new(),
             call_id: ObjId::MAX,
@@ -759,8 +762,9 @@ impl Engine {
     /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
-        let program = crate::parser::parse(source)?;
-        let chunk = crate::compiler::Compiler::compile_eval(&program, None, false, false)?;
+        let stack = self.stack_base();
+        let program = crate::parser::parse_from(source, stack)?;
+        let chunk = crate::compiler::Compiler::compile_eval(&program, None, false, false, stack)?;
         self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
@@ -785,7 +789,9 @@ impl Engine {
             },
             _ => None,
         };
+        let stack = self.stack_base();
         let context = crate::parser::EvalContext {
+            stack,
             new_target: has("new.target"),
             super_property: around.as_ref().is_some_and(|env| home_env(env).is_ok()),
             super_call: has("@super"),
@@ -797,6 +803,7 @@ impl Engine {
             Some(SCOPE),
             has("@strict"),
             has("@arguments"),
+            stack,
         )?;
         self.set_global_value(SCOPE, scope);
         let env = ScopeEnv::new(0, chunk.n_locals, around, &chunk.let_slots);
@@ -839,6 +846,15 @@ impl Engine {
         match self.run_chunk(chunk) {
             Ok(factory) => Ok((factory, links)),
             Err(unwind) => Err(self.js_error(unwind)),
+        }
+    }
+
+    /// Where the stack of the running script started, or of this call.
+    fn stack_base(&self) -> usize {
+        if self.depth == 0 {
+            crate::stack_mark()
+        } else {
+            self.stack
         }
     }
 
@@ -1241,6 +1257,9 @@ impl Engine {
 
     /// Runs `base` until it stops, with the calls it makes.
     fn run(&mut self, base: &mut Frame) -> Result<Exit, Unwind> {
+        if self.depth == 0 {
+            self.stack = crate::stack_mark();
+        }
         self.nest(3)?;
         let frames = self.trace.len();
         self.trace.push(base.chunk.clone());

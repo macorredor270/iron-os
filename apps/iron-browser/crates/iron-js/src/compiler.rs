@@ -129,6 +129,8 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// The class being compiled has fields, which its constructor creates.
     has_fields: bool,
+    /// Where the stack was at the start.
+    stack: usize,
     /// For a direct `eval`: the code around may call `super()`, or is a field
     /// initialiser. `next_*` is for the function about to be compiled.
     super_call: bool,
@@ -179,6 +181,7 @@ impl Compiler {
             binds_arguments: false,
             let_slots: Vec::new(),
             has_fields: false,
+            stack: crate::stack_mark(),
             super_call: false,
             in_field: false,
             eval: false,
@@ -210,6 +213,7 @@ impl Compiler {
         scope: Option<&str>,
         strict: bool,
         binds_arguments: bool,
+        stack: usize,
     ) -> Result<Chunk, JsError> {
         // Parameter initializers cannot declare over the `arguments` in scope.
         if binds_arguments {
@@ -222,7 +226,7 @@ impl Compiler {
             }
         }
         let strict = strict || has_use_strict(&program.body);
-        Compiler::compile_in(program, BTreeMap::new(), strict, scope, true)
+        Compiler::compile_in(program, BTreeMap::new(), strict, scope, Some(stack))
     }
 
     fn compile_with(
@@ -230,7 +234,7 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
     ) -> Result<Chunk, JsError> {
-        Compiler::compile_in(program, imports, strict, None, false)
+        Compiler::compile_in(program, imports, strict, None, None)
     }
 
     fn compile_in(
@@ -238,7 +242,7 @@ impl Compiler {
         imports: BTreeMap<String, (usize, Option<String>)>,
         strict: bool,
         scope: Option<&str>,
-        eval: bool,
+        eval_stack: Option<usize>,
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
         compiler.imports = imports;
@@ -258,7 +262,7 @@ impl Compiler {
         hoisted.sort_unstable();
         compiler.scopes[0].names.insert(String::from("this"), 0);
         let mut declared = hoisted.split_off(1);
-        if !(eval && strict) {
+        if !(eval_stack.is_some() && strict) {
             for (_, name) in declared.drain(..) {
                 let index = compiler.chunk.string(&name);
                 compiler.chunk.push(Op::DeclareGlobal(index));
@@ -271,7 +275,8 @@ impl Compiler {
             compiler.enter_with(true);
         }
         // Eval code keeps what it declares to itself: `let`, and all if strict.
-        compiler.eval = eval;
+        compiler.eval = eval_stack.is_some();
+        compiler.stack = eval_stack.unwrap_or(compiler.stack);
         for (slot, name) in declared {
             compiler.eval_own.insert(name.clone());
             compiler.scopes[0].names.insert(name, slot);
@@ -862,6 +867,7 @@ impl Compiler {
     }
 
     fn statement(&mut self, statement: &Stmt) -> Result<(), JsError> {
+        self.descend()?;
         match statement {
             Stmt::Empty | Stmt::Debugger => Ok(()),
             Stmt::Block(body) => {
@@ -2096,7 +2102,15 @@ impl Compiler {
 
     // ------------------------------------------------------------- expressions
 
+    fn descend(&self) -> Result<(), JsError> {
+        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+            return Err(JsError::new(crate::TOO_DEEP, 0, 0));
+        }
+        Ok(())
+    }
+
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
+        self.descend()?;
         match expr {
             Expr::BigInt(value) => {
                 let index = self.chunk.big_int(value.clone());
