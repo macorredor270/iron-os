@@ -822,7 +822,9 @@ impl Engine {
             super_call: has("@super"),
             field: has("@field"),
         };
-        let program = crate::parser::parse_eval(source, context)?;
+        let program = crate::parser::parse_eval(source, context, &|name| {
+            has(&alloc::format!("@private{}", &name[2..]))
+        })?;
         let strict = has("@strict") || crate::compiler::has_use_strict(&program.body);
         let outer_vars = has("@vars") && !strict;
         let chunk = crate::compiler::Compiler::compile_eval(
@@ -1076,6 +1078,11 @@ impl Engine {
         }
         if let Value::Object(source) = &value
             && let Value::Number(state) = self.heap.get_property(*source, "$state")
+            // A promise given a `then` of its own is waited for through it.
+            && (self.heap.get_property(*source, "$plain") != Value::Undefined
+                || self
+                    .get_property(&value, "then")
+                    .is_ok_and(|then| then == self.heap.get_property(Proto::Promise.id(), "$then")))
         {
             let settled = self.heap.get_property(*source, "$value");
             if state == 1.0 {
@@ -2458,12 +2465,12 @@ impl Engine {
             && let Some(Object::Array(elements)) = self.heap.get(*id)
             && let Some(value) = elements.get(*number as usize)
             && *number as usize as f64 == *number
-            && *value != Value::Tdz
+            && !matches!(value, Value::Tdz)
         {
             return Ok(value.clone());
         }
         if let Value::Str(name) = key
-            && let Some(value) = match object {
+            && let Some(found) = match object {
                 Value::Object(id) => self.heap.fast_get(*id, name),
                 // A method of a primitive string.
                 Value::Str(_) if name.starts_with(|c: char| c.is_ascii_lowercase()) => {
@@ -2475,6 +2482,13 @@ impl Engine {
                 _ => None,
             }
         {
+            let value = match found {
+                Slot::Data(value) => value,
+                Slot::Accessor(Some(getter)) => {
+                    self.call_value(getter, object.clone(), Vec::new())?
+                }
+                Slot::Accessor(None) => Value::Undefined,
+            };
             if value == Value::Undefined {
                 self.push_missing(Some(object.clone()), name.clone());
             }
@@ -2502,7 +2516,10 @@ impl Engine {
         {
             let index = *number as usize;
             // A hole may hide a setter, here or up the prototypes.
-            if let Some(slot) = elements.get_mut(index).filter(|slot| **slot != Value::Tdz) {
+            if let Some(slot) = elements
+                .get_mut(index)
+                .filter(|slot| !matches!(slot, Value::Tdz))
+            {
                 *slot = value;
                 return Ok(true);
             }
@@ -3005,8 +3022,10 @@ impl Engine {
                     // A native with state of its own receives itself; one
                     // without must see `toString.call(null)` as it is.
                     let own = &props.props;
-                    let stateful =
-                        own.get("$target").is_some() || (this.is_nullish() && !own.is_empty());
+                    // Its state is in `$` names; a redefined `length` is none.
+                    let stateful = own.get("$target").is_some()
+                        || (this.is_nullish()
+                            && own.iter().any(|(name, ..)| name.starts_with('$')));
                     (*function, stateful)
                 }
                 Some(Object::Proxy { .. }) => {
@@ -3085,9 +3104,13 @@ impl Engine {
                     };
                 }
             }
-            let params = caller.stack.drain(at + 1..).take(chunk.n_params as usize);
-            for (slot, value) in values.iter_mut().skip(first).zip(params) {
-                *slot = value;
+            // Popped one by one: a `drain` costs more than the moves it makes.
+            let params = usize::from(count).min(chunk.n_params as usize);
+            caller.stack.truncate(at + 1 + params);
+            for index in (first..first + params).rev() {
+                if let (Some(value), Some(slot)) = (caller.stack.pop(), values.get_mut(index)) {
+                    *slot = value;
+                }
             }
         }
         caller.stack.truncate(at - usize::from(method));
@@ -3188,10 +3211,12 @@ impl Engine {
         };
         let mut slot = 0;
         if !proto.is_arrow {
-            let this = if this.is_nullish() && !proto.strict {
-                self.global_this.clone()
-            } else {
-                this
+            // Sloppy code sees an object: the global one, or a wrapper.
+            let this = match this {
+                Value::Object(_) => this,
+                _ if proto.strict => this,
+                Value::Undefined | Value::Null => self.global_this.clone(),
+                _ => Value::Object(crate::object::to_object(self, &this)?),
             };
             set(0, this);
             if proto.uses_arguments {
@@ -4055,10 +4080,20 @@ impl Engine {
         }
         let is_date = matches!(value, Value::Object(id)
             if matches!(self.heap.get(*id), Some(Object::Date { .. })));
-        let methods = match hint {
-            Hint::Text => ["toString", "valueOf"],
-            Hint::Default if is_date => ["toString", "valueOf"],
-            _ => ["valueOf", "toString"],
+        let text_first = matches!(hint, Hint::Text) || (is_date && matches!(hint, Hint::Default));
+        self.ordinary_to_primitive(value, text_first)
+    }
+
+    /// `OrdinaryToPrimitive`: `toString` and `valueOf`, in the order asked for.
+    pub(crate) fn ordinary_to_primitive(
+        &mut self,
+        value: &Value,
+        text_first: bool,
+    ) -> Result<Value, Unwind> {
+        let methods = if text_first {
+            ["toString", "valueOf"]
+        } else {
+            ["valueOf", "toString"]
         };
         for name in methods {
             let method = self.get_property(value, name)?;
@@ -4329,7 +4364,7 @@ impl Engine {
         if let Some(known) = self.regexes.get(&key) {
             return Ok(known.clone());
         }
-        let regex = crate::regex::Regex::new(pattern, flags)
+        let regex = crate::regex::Regex::within(pattern, flags, self.stack_base())
             .map_err(|message| JsError::new(message, 0, 0))?;
         // shortcut: forgets everything when full; an LRU if a page needs more.
         if self.regexes.len() >= 64 {
@@ -4538,6 +4573,9 @@ fn install_core(engine: &mut Engine) {
     ];
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
+    }
+    for proto in [Proto::Generator, Proto::AsyncGenerator] {
+        crate::stdlib::set_length(engine, proto.id(), &["next"], 1);
     }
     for (proto, tag) in [
         (Proto::Generator, "Generator"),

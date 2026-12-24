@@ -1010,6 +1010,20 @@ pub(crate) fn define_element(
     Ok(Some(true))
 }
 
+/// `[[HasProperty]]` for a key that reads as a number: the prototypes are not
+/// asked. `None` for every other key and object.
+pub(crate) fn has_element(e: &Engine, id: ObjId, key: &str) -> Result<Option<bool>, JsError> {
+    let Some(Object::Typed(view)) = e.heap().get(id) else {
+        return Ok(None);
+    };
+    if view.kind == Kind::View || !canonical(e, key)? {
+        return Ok(None);
+    }
+    Ok(Some(attached_view(e, &Value::Object(id)).is_ok_and(
+        |view| crate::value::array_index(key).is_some_and(|i| i < view.len),
+    )))
+}
+
 /// Whether `key` is a number as written: the keys a typed array keeps to itself.
 fn canonical(e: &Engine, key: &str) -> Result<bool, JsError> {
     if !matches!(

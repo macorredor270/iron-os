@@ -160,7 +160,9 @@ const SHARED: usize = 48;
 const FAN_OUT: usize = 64;
 const ROOT_FAN_OUT: usize = 4096;
 /// Size of the property cache, a power of two.
-const CACHE: usize = 1024;
+const CACHE: usize = 4096;
+/// Prototypes a cached lookup checks: DOM elements sit six or seven deep.
+const MAX_HOPS: usize = 8;
 
 /// Never reused (short of four billion changes), so an id names one layout.
 static SHAPE_IDS: AtomicU32 = AtomicU32::new(1);
@@ -465,12 +467,42 @@ struct Added {
     to: Rc<Shape>,
 }
 
-/// An entry of the cache for keys that are computed.
+/// What a lookup found, for any receiver of one shape whose chain is as it
+/// was: each use checks the prototypes and their shapes again, so nothing has
+/// to be told of a change, and no entry keeps an object alive.
 #[derive(Debug, Default)]
 struct Cached {
     /// Kept alive, so that no other text takes its address.
     key: Option<Text>,
-    hit: Hit,
+    /// The receiver's.
+    shape: u32,
+    /// The prototypes walked, each with its shape.
+    hops: [(ObjId, u32); MAX_HOPS],
+    depth: u8,
+    found: Found,
+    /// Where it is in the last object walked.
+    slot: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Found {
+    #[default]
+    Data,
+    Accessor,
+    /// The chain ends without it.
+    Absent,
+}
+
+/// Whether an object may answer for `key` with something its shape and chain
+/// do not tell: what `built_in` makes up, a `prototype` not made yet, and the
+/// private names, whose absence is an error.
+fn exotic(key: &str) -> bool {
+    beyond_shape(key)
+        || matches!(
+            key,
+            "name" | "prototype" | "lastIndex" | "byteLength" | "description"
+        )
+        || key.starts_with("@@#")
 }
 
 /// Whether a plain or array object may have `key` without listing it.
@@ -798,6 +830,14 @@ fn native_length(name: &str) -> usize {
         | "substring"
         | "substr"
         | "register"
+        | "asIntN"
+        | "asUintN"
+        | "hasOwn"
+        | "__defineGetter__"
+        | "__defineSetter__"
+        | "revocable"
+        | "deleteProperty"
+        | "toSpliced"
         | "AggregateError"
         | "Proxy"
         | "RegExp" => 2,
@@ -816,18 +856,19 @@ fn native_length(name: &str) -> usize {
         | "GeneratorFunction"
         | "AsyncFunction"
         | "AsyncGeneratorFunction"
-        | "Map"
         | "Number"
         | "Object"
         | "Promise"
-        | "Set"
         | "String"
-        | "WeakMap"
-        | "WeakSet"
         | "WeakRef"
         | "FinalizationRegistry"
         | "BigInt"
         | "for"
+        | "__lookupGetter__"
+        | "__lookupSetter__"
+        | "keyFor"
+        | "f16round"
+        | "resize"
         | "rawJSON"
         | "isRawJSON" => 1,
         "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt" | "ceil"
@@ -838,7 +879,6 @@ fn native_length(name: &str) -> usize {
         | "all"
         | "allSettled"
         | "any"
-        | "asIntN"
         | "at"
         | "bind"
         | "call"
@@ -884,7 +924,6 @@ fn native_length(name: &str) -> usize {
         | "getOwnPropertySymbols"
         | "getPrototypeOf"
         | "has"
-        | "hasOwn"
         | "hasOwnProperty"
         | "includes"
         | "indexOf"
@@ -905,7 +944,6 @@ fn native_length(name: &str) -> usize {
         | "map"
         | "match"
         | "matchAll"
-        | "next"
         | "ownKeys"
         | "padEnd"
         | "padStart"
@@ -1304,7 +1342,7 @@ impl Heap {
             }
         }
         let value = owner.props.values.get(hit.slot as usize)?;
-        (*value != Value::Tdz).then_some(value)
+        (!matches!(value, Value::Tdz)).then_some(value)
     }
 
     /// Looks `key` of a plain object up, at most two prototypes away.
@@ -1322,7 +1360,7 @@ impl Heap {
             if let Some(slot) = owner.props.position(key) {
                 hit.slot = slot as u32;
                 let value = &owner.props.values[slot];
-                return (*value != Value::Tdz).then(|| (hit, value.clone()));
+                return (!matches!(value, Value::Tdz)).then(|| (hit, value.clone()));
             }
             let next = owner.prototype?;
             let depth = usize::from(hit.depth);
@@ -1335,45 +1373,161 @@ impl Heap {
         }
     }
 
-    /// `[[Get]]` of a data property of a plain object, through the cache of an
-    /// instruction.
-    #[inline]
-    fn plain_field(
-        &self,
-        fields: &PlainObject,
-        id: ObjId,
-        key: &str,
-        site: &Cell<Hit>,
-    ) -> Option<Value> {
-        if let Some(value) = self.follow(fields, &site.get()) {
-            return Some(value.clone());
-        }
-        let (hit, value) = self.learn(id, key)?;
-        site.set(hit);
-        Some(value)
-    }
-
     /// [`Heap::fast_get`] for a key written in the source.
-    pub(crate) fn field(&self, id: ObjId, key: &str, site: &Cell<Hit>) -> Option<Value> {
-        match self.get(id)? {
-            Object::Typed(view) => self.typed_field(id, view, key),
-            Object::Plain(fields) => self.plain_field(fields, id, key, site),
+    pub(crate) fn field(&mut self, id: ObjId, key: &Text, site: &Cell<Hit>) -> Option<Value> {
+        let (id, fields) = match self.get(id)? {
+            Object::Typed(view) => {
+                if let Some(value) = self.typed_field(id, view, key) {
+                    return Some(value);
+                }
+                (id, self.fields(id))
+            }
             Object::Array(elements) if !self.has_extras(id) => {
-                if key == "length" {
+                if &**key == "length" {
                     return Some(Value::Number(elements.len() as f64));
                 }
+                // With nothing but elements, its names are `Array.prototype`'s.
                 let id = Proto::Array.id();
-                let fields = self.plain(id)?;
-                if let Some(value) = self.follow(fields, &site.get()) {
-                    return Some(value.clone());
-                }
-                if beyond_shape(key) {
-                    return None;
-                }
-                self.plain_field(fields, id, key, site)
+                (id, self.fields(id))
             }
+            _ => (id, self.fields(id)),
+        };
+        if let Some(value) = fields.and_then(|fields| self.follow(fields, &site.get())) {
+            return Some(value.clone());
+        }
+        match self.lookup(id, key, Some(site))? {
+            Slot::Data(value) => Some(value),
+            // A getter is for the caller to run.
+            Slot::Accessor(_) => None,
+        }
+    }
+
+    /// The shape of `id`'s named properties; `None` for a proxy, which answers
+    /// for itself.
+    fn layout(&self, id: ObjId) -> Option<u32> {
+        Some(match self.get(id)? {
+            Object::Plain(fields)
+            | Object::Function { props: fields, .. }
+            | Object::Native { props: fields, .. } => fields.props.id(),
+            Object::Proxy { .. } => return None,
+            _ => self.extras.get(&id).map_or(0, |fields| fields.props.id()),
+        })
+    }
+
+    /// What `entry` says of `id`, if it still holds.
+    fn recall(&self, entry: &Cached, id: ObjId, shape: u32, key: &str) -> Option<Slot> {
+        if entry.shape != shape {
+            return None;
+        }
+        let mut at = id;
+        for &(next, shape) in &entry.hops[..usize::from(entry.depth)] {
+            if self.prototype(at) != Some(next) || self.layout(next) != Some(shape) {
+                return None;
+            }
+            at = next;
+        }
+        if matches!(entry.found, Found::Absent) {
+            let ends = self.prototype(at).is_none();
+            return ends.then_some(Slot::Data(Value::Undefined));
+        }
+        let fields = self.fields(at)?;
+        let value = fields.props.values.get(entry.slot as usize)?;
+        match (entry.found, value) {
+            (Found::Data, Value::Tdz) => None,
+            (Found::Data, value) => Some(Slot::Data(value.clone())),
+            (Found::Accessor, Value::Tdz) => Some(Slot::Accessor(fields.getter(key))),
             _ => None,
         }
+    }
+
+    /// Walks the chain for `key`, noting what [`Heap::recall`] has to check.
+    fn walk(&self, id: ObjId, shape: u32, key: &str) -> Option<Cached> {
+        let mut entry = Cached {
+            shape,
+            found: Found::Absent,
+            ..Cached::default()
+        };
+        let mut at = id;
+        loop {
+            if let Some(fields) = self.fields(at)
+                && let Some(slot) = fields.props.position(key)
+            {
+                entry.slot = slot as u32;
+                entry.found = match fields.props.values[slot] {
+                    Value::Tdz => Found::Accessor,
+                    _ => Found::Data,
+                };
+                return Some(entry);
+            }
+            let Some(next) = self.prototype(at) else {
+                return Some(entry);
+            };
+            let depth = usize::from(entry.depth);
+            if depth == MAX_HOPS {
+                return None;
+            }
+            entry.hops[depth] = (next, self.layout(next)?);
+            entry.depth += 1;
+            at = next;
+        }
+    }
+
+    /// `[[Get]]` of a name up to where a getter would run, through the cache
+    /// shared by all sites; `None` leaves the read to the long way. A `site`
+    /// learns what it can check by itself.
+    fn lookup(&mut self, id: ObjId, key: &Text, site: Option<&Cell<Hit>>) -> Option<Slot> {
+        if exotic(key) {
+            let (hit, value) = self.learn(id, key)?;
+            if let Some(site) = site {
+                site.set(hit);
+            }
+            return Some(Slot::Data(value));
+        }
+        let shape = self.layout(id)?;
+        // Objects with no properties of their own differ only by prototype.
+        let mixed = match shape {
+            0 => self.prototype(id).unwrap_or(0).wrapping_mul(0x8000_0001),
+            shape => shape,
+        };
+        let place = cache_place(mixed, key);
+        let entry = &self.cache[place];
+        let known = entry.key.as_ref().is_some_and(|k| Text::ptr_eq(k, key));
+        let (found, taught) = match known.then(|| self.recall(entry, id, shape, key)) {
+            Some(Some(found)) => (found, self.teachable(id, entry)),
+            _ => {
+                let mut entry = self.walk(id, shape, key)?;
+                entry.key = Some(key.clone());
+                let found = self.recall(&entry, id, shape, key)?;
+                let taught = self.teachable(id, &entry);
+                self.cache[place] = entry;
+                (found, taught)
+            }
+        };
+        if let (Some(site), Some(hit)) = (site, taught) {
+            site.set(hit);
+        }
+        Some(found)
+    }
+
+    /// `entry` as a site keeps it: data of a plain object, two prototypes away
+    /// at most, every one of them plain.
+    fn teachable(&self, id: ObjId, entry: &Cached) -> Option<Hit> {
+        let mut hit = Hit {
+            shape: entry.shape,
+            slot: entry.slot,
+            depth: entry.depth,
+            ..Hit::default()
+        };
+        let depth = usize::from(entry.depth);
+        if !matches!(entry.found, Found::Data) || depth > hit.hops.len() {
+            return None;
+        }
+        self.plain(id)?;
+        for (place, hop) in hit.hops.iter_mut().zip(&entry.hops[..depth]) {
+            self.plain(hop.0)?;
+            *place = *hop;
+        }
+        Some(hit)
     }
 
     /// `length`, `byteLength` or `byteOffset` of a typed array, read without
@@ -1539,38 +1693,29 @@ impl Heap {
         }
     }
 
-    /// Reads a data property of a plain object or an array, the common cases;
+    /// Reads a named property the common way, up to where a getter would run;
     /// `None` leaves the read to `[[Get]]`.
-    pub(crate) fn fast_get(&mut self, id: ObjId, key: &Text) -> Option<Value> {
-        let (id, fields) = match self.get(id)? {
-            Object::Plain(fields) => (id, fields),
+    pub(crate) fn fast_get(&mut self, id: ObjId, key: &Text) -> Option<Slot> {
+        let id = match self.get(id)? {
             // With nothing but elements, its names are those of `Array.prototype`.
             Object::Array(elements) if !self.has_extras(id) => {
                 if &**key == "length" {
-                    return Some(Value::Number(elements.len() as f64));
+                    return Some(Slot::Data(Value::Number(elements.len() as f64)));
                 }
                 if beyond_shape(key) {
                     return None;
                 }
-                (Proto::Array.id(), self.plain(Proto::Array.id())?)
+                Proto::Array.id()
             }
-            Object::Typed(view) => return self.typed_field(id, view, key),
-            _ => return None,
+            Object::Typed(view) => {
+                if let Some(value) = self.typed_field(id, view, key) {
+                    return Some(Slot::Data(value));
+                }
+                id
+            }
+            _ => id,
         };
-        let shape = fields.props.id();
-        let place = cache_place(shape, key);
-        let entry = &self.cache[place];
-        if entry.key.as_ref().is_some_and(|k| Text::ptr_eq(k, key))
-            && let Some(value) = self.follow(fields, &entry.hit)
-        {
-            return Some(value.clone());
-        }
-        let (hit, value) = self.learn(id, key)?;
-        self.cache[place] = Cached {
-            key: Some(key.clone()),
-            hit,
-        };
-        Some(value)
+        self.lookup(id, key, None)
     }
 
     /// [`Heap::set_field`] for a computed key: no cache of its own.
@@ -2020,7 +2165,7 @@ impl Heap {
         if let Some(fields) = self.fields_mut(id) {
             match fields.props.get_mut(key) {
                 Some((slot, attr)) => {
-                    if attr.writable && *slot != Value::Tdz {
+                    if attr.writable && !matches!(slot, Value::Tdz) {
                         *slot = value;
                     }
                 }

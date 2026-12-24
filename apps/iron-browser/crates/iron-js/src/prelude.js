@@ -1,6 +1,7 @@
 // Built-ins that are simpler in the language itself.
 // shortcut: WeakRef holds strongly and FinalizationRegistry never calls back;
 // pages only see that memory lasts longer.
+'use strict';
 (function (global) {
   function add(target, members) {
     Object.getOwnPropertyNames(members).forEach(function (name) {
@@ -50,7 +51,8 @@
   }
 
   // ------------------------------------------------------------------ errors
-  function AggregateError(errors, message, options) {
+  function AggregateError(errors, message) {
+    var options = arguments[2];
     var error = Reflect.construct(Error, [message, options], new.target || AggregateError);
     add(error, { errors: Array.from(errors) });
     return error;
@@ -139,7 +141,9 @@
   }
   function amount(value) {
     value = Math.trunc(Number(value));
-    if (!(value >= 0)) throw new RangeError(value + ' must be positive');
+    if (!(value >= 0 && (value <= 9007199254740991 || value === Infinity))) {
+      throw new RangeError(value + ' must be a positive safe integer');
+    }
     return value;
   }
   function object(value) {

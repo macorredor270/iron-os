@@ -32,6 +32,7 @@ pub fn parse(src: &str) -> Result<Program, JsError> {
 pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.stack = stack;
+    parser.shed = Some(usize::MAX);
     let program = parser.parse_program()?;
     if !parser.private_uses.is_empty() {
         return Err(parser.error("this private name is not declared"));
@@ -48,10 +49,10 @@ pub(crate) fn parse_lazy(
     stack: usize,
 ) -> Result<Function, JsError> {
     // The lexer stops where the function does; spans stay those of `source`.
-    let upto: Rc<str> = Rc::from(&source[..span.end]);
-    let mut parser = Parser::over(upto, span.start)?;
+    let mut parser = Parser::over(source.clone(), span.start..span.end)?;
     parser.stack = stack;
     parser.strict = strict;
+    parser.shed = Some(span.start);
     let is_async = parser.at_ident("async");
     if is_async {
         parser.bump();
@@ -89,7 +90,11 @@ pub(crate) struct EvalContext {
     pub field: bool,
 }
 
-pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsError> {
+pub(crate) fn parse_eval(
+    src: &str,
+    context: EvalContext,
+    declared: &dyn Fn(&str) -> bool,
+) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.new_target = context.new_target;
     parser.super_property = context.super_property;
@@ -98,7 +103,11 @@ pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsE
     if context.stack != 0 {
         parser.stack = context.stack;
     }
-    parser.parse_program()
+    let program = parser.parse_program()?;
+    if !parser.private_uses.iter().all(|name| declared(name)) {
+        return Err(parser.error("this private name is not declared"));
+    }
+    Ok(program)
 }
 
 pub struct Parser {
@@ -107,6 +116,9 @@ pub struct Parser {
     pos: usize,
     /// Functions `lazy_names` has read: their tokens and the names in them.
     scanned: Vec<(usize, usize, Rc<[Rc<str>]>)>,
+    /// Set for scripts: a function that can wait loses its body once parsed,
+    /// except the one starting at this byte.
+    shed: Option<usize>,
     /// One copy of each of those names.
     interned: Interned,
     /// Where the stack was at the start, and how long a chain has grown.
@@ -123,6 +135,10 @@ pub struct Parser {
     field_value: bool,
     /// Private names used and not yet found declared by a class around.
     private_uses: Vec<String>,
+    /// The private names of each class around the current token.
+    private_scopes: Vec<BTreeSet<String>>,
+    /// Where an assignment expression last began with `yield`.
+    yield_at: usize,
     /// Whether `super(…)` is allowed: in a derived constructor and its arrows.
     super_call: bool,
     /// Whether `super.x` and `new.target` are allowed here.
@@ -158,12 +174,13 @@ enum Await {
 
 impl Parser {
     pub fn new(src: &str) -> Result<Parser, JsError> {
-        Parser::over(Rc::from(src), 0)
+        Parser::over(Rc::from(src), 0..src.len())
     }
 
-    /// A parser for `source` from byte `start` on; it is shared, not copied.
-    fn over(source: Rc<str>, start: usize) -> Result<Parser, JsError> {
-        let tokens = crate::lexer::Lexer::starting_at(&source, start).tokenize_all()?;
+    /// A parser for the bytes `span` of `source`; it is shared, not copied.
+    fn over(source: Rc<str>, span: Range<usize>) -> Result<Parser, JsError> {
+        let upto = &source[..span.end];
+        let tokens = crate::lexer::Lexer::starting_at(upto, span.start).tokenize_all()?;
         let (mut parens, mut open) = (Vec::new(), Vec::new());
         for (i, token) in tokens.iter().enumerate() {
             match token.kind {
@@ -188,10 +205,13 @@ impl Parser {
             tokens,
             pos: 0,
             scanned: Vec::new(),
+            shed: None,
             interned: Interned::default(),
             no_in: false,
             field_value: false,
             private_uses: Vec::new(),
+            private_scopes: Vec::new(),
+            yield_at: usize::MAX,
             super_call: false,
             super_property: false,
             new_target: false,
@@ -393,7 +413,7 @@ impl Parser {
         // Spelled with escapes it is only a name, never a contextual keyword.
         let span = &self.peek().span;
         matches!(&self.peek().kind, TokenKind::Ident(n) if n == name)
-            && span.end - span.start == name.len()
+            && (span.end - span.start) as usize == name.len()
     }
 
     /// The token that ends a statement by itself: `;`, `}`, end of input, or a
@@ -970,6 +990,19 @@ impl Parser {
 
     /// The body of a loop or of `with`.
     fn parse_repeated_body(&mut self) -> Result<Stmt, JsError> {
+        // `let` alone, or before a line break, is an expression.
+        let declaration = match self.current_kind() {
+            TokenKind::Keyword(Keyword::Const | Keyword::Class) => true,
+            TokenKind::Keyword(Keyword::Let) => match &self.at(1).kind {
+                TokenKind::Punct(Punct::LBracket) => true,
+                TokenKind::Ident(_) | TokenKind::Punct(Punct::LBrace) => !self.at(1).nl_before,
+                _ => false,
+            },
+            _ => false,
+        };
+        if declaration {
+            return Err(self.error("a loop body cannot be a declaration"));
+        }
         self.loops += 1;
         let body = self.parse_statement();
         self.loops -= 1;
@@ -1285,8 +1318,59 @@ impl Parser {
 
     // ------------------------------------------------------------------ classes
 
+    /// Gives a class body's private names that an enclosing class also has
+    /// keys of their own, before the body is parsed.
+    // shortcut: one key per class in the source, not per evaluation, and a
+    // shadowed name inside a template or a direct eval keeps the outer key.
+    fn shadow_private_names(&mut self) {
+        let mut depth = 0usize;
+        let mut declared = BTreeSet::new();
+        let mut end = self.pos;
+        while let Some(token) = self.tokens.get(end) {
+            match &token.kind {
+                TokenKind::Punct(Punct::LBrace) => depth += 1,
+                TokenKind::Punct(Punct::RBrace) if depth == 0 => break,
+                TokenKind::Punct(Punct::RBrace) => depth -= 1,
+                TokenKind::Ident(name)
+                    if depth == 0
+                        && name.starts_with("@@#")
+                        && !matches!(
+                            self.tokens[end - 1].kind,
+                            TokenKind::Punct(Punct::Dot | Punct::OptChain)
+                        ) =>
+                {
+                    declared.insert(name.clone());
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        let level = self.private_scopes.len();
+        let mut own = BTreeSet::new();
+        for name in declared {
+            if !self
+                .private_scopes
+                .iter()
+                .any(|outer| outer.contains(&name))
+            {
+                own.insert(name);
+                continue;
+            }
+            let renamed = alloc::format!("{name}#{level}");
+            for token in &mut self.tokens[self.pos..end] {
+                if matches!(&token.kind, TokenKind::Ident(n) if *n == name) {
+                    token.kind = TokenKind::Ident(renamed.clone());
+                }
+            }
+            own.insert(renamed);
+        }
+        self.private_scopes.push(own);
+    }
+
     fn parse_class(&mut self, is_declaration: bool) -> Result<Class, JsError> {
         let start = self.pos;
+        // All of a class is strict code, its name and heritage included.
+        let strict = core::mem::replace(&mut self.strict, true);
         self.bump();
         self.functions += 1;
         let name = if let TokenKind::Ident(n) = self.current_kind() {
@@ -1304,6 +1388,7 @@ impl Parser {
             None
         };
         self.expect_punct(Punct::LBrace)?;
+        self.shadow_private_names();
         // The heritage does not see this class's names.
         let uses = self.private_uses.len();
         let derived = super_class.is_some();
@@ -1465,6 +1550,8 @@ impl Parser {
         let outside = self.private_uses.split_off(uses);
         self.private_uses
             .extend(outside.into_iter().filter(|n| !private.contains_key(n)));
+        self.private_scopes.pop();
+        self.strict = strict;
         self.expect_punct(Punct::RBrace)?;
         Ok(Class {
             span: self.span_from(start),
@@ -1529,7 +1616,7 @@ impl Parser {
     /// The source from token `start` up to here.
     fn span_from(&self, start: usize) -> Range<usize> {
         let end = self.pos.saturating_sub(1).max(start);
-        self.tokens[start].span.start..self.tokens[end].span.end
+        self.tokens[start].span.start as usize..self.tokens[end].span.end as usize
     }
 
     /// A function that is not an arrow has its own `super` and `new.target`.
@@ -1562,6 +1649,7 @@ impl Parser {
         self.leave_function(outer);
         let (params, body) = parts?;
         let lazy = self.lazy_names(start);
+        let body = self.shed(start, lazy.is_some(), Some(&name), body);
         Ok(Function {
             span: self.span_from(start),
             name: Some(name),
@@ -1593,6 +1681,7 @@ impl Parser {
         self.leave_function(outer);
         let (params, body) = parts?;
         let lazy = self.lazy_names(start);
+        let body = self.shed(start, lazy.is_some(), name.as_ref(), body);
         Ok(Function {
             span: self.span_from(start),
             name,
@@ -1675,6 +1764,26 @@ impl Parser {
             true => Ok(()),
             false => Err(self.error("`break` or `continue` with nowhere to go")),
         }
+    }
+
+    /// Drops the statements of a function that will be parsed again on its
+    /// first call, keeping what says whether it is strict.
+    fn shed(
+        &self,
+        start: usize,
+        lazy: bool,
+        name: Option<&String>,
+        mut body: Vec<Stmt>,
+    ) -> Vec<Stmt> {
+        let start = self.span_from(start).start;
+        if lazy
+            && self.shed.is_some_and(|keep| keep != start)
+            && !matches!(name.map(String::as_str), Some("yield" | "await"))
+        {
+            body.truncate(usize::from(crate::compiler::has_use_strict(&body)));
+            body.shrink_to_fit();
+        }
+        body
     }
 
     fn parse_method_function(
@@ -1969,6 +2078,9 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, JsError> {
+        if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+            self.yield_at = self.pos;
+        }
         self.descend()?;
         // `links` ends as the longest chain inside, not the sum of them.
         let outer = core::mem::take(&mut self.links);
@@ -2102,6 +2214,9 @@ impl Parser {
             if let Some(arrow) = self.try_parse_arrow()? {
                 last = arrow;
                 break;
+            }
+            if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Yield)) {
+                self.yield_at = self.pos;
             }
             last = self.parse_binary(1)?;
             peak = peak.max(self.links);
@@ -2254,7 +2369,7 @@ impl Parser {
                 };
             } else if self.at_punct(Punct::LParen) {
                 if matches!(&expr, Expr::Ident(name) if name == "eval") {
-                    self.evals.push(self.peek().span.start);
+                    self.evals.push(self.peek().span.start as usize);
                 }
                 let args = self.parse_arguments()?;
                 expr = Expr::Call {
@@ -2355,16 +2470,16 @@ impl Parser {
             }
             TokenKind::BigInt(value) => {
                 self.bump();
-                Ok(Expr::BigInt(value))
+                Ok(Expr::BigInt(*value))
             }
             TokenKind::Str(value) => {
                 self.bump();
                 Ok(Expr::Str(value))
             }
             TokenKind::Regex { pattern, flags } => {
-                let (pattern, flags) = (String::from(pattern), String::from(flags));
+                let (pattern, flags) = (*pattern, *flags);
                 self.bump();
-                if let Err(why) = crate::regex::Regex::new(&pattern, &flags) {
+                if let Err(why) = crate::regex::Regex::within(&pattern, &flags, self.stack) {
                     return Err(self.error(&why));
                 }
                 Ok(Expr::Regex { pattern, flags })
@@ -2428,7 +2543,8 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::New) => self.parse_new(),
             TokenKind::Keyword(Keyword::Yield) => {
-                if !self.generator {
+                // `yield` is a whole assignment expression, never an operand.
+                if !self.generator || self.yield_at != self.pos {
                     return Err(self.error("`yield` is reserved here"));
                 }
                 self.bump();
@@ -2453,21 +2569,33 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::Import) => {
                 self.bump();
+                // `import.source(…)` and `import.defer(…)`, the latter with
+                // nothing deferred: it is `import(…)`.
+                let mut source = false;
                 if self.eat_punct(Punct::Dot) {
-                    if !self.at_ident("meta") {
+                    if self.at_ident("meta") {
+                        self.bump();
+                        return Ok(Expr::Ident(String::from("@@meta")));
+                    }
+                    source = self.at_ident("source");
+                    if !source && !self.at_ident("defer") {
                         return Err(self.error("expected `import.meta`"));
                     }
                     self.bump();
-                    return Ok(Expr::Ident(String::from("@@meta")));
                 }
                 self.expect_punct(Punct::LParen)?;
                 let mut args = alloc::vec![self.allowing_in(Self::parse_assignment)?];
-                if self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
+                if !source && self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
                     // The options object; the loader checks its `with`.
                     args.push(self.allowing_in(Self::parse_assignment)?);
                     self.eat_punct(Punct::Comma);
                 }
                 self.expect_punct(Punct::RParen)?;
+                if source {
+                    // A third argument, which `import()` cannot pass.
+                    args.truncate(1);
+                    args.extend([Expr::Ident(String::from("undefined")), Expr::Bool(true)]);
+                }
                 Ok(call("@@import", args))
             }
             TokenKind::Keyword(k) => {
@@ -2493,7 +2621,8 @@ impl Parser {
         self.descend()?;
         self.bump();
         if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
-            && matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+            && (matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
+                || !matches!(&self.at(2).kind, TokenKind::Ident(n) if n == "meta"))
         {
             return Err(self.error("`import()` cannot be constructed"));
         }
@@ -2646,8 +2775,8 @@ impl Parser {
                 _ => return Err(self.error("expected a template chunk")),
             };
             self.bump();
-            quasis.push(cooked.clone().into());
-            raws.push(raw.clone().into());
+            quasis.push((*cooked).clone());
+            raws.push((*raw).clone());
             if tail {
                 break;
             }

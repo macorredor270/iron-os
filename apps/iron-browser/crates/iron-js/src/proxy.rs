@@ -204,9 +204,27 @@ impl Engine {
         if let Err(error) = crate::builtin::materialize(self, id, key) {
             return Err(error.into());
         }
-        let desc = self.read_desc(attributes)?;
+        let mut desc = self.read_desc(attributes)?;
         let Some((target, handler, trap)) = self.trap(id, "defineProperty")? else {
             self.ensure_own_prototype(id, key);
+            // ArraySetLength: the new length is converted twice, before any refusal.
+            let array = self.heap().is_array(id);
+            let mut requested = None;
+            if array
+                && key == "length"
+                && let Some(value) = &desc.value
+            {
+                let first = self.number_of(value)?;
+                let length = self.number_of(value)?;
+                if first != length || !(0.0..=4294967295.0).contains(&length) || length % 1.0 != 0.0
+                {
+                    return Err(
+                        crate::JsError::new("RangeError: Invalid array length", 0, 0).into(),
+                    );
+                }
+                desc.value = Some(Value::Number(length));
+                requested = Some(length);
+            }
             let plain = desc.get.is_none()
                 && desc.set.is_none()
                 && ![desc.configurable, desc.enumerable, desc.writable].contains(&Some(false));
@@ -218,23 +236,45 @@ impl Engine {
             let current = self.heap().attributes(id, key);
             let exists = current.is_some();
             let was_accessor = self.heap().is_accessor(id, key);
-            let refused = match current {
-                Some(attr) if !attr.configurable => {
-                    desc.configurable == Some(true)
-                        || desc.enumerable.is_some_and(|new| new != attr.enumerable)
-                        || desc.get.is_some()
-                        || desc.set.is_some()
-                        || (was_accessor && (desc.value.is_some() || desc.writable.is_some()))
-                        || (!was_accessor
-                            && !attr.writable
-                            && (desc.writable == Some(true)
-                                || desc
-                                    .value
-                                    .as_ref()
-                                    .is_some_and(|v| !same(v, &self.heap().get_property(id, key)))))
+            // An accessor that stays the same is no redefinition.
+            let (same_get, same_set) = match current {
+                Some(attr) if !attr.configurable && was_accessor => {
+                    let found = self.own_descriptor(id, key)?;
+                    let same_as = |new: &Option<Value>, old: Option<&Value>| {
+                        new.is_some() && new.as_ref() == old
+                    };
+                    (
+                        same_as(&desc.get, found.as_ref().and_then(|f| f.get.as_ref())),
+                        same_as(&desc.set, found.as_ref().and_then(|f| f.set.as_ref())),
+                    )
                 }
-                _ => !exists && !self.extensible(id)?,
+                _ => (false, false),
             };
+            let past_fixed_length = array
+                && crate::value::array_index(key).is_some_and(|index| {
+                    self.heap()
+                        .attributes(id, "length")
+                        .is_some_and(|attr| !attr.writable)
+                        && matches!(self.heap().get_property(id, "length"),
+                            Value::Number(length) if index as f64 >= length)
+                });
+            let refused = past_fixed_length
+                || match current {
+                    Some(attr) if !attr.configurable => {
+                        desc.configurable == Some(true)
+                            || desc.enumerable.is_some_and(|new| new != attr.enumerable)
+                            || (desc.get.is_some() && !same_get)
+                            || (desc.set.is_some() && !same_set)
+                            || (was_accessor && (desc.value.is_some() || desc.writable.is_some()))
+                            || (!was_accessor
+                                && !attr.writable
+                                && (desc.writable == Some(true)
+                                    || desc.value.as_ref().is_some_and(|v| {
+                                        !same(v, &self.heap().get_property(id, key))
+                                    })))
+                    }
+                    _ => !exists && !self.extensible(id)?,
+                };
             if refused {
                 return Ok(false);
             }
@@ -267,23 +307,26 @@ impl Engine {
                 return Ok(true);
             }
             if let Some(value) = desc.value {
-                if key == "length" && self.heap().is_array(id) {
-                    let length = self.number_of(&value)?;
-                    if !(0.0..=4294967295.0).contains(&length) || length % 1.0 != 0.0 {
-                        return Err(
-                            crate::JsError::new("RangeError: Invalid array length", 0, 0).into(),
-                        );
-                    }
-                }
                 self.heap_mut().define(id, key, value, attr);
-                if key == "length" && !attr.writable && self.heap().is_array(id) {
+                if key == "length" && !attr.writable && array {
                     self.heap_mut().fix_length(id);
+                }
+                // A kept element stops the array from shrinking further.
+                if let Some(length) = requested
+                    && matches!(self.heap().get_property(id, "length"),
+                        Value::Number(now) if now > length)
+                {
+                    return Ok(false);
                 }
             } else if !exists || was_accessor {
                 self.heap_mut().define(id, key, Value::Undefined, attr);
             } else {
-                self.heap_mut().set_attributes(id, key, attr);
-                if key == "length" && !attr.writable && self.heap().is_array(id) {
+                // An array element has no attributes until it is kept by name.
+                if !self.heap_mut().set_attributes(id, key, attr) && array && key != "length" {
+                    let value = self.heap().get_property(id, key);
+                    self.heap_mut().define(id, key, value, attr);
+                }
+                if key == "length" && !attr.writable && array {
                     self.heap_mut().fix_length(id);
                 }
             }
@@ -315,6 +358,9 @@ impl Engine {
     pub(crate) fn has(&mut self, id: ObjId, key: &str) -> Res<bool> {
         let Some((target, handler, trap)) = self.trap(id, "has")? else {
             self.ensure_own_prototype(id, key);
+            if let Some(found) = crate::typed::has_element(self, id, key)? {
+                return Ok(found);
+            }
             if self.heap().find(id, key).is_some() {
                 return Ok(true);
             }

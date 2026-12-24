@@ -68,6 +68,7 @@ include!("../userland/iron-box/src/names.rs");
 
 pub fn emit_rerun(repo_root: &Path) {
     for rel in [
+        "userland/iron-alloc/Cargo.toml",
         "userland/iron-rt/Cargo.toml",
         "userland/iron-box/Cargo.toml",
         "userland/iron-nettools/Cargo.toml",
@@ -78,6 +79,7 @@ pub fn emit_rerun(repo_root: &Path) {
     // passed as a single rerun input. Track every source file so a change to
     // check.rs, applets.rs or the runtime reliably rebuilds the packaged /bin.
     for rel in [
+        "userland/iron-alloc/src",
         "userland/iron-rt/src",
         "userland/iron-box/src",
         "userland/iron-nettools/src",

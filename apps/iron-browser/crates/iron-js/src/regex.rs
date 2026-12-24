@@ -19,7 +19,6 @@ use crate::units::{code_of, from_code, pair, units};
 const MATCH_BUDGET: u64 = 20_000_000;
 /// shortcut: bounds the memory of one search; raise it if long inputs need it.
 const STACK_LIMIT: usize = 2_000_000;
-const NESTING_LIMIT: usize = 200;
 const UNSET: usize = usize::MAX;
 
 #[derive(Clone, Debug)]
@@ -173,6 +172,11 @@ enum Inst {
 
 impl Regex {
     pub fn new(source: &str, flags: &str) -> Result<Regex, String> {
+        Regex::within(source, flags, crate::stack_floor(crate::MAX_NEST_BYTES))
+    }
+
+    /// [`Regex::new`] with the stack not to go below: groups nest as far as that.
+    pub(crate) fn within(source: &str, flags: &str, floor: usize) -> Result<Regex, String> {
         let mut seen = String::new();
         for flag in flags.chars() {
             if !"dgimsuvy".contains(flag) || seen.contains(flag) {
@@ -209,6 +213,7 @@ impl Regex {
             names: Vec::new(),
             sets: Vec::new(),
             depth: 0,
+            floor,
         };
         parser.prescan();
         let (root, _) = parser.disjunction().map_err(fail)?;
@@ -740,9 +745,15 @@ struct Parser {
     names: Vec<(String, usize)>,
     sets: Vec<Set>,
     depth: usize,
+    floor: usize,
 }
 
 impl Parser {
+    /// The walks that emit and drop the groups take less stack than reading them.
+    fn too_deep(&self) -> bool {
+        !crate::chain_fits(self.depth, self.floor)
+    }
+
     fn peek_at(&self, ahead: usize) -> Option<char> {
         let code = *self.chars.get(self.at + ahead)?;
         Some(from_code(code))
@@ -796,7 +807,7 @@ impl Parser {
 
     fn disjunction(&mut self) -> Parsed<Named> {
         self.depth += 1;
-        if self.depth > NESTING_LIMIT {
+        if self.too_deep() {
             return Err("Regular expression too large");
         }
         let mut branches = Vec::new();
@@ -1346,7 +1357,7 @@ impl Parser {
 
     fn nested_class(&mut self) -> Parsed<Operand> {
         self.depth += 1;
-        if self.depth > NESTING_LIMIT {
+        if self.too_deep() {
             return Err("Regular expression too large");
         }
         const MIXED: &str = "Invalid set operation in character class";

@@ -258,3 +258,85 @@ fn typed_array_methods_refuse_a_data_view() {
     );
     assert_eq!(out, "TypeError,TypeError,TypeError,TypeError,0");
 }
+
+#[test]
+fn define_property_follows_the_array_length_rules() {
+    let out = text(
+        "var a = [0, 1]; Object.defineProperty(a, 1, { configurable: false });
+        var r = [Reflect.defineProperty(a, 'length', { value: 0 }), a.length];
+        var b = []; Object.defineProperty(b, 'length', { value: true, writable: false });
+        r.push(b.length, Reflect.defineProperty(b, 3, { value: 1 }),
+            Reflect.defineProperty(b, 'length', { value: '1' }));
+        function g() {} var o = Object.defineProperty({}, 'x', { get: g });
+        r.push(Reflect.defineProperty(o, 'x', { get: g }), Reflect.defineProperty(o, 'x', { get: function () {} }));
+        r.join()",
+    );
+    assert_eq!(out, "false,2,1,false,true,true,false");
+}
+
+#[test]
+fn array_iterators_need_an_object() {
+    let out = text(
+        "[].keys, ['keys', 'values', 'entries'].map(function (n) {
+            try { Array.prototype[n].call(null); return 'ran'; } catch (e) { return e.name; }
+        }).join()",
+    );
+    assert_eq!(out, "TypeError,TypeError,TypeError");
+}
+
+#[test]
+fn date_to_primitive_sloppy_this_and_typed_has() {
+    let out = text(
+        "var p = Date.prototype[Symbol.toPrimitive];
+        var o = { toString: function () { return 's' }, valueOf: function () { return 1 } };
+        var t = new Int8Array(1); Object.getPrototypeOf(t)['-1'] = 0;
+        [p.name, p.call(o, 'default'), p.call(o, 'number'), new Date(0) - 1,
+         typeof (function () { return this }).apply(1),
+         typeof (function () { 'use strict'; return this }).apply(1),
+         '-1' in t, '0' in t].join()",
+    );
+    assert_eq!(out, "[Symbol.toPrimitive],s,1,-1,object,number,false,true");
+}
+
+#[test]
+fn iterator_helpers_see_a_primitive_this() {
+    let out = text("try { Iterator.prototype.every.call(1, Boolean); 'ran' } catch (e) { e.name }");
+    assert_eq!(out, "TypeError");
+}
+
+#[test]
+fn then_follows_species_and_replaced_then() {
+    let out = run_jobs(
+        "var out=[]; class P extends Promise {}
+        var q = P.resolve(1).then(function (v) { return v + 1 });
+        q.then(function (v) { out.push(q instanceof P, v, Promise.prototype.then.length) });
+        var t = Promise.resolve(); t.then = function (r) { r('own') };
+        new Promise(function (r) { r(t) }).then(function (v) { out.push(v) });
+        var p = Promise.resolve(); p.constructor = null;
+        try { p.then() } catch (e) { out.push(e.name) }",
+    );
+    assert_eq!(out, "TypeError,own,true,2,2");
+}
+
+#[test]
+fn zone_annotations_are_names_and_symbols_are_no_big_ints() {
+    let out = text(
+        "['1976-11[?]', '1976-11[Bad/IANA/00]', '1976-11[America/Sao_Paulo]', '1976-11[Etc/GMT+5]']
+        .map(function (s) {
+            try { return String(Temporal.PlainYearMonth.from(s)) } catch (e) { return e.name }
+        }).join() + ',' + (function () {
+            try { BigInt.asIntN(8, Symbol()) } catch (e) { return e.name }
+        })()",
+    );
+    assert_eq!(out, "RangeError,RangeError,1976-11,1976-11,TypeError");
+}
+
+#[test]
+fn built_in_lengths() {
+    let out = text(
+        "[Map, Set, Reflect.apply, Reflect.get, Map.prototype.get, [].keys().next,
+          (function* () {})().next, Object.hasOwn, AggregateError, Date.parse]
+        .map(function (f) { return f.length }).join()",
+    );
+    assert_eq!(out, "0,0,3,2,1,0,1,2,2,1");
+}
