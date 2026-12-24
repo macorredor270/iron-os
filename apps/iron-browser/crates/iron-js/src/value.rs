@@ -72,6 +72,27 @@ impl ScopeEnv {
         })
     }
 
+    /// Lets go of everything, keeping the room for the slots.
+    pub(crate) fn release(&mut self) {
+        self.values.get_mut().clear();
+        self.parent = None;
+    }
+
+    /// [`ScopeEnv::new`] over a released environment.
+    pub(crate) fn reuse(&mut self, end: u16, parent: Option<Rc<ScopeEnv>>, tdz: &[u16]) {
+        let values = self.values.get_mut();
+        values.resize(end as usize, Value::Undefined);
+        for &slot in tdz {
+            if let Some(value) = values.get_mut(slot as usize) {
+                *value = Value::Tdz;
+            }
+        }
+        self.start = 0;
+        self.parent = parent;
+        self.home.set(None);
+        self.seen.set(0);
+    }
+
     pub fn get(&self, slot: u16) -> Value {
         (slot as usize)
             .checked_sub(self.start)
