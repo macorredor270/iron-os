@@ -1504,3 +1504,23 @@ fn a_spanning_child_takes_all_columns() {
     assert_eq!(at("c").1, at("d").1, "{text:?}");
     assert!(at("c").1 > at("title").1, "{text:?}");
 }
+
+#[test]
+fn nested_spanning_children_are_laid_out_once_each() {
+    // Twice per level would not end in any reasonable time at 40 levels.
+    let deep = "<div><p>a</p><section>".repeat(40) + "x" + &"</section></div>".repeat(40);
+    let html = format!("<style>div {{ columns: 2 }} section {{ column-span: all }}</style>{deep}");
+    assert!(pieces(&html, 800).iter().any(|p| p.2 == "x"));
+}
+
+#[test]
+fn a_positioned_child_of_a_spanning_box_is_placed_once() {
+    let html = "<style>.c { column-count: 2 } .s { column-span: all; position: relative } \
+                .a { position: absolute; top: 0; left: 5px }</style><div class=\"c\"><p>one</p>\
+                <div class=\"s\">span<div class=\"a\">abs</div></div><p>two</p></div>";
+    let text = pieces(html, 300);
+    let abs: Vec<_> = text.iter().filter(|p| p.2 == "abs").collect();
+    assert_eq!(abs.len(), 1, "{text:?}");
+    let span = text.iter().find(|p| p.2 == "span").unwrap();
+    assert_eq!((abs[0].0, abs[0].1), (span.0 + 5, span.1), "{text:?}");
+}

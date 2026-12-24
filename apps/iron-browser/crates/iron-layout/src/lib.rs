@@ -1313,23 +1313,17 @@ pub fn column_boxes(style: &ComputedStyle, width: i32) -> Option<(i32, i32, i32)
 }
 
 /// Moves what `b` holds, laid out as one column, into `count` columns `step`
-/// apart, and returns the height they take. A child with `column-span: all`
-/// is laid out again `full` wide, and what is around it balanced apart.
+/// apart, and returns the height they take. A child with `column-span: all`,
+/// already laid out as wide as them all, parts what is balanced.
 // shortcut: whole lines, or whole child blocks, move; a lone wrapper is
-// looked into, and only direct children of it may span.
-fn flow_columns(
-    ctx: &Ctx<'_>,
-    b: &mut LayoutBox,
-    count: i32,
-    step: i32,
-    full: i32,
-    depth: usize,
-) -> i32 {
+// looked into, where nothing spans.
+fn flow_columns(b: &mut LayoutBox, count: i32, step: i32, spanning: bool) -> i32 {
     let top_of_content = b.content.y;
     if b.lines.is_empty()
         && let [only] = b.children.as_mut_slice()
+        && !(spanning && only.style.column_span)
     {
-        only.content.h = flow_columns(ctx, only, count, step, full, depth);
+        only.content.h = flow_columns(only, count, step, false);
         let area = only.margin_box();
         return area.y + area.h - top_of_content;
     }
@@ -1344,7 +1338,7 @@ fn flow_columns(
             .iter()
             .map(|c| {
                 let area = c.margin_box();
-                (area.y, area.h, c.style.column_span && c.node.is_some())
+                (area.y, area.h, spanning && c.style.column_span)
             })
             .collect(),
     };
@@ -1355,15 +1349,8 @@ fn flow_columns(
     let mut at = 0;
     while at < spans.len() {
         if spans[at].2 {
-            let child = &mut b.children[at];
-            if let Some(node) = child.node {
-                let (area, style) = (child.margin_box(), Rc::clone(&child.style));
-                let content = BlockContent::Element(node);
-                let x = b.content.x;
-                *child = layout_block(ctx, Some(node), style, content, x, area.y, full, depth + 1);
-                translate(child, 0, bottom - area.y);
-                bottom += child.margin_box().h;
-            }
+            translate(&mut b.children[at], 0, bottom - spans[at].0);
+            bottom += spans[at].1;
             at += 1;
             continue;
         }
@@ -1928,6 +1915,12 @@ fn layout_fresh(
                     let s = definite(s, definite_height(&style, cb));
                     let s = open_margins(ctx, *id, s, width);
                     let s = fit_control(ctx, *id, s, room, *d);
+                    // A spanning child is laid out once, as wide as all the
+                    // columns; `flow_columns` only moves it.
+                    let room = match columns {
+                        Some(_) if s.column_span => width_of_all,
+                        _ => room,
+                    };
                     let mt = s.margin[0].resolve(width).unwrap_or(0);
                     let outside = style.margin_through
                         && cursor == cy
@@ -1993,7 +1986,7 @@ fn layout_fresh(
     };
     let auto_height = match columns {
         Some((count, column, gap)) if grid_root.is_none() && flex_root.is_none() => {
-            flow_columns(ctx, &mut lb, count, column + gap, width_of_all, depth)
+            flow_columns(&mut lb, count, column + gap, true)
         }
         _ => auto_height,
     };
