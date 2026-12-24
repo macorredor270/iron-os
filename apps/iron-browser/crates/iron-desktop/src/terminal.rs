@@ -65,6 +65,51 @@ pub enum Shape {
     Bar,
 }
 
+/// Input the program has not taken yet.
+#[derive(Default)]
+pub struct Outbox(VecDeque<u8>);
+
+impl Outbox {
+    /// Most bytes kept for a program that does not read.
+    pub const MAX: usize = 1 << 20;
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Queues `bytes` after what waits; all or nothing.
+    pub fn push(&mut self, bytes: &[u8]) -> bool {
+        let fits = bytes.len() <= Self::MAX - self.0.len();
+        if fits {
+            self.0.extend(bytes);
+        }
+        fits
+    }
+
+    /// Writes until done or `write` fails with `again`; any other error
+    /// drops the queue and comes back.
+    pub fn flush(
+        &mut self,
+        again: i64,
+        mut write: impl FnMut(&[u8]) -> Result<usize, i64>,
+    ) -> Result<(), i64> {
+        while !self.0.is_empty() {
+            match write(self.0.as_slices().0) {
+                Ok(0) => return Ok(()),
+                Ok(n) => drop(self.0.drain(..n.min(self.0.len()))),
+                Err(e) if e == again => return Ok(()),
+                Err(e) => {
+                    *self = Self::default();
+                    return Err(e);
+                }
+            }
+        }
+        // A large paste does not keep its memory.
+        *self = Self::default();
+        Ok(())
+    }
+}
+
 /// The cursor on screen: column, row and shape.
 pub type Caret = (usize, usize, Shape);
 
@@ -1178,6 +1223,33 @@ mod tests {
         }
         assert!(t.reply.len() <= MAX_REPLY);
         assert!(t.history.len() <= SCROLLBACK && t.history_bytes <= SCROLLBACK_BYTES);
+    }
+
+    #[test]
+    fn unsent_input_keeps_its_order() {
+        let mut q = Outbox::default();
+        let mut got = Vec::new();
+        let mut room = 3;
+        let mut write = |b: &[u8]| {
+            let n = b.len().min(room);
+            room -= n;
+            got.extend_from_slice(&b[..n]);
+            if n > 0 { Ok(n) } else { Err(11) }
+        };
+        assert!(q.push(b"paste"));
+        q.flush(11, &mut write).unwrap();
+        assert!(!q.is_empty() && q.push(b"key"));
+        q.flush(11, |b| {
+            got.extend_from_slice(b);
+            Ok(b.len())
+        })
+        .unwrap();
+        assert!(q.is_empty());
+        assert_eq!(got, b"pastekey");
+        assert!(!q.push(&alloc::vec![0; Outbox::MAX + 1]));
+        q.push(b"x");
+        assert_eq!(q.flush(11, |_| Err(5)), Err(5));
+        assert!(q.is_empty());
     }
 
     #[test]

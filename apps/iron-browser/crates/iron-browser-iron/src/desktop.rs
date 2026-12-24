@@ -15,6 +15,7 @@ use iron_browser_core::browser::{DirEntry, KeyDecoder, Loader};
 use iron_desktop::files::Request;
 use iron_desktop::keys::{Chords, SUPER};
 use iron_desktop::stats;
+use iron_desktop::terminal::Outbox;
 use iron_desktop::{Action, Desktop, Input};
 use iron_rt::sys;
 
@@ -43,6 +44,8 @@ struct Shell {
     pty: bool,
     /// Columns and rows the PTY was told.
     size: (u16, u16),
+    /// Input still to be written.
+    pending: Outbox,
 }
 
 impl Shell {
@@ -122,6 +125,7 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
         output: master,
         pty: true,
         size: (0, 0),
+        pending: Outbox::default(),
     })
 }
 
@@ -160,6 +164,9 @@ fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
     }
     close_fd(in_r);
     close_fd(out_w);
+    // A shell that does not read must not stop the desktop.
+    let flags = sys::fcntl(in_w, sys::F_GETFL, 0).unwrap_or(0);
+    let _ = sys::fcntl(in_w, sys::F_SETFL, flags | sys::O_NONBLOCK);
     let flags = sys::fcntl(out_r, sys::F_GETFL, 0).unwrap_or(0);
     let _ = sys::fcntl(out_r, sys::F_SETFL, flags | sys::O_NONBLOCK);
     Ok(Shell {
@@ -169,7 +176,27 @@ fn spawn_on_pipes(window: u32) -> Result<Shell, String> {
         output: out_r,
         pty: false,
         size: (0, 0),
+        pending: Outbox::default(),
     })
+}
+
+/// Queues input for a shell and writes what fits now.
+fn send(desktop: &mut Desktop, s: &mut Shell, bytes: &[u8]) {
+    if !s.pending.push(bytes) {
+        desktop.notify("La terminal no lee: entrada descartada");
+    }
+    flush(desktop, s);
+}
+
+fn flush(desktop: &mut Desktop, s: &mut Shell) {
+    let Some(fd) = s.input else {
+        return;
+    };
+    if let Err(e) = s.pending.flush(sys::EAGAIN, |b| sys::write(fd, b)) {
+        let what = sys::strerror(e);
+        crate::err(&format!("iron-desktop: terminal {}: {what}\n", s.window));
+        desktop.notify(&format!("No se pudo escribir en la terminal: {what}"));
+    }
 }
 
 /// Tells the PTY the size of its window; the kernel then sends SIGWINCH.
@@ -394,6 +421,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         if let Some(ms) = desktop.pending_ms() {
             wait = wait.min(ms);
         }
+        // The kernel reports a PTY writable even when it is full, so POLLOUT
+        // would spin: retry shortly, and only while something waits.
+        if shells.iter().any(|s| !s.pending.is_empty()) {
+            wait = wait.min(10);
+        }
         // Do not sleep while a folder is still being read.
         if !listings.is_empty() {
             wait = 0;
@@ -538,11 +570,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                     }
                 },
                 Action::Write(id, bytes) => {
-                    if let Some(s) = shells.iter().find(|s| s.window == id)
-                        && let Some(fd) = s.input
-                    {
+                    if let Some(s) = shells.iter_mut().find(|s| s.window == id) {
                         if s.pty {
-                            let _ = sys::write_all(fd, &bytes);
+                            send(&mut desktop, s, &bytes);
                         } else {
                             // Pipes have no line discipline: echo and map here.
                             if bytes.contains(&CTRL_C) {
@@ -553,21 +583,18 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                                 .map(|&b| if b == b'\r' { b'\n' } else { b })
                                 .collect();
                             desktop.terminal_output(id, &line);
-                            let _ = sys::write_all(fd, &line);
+                            send(&mut desktop, s, &line);
                         }
                     }
                 }
                 Action::Interrupt(id) => {
-                    if let Some(s) = shells.iter().find(|s| s.window == id) {
+                    if let Some(s) = shells.iter_mut().find(|s| s.window == id) {
                         // On a PTY the line discipline signals the
                         // foreground job, which may not be the shell.
-                        match s.input.filter(|_| s.pty) {
-                            Some(fd) => {
-                                let _ = sys::write_all(fd, &[CTRL_C]);
-                            }
-                            None => {
-                                let _ = sys::kill(s.pid, SIGINT);
-                            }
+                        if s.pty {
+                            send(&mut desktop, s, &[CTRL_C]);
+                        } else {
+                            let _ = sys::kill(s.pid, SIGINT);
                         }
                     }
                 }
@@ -616,6 +643,12 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                         desktop.notify(&format!("No se guardó la configuración: {e}"));
                     }
                 }
+            }
+        }
+        // What a full PTY left unsent; a hung-up shell takes no more.
+        for s in &mut shells {
+            if !ended.contains(&s.window) {
+                flush(&mut desktop, s);
             }
         }
         // Finished or closed shells: close their pipes and reap them.
