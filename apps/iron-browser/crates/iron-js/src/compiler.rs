@@ -1061,6 +1061,9 @@ impl Compiler {
             return Err(JsError::new("invalid for-in declaration", 0, 0));
         };
         self.declare_pattern_lets(pattern);
+        if declaration.kind == VarKind::Const {
+            self.declare_consts(&Stmt::Var(declaration.clone()));
+        }
         let value = self.temporary();
 
         self.loops.push(LoopContext {
@@ -1538,6 +1541,9 @@ impl Compiler {
                         self.declare_pattern_lets(&declarator.pattern);
                     }
                     self.destructure(&declarator.pattern, value)?;
+                    if declaration.kind == VarKind::Const {
+                        self.declare_consts(&Stmt::Var(declaration.clone()));
+                    }
                 }
             }
             ForInit::Expr(target) => self.assign_expression(target, value)?,

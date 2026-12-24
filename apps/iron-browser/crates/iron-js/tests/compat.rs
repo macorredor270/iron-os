@@ -338,3 +338,15 @@ fn empty_patterns_refuse_nullish() {
         r.join()";
     assert_eq!(text(&mut engine(), code), "TypeError,TypeError");
 }
+
+#[test]
+fn for_of_constants_cannot_be_assigned() {
+    let code = "var r = [];
+        for (var s of ['for (const k of [1]) k++', 'for (const k in {a: 1}) k = 2',
+            'for (const [a] of [[1]]) a = 2']) {
+            try { var v = eval(s); if (typeof v === 'function') v(); r.push('no') }
+            catch (e) { r.push(e.name) }
+        }
+        r.join()";
+    assert_eq!(text(&mut engine(), code), "TypeError,TypeError,TypeError");
+}
