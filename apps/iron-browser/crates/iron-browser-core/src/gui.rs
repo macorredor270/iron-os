@@ -19,6 +19,7 @@ use iron_paint::{Canvas, DisplayItem};
 use crate::View;
 use crate::browser::{Browser, HOME, Key, Loader, Tick, classify_input};
 use crate::chrome::{self, Bar, CHROME_HEIGHT, TABS_HEIGHT, Zones, chrome_items};
+use crate::motion::{MOTION_MS, Motions};
 use crate::tabs::{SharedPlaces, Shortcut, Tab};
 
 const WHEEL_STEP: i32 = 60;
@@ -154,6 +155,8 @@ pub struct Gui {
     styles: Option<iron_css::StyleMap>,
     /// Sizes of the boxes that `@container` asks for.
     containers: BTreeMap<usize, (i32, i32)>,
+    /// CSS animations and transitions of `layout`.
+    motions: Motions,
     /// Selected page text: start and end points in document coordinates.
     selection: Option<((i32, i32), (i32, i32))>,
     items: Vec<DisplayItem>,
@@ -237,6 +240,7 @@ impl Gui {
             viewed: None,
             styles: None,
             containers: BTreeMap::new(),
+            motions: Motions::default(),
             selection: None,
             items: Vec::new(),
             background: WHITE,
@@ -313,11 +317,11 @@ impl Gui {
             self.sync_view();
             return;
         }
-        if self
+        let turned = self
             .laid_out
             .as_ref()
-            .is_some_and(|(_, page, _)| *page != key.1)
-        {
+            .is_some_and(|(_, page, _)| *page != key.1);
+        if turned {
             self.scroll = 0;
         }
         let dom = self.browser.presented_graphical();
@@ -333,10 +337,11 @@ impl Gui {
                 .map(|(w, h)| (w as i32, h as i32))
         };
         let view = self.page_size();
+        let sheets = [author, own];
         let (styles, layout) = crate::lay_out(
             &dom,
             &ua,
-            &[author, own],
+            &sheets,
             view,
             &sizes,
             &browser.fonts(),
@@ -344,6 +349,8 @@ impl Gui {
             None,
         );
         self.background = iron_paint::canvas_background(&layout);
+        let old = self.layout.as_ref().filter(|_| !turned);
+        self.motions.keep(old, &layout, sheets.into());
         self.layout = Some(layout);
         self.styles = Some(styles);
         self.selection = None;
@@ -1284,6 +1291,21 @@ impl Gui {
             tick.redrawn |= core::mem::replace(&mut self.phase, phase) != phase;
             tick.next = sooner(tick.next, Some(FRAME_MS));
         }
+        if let Some(now) = loader.now_ms() {
+            self.relayout();
+            let seen = (self.scroll, self.scroll + self.view_height());
+            if let Some(layout) = &mut self.layout {
+                let (changed, running) = self.motions.frame(layout, self.view.as_ref(), seen, now);
+                if changed {
+                    self.viewed = None;
+                    self.sync_view();
+                    tick.redrawn = true;
+                }
+                if running {
+                    tick.next = sooner(tick.next, Some(MOTION_MS));
+                }
+            }
+        }
         if self.slide > 0 {
             if self.menu.is_none() || loader.now_ms().is_none() {
                 self.slide = 0;
@@ -2141,5 +2163,96 @@ mod tests {
                 .icon_of("https://a.test")
                 .is_some_and(Option::is_some)
         );
+    }
+    #[test]
+    fn a_page_is_drawn_before_its_scripts_run() {
+        struct Eager;
+        impl Loader for Eager {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(b"<p id=a>before</p><script>document.getElementById('a').textContent='after'</script>".to_vec())
+            }
+            fn fetch(
+                &mut self,
+                _: &str,
+                _: Option<&crate::browser::Post>,
+            ) -> Result<Fetched, String> {
+                Err(String::from("offline"))
+            }
+            fn progressive(&self) -> bool {
+                true
+            }
+        }
+        let mut gui = Gui::new(400, 300, "/p.html", &mut Eager);
+        let text = |gui: &Gui| {
+            let dom = gui.browser.dom();
+            dom.text_content(iron_dom::Document::ROOT)
+        };
+        assert!(text(&gui).contains("before"));
+        gui.tick(&mut Eager);
+        assert!(text(&gui).contains("before"));
+        gui.tick(&mut Eager);
+        assert!(text(&gui).contains("after"));
+    }
+
+    #[test]
+    fn animations_and_transitions_move_only_while_in_view() {
+        struct Clock(u64);
+        impl Loader for Clock {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(b"<style>@keyframes f{from{opacity:0}to{opacity:1}}\
+                    #a{animation:f 1s linear}#far{animation:f 1s infinite;margin-top:5000px}\
+                    </style><div id=a>in</div><div id=far>out</div>"
+                    .to_vec())
+            }
+            fn now_ms(&mut self) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+        let mut clock = Clock(0);
+        let mut gui = Gui::new(400, 300, "/p.html", &mut clock);
+        let opacity = |gui: &Gui| {
+            fn all(b: &LayoutBox, out: &mut Vec<u8>) {
+                if b.label.starts_with("<div#a") {
+                    out.push(b.style.opacity);
+                }
+                b.children.iter().for_each(|c| all(c, out));
+            }
+            let mut out = Vec::new();
+            all(
+                gui.layout.as_ref().unwrap().root.as_ref().unwrap(),
+                &mut out,
+            );
+            out[0]
+        };
+        assert_eq!(gui.tick(&mut clock).next, Some(MOTION_MS));
+        assert_eq!(opacity(&gui), 0);
+        clock.0 = 500;
+        assert!(gui.tick(&mut clock).redrawn);
+        assert!((100..160).contains(&opacity(&gui)));
+        // Done: only the one below the window is still running.
+        clock.0 = 1500;
+        assert_eq!(gui.tick(&mut clock).next, None);
+        assert_eq!(opacity(&gui), 255);
+    }
+
+    #[test]
+    fn a_box_nobody_sees_has_no_scrollbar() {
+        let page = "<style>div{height:20px;overflow:auto}p{height:200px}</style>\
+            <div><p></p></div><div style='opacity:0'><p></p></div>\
+            <section style='visibility:hidden'><div><p></p></div></section>";
+        let dom = iron_html::parse(page).unwrap();
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let author = iron_css::parse_stylesheet(&iron_css::collect_author_css(&dom));
+        let (_, layout) = crate::lay_out(
+            &dom,
+            &ua,
+            &[author],
+            (400, 300),
+            &|_| None,
+            &Default::default(),
+            &mut BTreeMap::new(),
+            None,
+        );
+        assert_eq!(scrollers::all(&layout, &Default::default()).len(), 1);
     }
 }

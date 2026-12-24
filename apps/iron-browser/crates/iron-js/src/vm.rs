@@ -19,13 +19,19 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::JsError;
-use crate::bytecode::{Chunk, Constant, LoopEnv, Op};
+use crate::bytecode::{Chunk, Constant, LoopEnv, Op, PREFIXES};
 use crate::math;
 use crate::units;
 use crate::value::{
     ALL, Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value,
     int32, loose_equals, strict_equals,
 };
+
+/// Sites whose global is known not to be a `let` or `const`.
+const NOT_LEXICAL: usize = 64;
+
+/// Steps a call costs.
+const CALL_COST: u64 = 8;
 
 /// Most finished frames kept for the next calls.
 const SPARE_FRAMES: usize = 32;
@@ -107,6 +113,8 @@ pub struct Frame {
     env: Rc<ScopeEnv>,
     ip: usize,
     stack: Vec<Value>,
+    /// The locals nothing captures, by slot number.
+    regs: Vec<Value>,
     handlers: Vec<Handler>,
     /// What the `finally` block about to start has to continue with.
     pending: Option<Completion>,
@@ -129,6 +137,7 @@ impl Frame {
             env,
             ip: 0,
             stack: Vec::new(),
+            regs: Vec::new(),
             handlers: Vec::new(),
             pending: None,
             completions: Vec::new(),
@@ -144,6 +153,27 @@ impl Frame {
 
     fn pop(&mut self) -> Value {
         self.stack.pop().unwrap_or(Value::Undefined)
+    }
+
+    fn reg(&self, slot: u16) -> &Value {
+        self.regs.get(slot as usize).unwrap_or(&Value::Undefined)
+    }
+
+    fn set_reg(&mut self, slot: u16, value: Value) {
+        if let Some(register) = self.regs.get_mut(slot as usize) {
+            *register = value;
+        }
+    }
+
+    /// Writes the result of an operator over the number on top, in place when
+    /// it is one too, which skips the drop.
+    #[inline(always)]
+    fn replace_number(&mut self, value: Value) {
+        match (self.stack.last_mut(), value) {
+            (Some(Value::Number(top)), Value::Number(number)) => *top = number,
+            (Some(top), value) => *top = value,
+            (None, _) => {}
+        }
     }
 
     fn top(&self) -> Value {
@@ -226,7 +256,7 @@ impl Frame {
     }
 
     fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
-        self.stack.iter().for_each(&mut *values);
+        self.stack.iter().chain(&self.regs).for_each(&mut *values);
         envs.push(self.env.clone());
         envs.extend(self.handlers.iter().map(|handler| handler.env.clone()));
         for completion in self.completions.iter().flatten().chain(&self.pending) {
@@ -327,6 +357,9 @@ pub struct Engine {
     pub(crate) heap: Heap,
     /// `let`, `const` and classes at the top level of scripts.
     lexicals: BTreeMap<String, Value>,
+    /// Names of global reads that no lexical hides, by the address of their
+    /// text; emptied whenever a lexical is declared.
+    not_lexical: [Option<Text>; NOT_LEXICAL],
     /// Every other global is a property of this object.
     global_object: ObjId,
     /// `this` at the top level of a script and in sloppy functions.
@@ -396,6 +429,8 @@ pub struct Engine {
     last_caught: Option<Value>,
     /// See [`Engine::chars_of`].
     last_text: Option<(Text, Rc<[char]>)>,
+    /// Compiled patterns by source and flags: a literal in a loop is compiled once.
+    regexes: BTreeMap<(String, String), Rc<crate::regex::Regex>>,
 }
 
 impl Engine {
@@ -405,6 +440,7 @@ impl Engine {
         let mut engine = Engine {
             heap,
             lexicals: BTreeMap::new(),
+            not_lexical: [const { None }; NOT_LEXICAL],
             global_object,
             global_this: Value::Object(global_object),
             limits,
@@ -438,6 +474,7 @@ impl Engine {
             missing: VecDeque::new(),
             last_caught: None,
             last_text: None,
+            regexes: BTreeMap::new(),
         };
         engine.set_global_value("globalThis", Value::Object(global_object));
         install_core(&mut engine);
@@ -722,7 +759,9 @@ impl Engine {
     /// An indirect `eval`: global scope, inside the running script, so no
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
-        self.run_global(source)
+        let program = crate::parser::parse(source)?;
+        let chunk = crate::compiler::Compiler::compile_eval(&program, None, false, false)?;
+        self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
     }
 
@@ -730,12 +769,38 @@ impl Engine {
     // shortcut: its own top-level declarations become globals.
     pub(crate) fn eval_in(&mut self, source: &str, scope: Value) -> Result<Value, JsError> {
         const SCOPE: &str = "$iron_scope";
-        let program = crate::parser::parse_eval(source)?;
-        let binds_arguments = matches!(&scope, Value::Object(id)
-            if self.heap.attributes(*id, "@arguments").is_some());
-        let chunk = crate::compiler::Compiler::compile_eval(&program, SCOPE, binds_arguments)?;
+        let has = |name: &str| match &scope {
+            Value::Object(id) => self.heap.attributes(*id, name).is_some(),
+            _ => false,
+        };
+        // The `this` getter was made by the code around: its environment is
+        // where `super` starts from.
+        let around = match &scope {
+            Value::Object(id) => match self.heap.getter(*id, "this") {
+                Some(Value::Object(getter)) => match self.heap.get(getter) {
+                    Some(Object::Function { env, .. }) => env.clone(),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let context = crate::parser::EvalContext {
+            new_target: has("new.target"),
+            super_property: around.as_ref().is_some_and(|env| home_env(env).is_ok()),
+            super_call: has("@super"),
+            field: has("@field"),
+        };
+        let program = crate::parser::parse_eval(source, context)?;
+        let chunk = crate::compiler::Compiler::compile_eval(
+            &program,
+            Some(SCOPE),
+            has("@strict"),
+            has("@arguments"),
+        )?;
         self.set_global_value(SCOPE, scope);
-        self.run_chunk(chunk)
+        let env = ScopeEnv::new(0, chunk.n_locals, around, &chunk.let_slots);
+        self.run_in(chunk, env)
             .map_err(|unwind| self.js_error(unwind))
     }
 
@@ -785,6 +850,10 @@ impl Engine {
 
     fn run_chunk(&mut self, chunk: Chunk) -> Result<Value, Unwind> {
         let env = ScopeEnv::new(0, chunk.n_locals, None, &chunk.let_slots);
+        self.run_in(chunk, env)
+    }
+
+    fn run_in(&mut self, chunk: Chunk, env: Rc<ScopeEnv>) -> Result<Value, Unwind> {
         env.set(0, self.global_this.clone());
         match self.run(&mut Frame::new(Rc::new(chunk), env, false))? {
             Exit::Return(value) => Ok(value),
@@ -1123,10 +1192,50 @@ impl Engine {
         Ok(())
     }
 
+    /// Spends the cost of a stretch of code at once: a loop going round, or a
+    /// function being entered. Straight-line code is bounded by its length.
+    fn charge(&mut self, cost: u64) -> Result<(), Unwind> {
+        self.steps = self.steps.saturating_add(cost);
+        if self.steps > self.limits.max_steps {
+            return Err(broken("execution step limit exceeded"));
+        }
+        Ok(())
+    }
+
+    /// Takes a jump; going backwards costs what will run again.
+    fn jump(&mut self, frame: &mut Frame, offset: i32) -> Result<(), Unwind> {
+        if offset < 0 {
+            self.charge(u64::from(offset.unsigned_abs()))?;
+        }
+        frame.ip = jump_target(frame.ip, offset)?;
+        Ok(())
+    }
+
     fn check_memory(&self) -> Result<(), Unwind> {
         if self.heap.live_len() > self.limits.max_memory {
             return Err(broken("memory limit exceeded"));
         }
+        Ok(())
+    }
+
+    /// Delivers the result of a fused operator: a comparison that a branch is
+    /// waiting for takes it without going through the stack.
+    #[inline(always)]
+    fn fused(&mut self, chunk: &Chunk, frame: &mut Frame, value: Value) -> Result<(), Unwind> {
+        if let Value::Bool(truth) = value
+            && let Some(&Op::JumpIfFalse(offset)) = chunk.code.get(frame.ip)
+        {
+            if truth && matches!(chunk.code.get(frame.ip + 1), Some(Op::Pop)) {
+                frame.ip += 2;
+                return Ok(());
+            }
+            if !truth {
+                frame.ip += 1;
+                frame.push(value);
+                return self.jump(frame, offset);
+            }
+        }
+        frame.push(value);
         Ok(())
     }
 
@@ -1198,7 +1307,6 @@ impl Engine {
     fn dispatch(&mut self, frame: &mut Frame) -> Result<Exit, Unwind> {
         let chunk = frame.chunk.clone();
         loop {
-            self.count()?;
             let Some(op) = chunk.code.get(frame.ip).copied() else {
                 return Err(broken("execution ran past the end of the code"));
             };
@@ -1236,6 +1344,75 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::SetLocal(slot) => frame.env.set(slot, frame.top()),
+                Op::GetReg(slot) => {
+                    let value = frame.reg(slot).clone();
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
+                Op::SetReg(slot) => frame.set_reg(slot, frame.top()),
+                Op::PopReg(slot) => {
+                    let value = frame.pop();
+                    frame.set_reg(slot, value);
+                    frame.ip += 1;
+                }
+                Op::Bump(slot, step, skip) => {
+                    if let Some(Value::Number(number)) = frame.regs.get_mut(slot as usize) {
+                        *number += f64::from(step);
+                        frame.ip += skip as usize;
+                    } else {
+                        let value = frame.reg(slot).clone();
+                        self.check_tdz(&chunk, frame.ip, &value)?;
+                        frame.push(value);
+                    }
+                }
+                Op::RegConst(slot, index) => {
+                    if let Value::Number(a) = *frame.reg(slot)
+                        && let Some(&Constant::Number(b)) = chunk.constants.get(index as usize)
+                        && let Some(value) = number_op(chunk.code.get(frame.ip + 1), a, b)
+                    {
+                        frame.ip += 2;
+                        self.fused(&chunk, frame, value)?;
+                    } else {
+                        let value = frame.reg(slot).clone();
+                        self.check_tdz(&chunk, frame.ip, &value)?;
+                        frame.push(value);
+                    }
+                }
+                Op::RegOperand(slot) => {
+                    if let Value::Number(b) = *frame.reg(slot)
+                        && let Some(&Value::Number(a)) = frame.stack.last()
+                        && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
+                    {
+                        frame.ip += 1;
+                        frame.replace_number(value);
+                    } else {
+                        let value = frame.reg(slot).clone();
+                        self.check_tdz(&chunk, frame.ip, &value)?;
+                        frame.push(value);
+                    }
+                }
+                Op::ConstOperand(index) => {
+                    let Some(&Constant::Number(b)) = chunk.constants.get(index as usize) else {
+                        return Err(broken("invalid constant"));
+                    };
+                    if let Some(&Value::Number(a)) = frame.stack.last()
+                        && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
+                    {
+                        frame.ip += 1;
+                        frame.replace_number(value);
+                    } else {
+                        frame.push(Value::Number(b));
+                    }
+                }
+                Op::RegReg(first, second) => {
+                    let value = frame.reg(first).clone();
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                    frame.ip += 1;
+                    let value = frame.reg(second).clone();
+                    self.check_tdz(&chunk, frame.ip, &value)?;
+                    frame.push(value);
+                }
                 Op::SetOuter(hops, slot) => {
                     if let Some(env) = outer_env(&frame.env, hops) {
                         env.set(slot, frame.top());
@@ -1249,9 +1426,16 @@ impl Engine {
                 Op::ConstAssign => return Err(type_error("Assignment to constant variable.")),
                 Op::GetGlobal(index) => {
                     let name = text(&chunk, index)?;
-                    let Some(value) = self.global(&name)? else {
-                        self.push_missing(None, name.clone());
-                        return Err(reference_error(&alloc::format!("{name} is not defined")));
+                    let value = match self.cached_global(&name) {
+                        Some(value) => value,
+                        None => {
+                            let Some(value) = self.global(&name)? else {
+                                self.push_missing(None, name.clone());
+                                let message = alloc::format!("{name} is not defined");
+                                return Err(reference_error(&message));
+                            };
+                            value
+                        }
                     };
                     self.last_global = Some(name);
                     self.last_prop = None;
@@ -1264,13 +1448,16 @@ impl Engine {
                 }
                 Op::SetGlobal(index) => {
                     let name = text(&chunk, index)?;
-                    if self.lexicals.get(&*name) == Some(&Value::Tdz) {
-                        return Err(uninitialised(&name));
+                    let value = frame.top();
+                    match self.lexicals.get(&*name) {
+                        Some(Value::Tdz) => return Err(uninitialised(&name)),
+                        None if self.heap.fast_set(self.global_object, &name, &value) => {}
+                        _ => self.set_global(&name, value)?,
                     }
-                    self.set_global(&name, frame.top())?;
                 }
                 Op::DefineGlobal(index) => self.set_global(&text(&chunk, index)?, frame.top())?,
                 Op::GlobalTdz(index) => {
+                    self.not_lexical.fill(None);
                     self.lexicals
                         .entry(String::from(&*text(&chunk, index)?))
                         .or_insert(Value::Tdz);
@@ -1305,6 +1492,15 @@ impl Engine {
                 }
 
                 // ------------------------------------------------ properties
+                Op::ConstProp(index) => {
+                    let Some(Constant::Str(name)) = chunk.constants.get(index as usize) else {
+                        return Err(broken("invalid constant"));
+                    };
+                    let object = frame.pop();
+                    let value = self.member(&object, &Value::Str(name.clone()))?;
+                    frame.push(value);
+                    frame.ip += 1;
+                }
                 Op::GetProp => {
                     let (key, object) = (frame.pop(), frame.pop());
                     let value = self.member(&object, &key)?;
@@ -1386,6 +1582,7 @@ impl Engine {
                     self.copy_properties(object, &source)?;
                 }
                 Op::NameFunction(prefix) => {
+                    let prefix = PREFIXES.get(prefix as usize).copied().unwrap_or("");
                     let (function, key) = (frame.pop(), frame.pop());
                     let key = self.to_primitive(&key, Hint::Text)?;
                     let symbol = match &key {
@@ -1478,14 +1675,14 @@ impl Engine {
                     frame.push(Value::Object(id));
                 }
                 Op::Call(count) => {
-                    let args = frame.take(count as usize);
+                    let args = self.arguments_from(frame, count);
                     let callee = frame.pop();
                     if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
                         return Ok(call);
                     }
                 }
                 Op::CallMethod(count) => {
-                    let args = frame.take(count as usize);
+                    let args = self.arguments_from(frame, count);
                     let (callee, this) = (frame.pop(), frame.pop());
                     if let Some(call) = self.enter(frame, callee, this, args)? {
                         return Ok(call);
@@ -1567,20 +1764,20 @@ impl Engine {
                 }
 
                 // -------------------------------------------------- jumps
-                Op::Jump(offset) => frame.ip = jump_target(frame.ip, offset)?,
+                Op::Jump(offset) => self.jump(frame, offset)?,
                 Op::JumpIfFalse(offset) => {
                     if !frame.stack.last().is_some_and(Value::truthy) {
-                        frame.ip = jump_target(frame.ip, offset)?;
+                        self.jump(frame, offset)?;
                     }
                 }
                 Op::JumpIfTrue(offset) => {
                     if frame.stack.last().is_some_and(Value::truthy) {
-                        frame.ip = jump_target(frame.ip, offset)?;
+                        self.jump(frame, offset)?;
                     }
                 }
                 Op::JumpIfNullish(offset) => {
                     if frame.stack.last().is_none_or(Value::is_nullish) {
-                        frame.ip = jump_target(frame.ip, offset)?;
+                        self.jump(frame, offset)?;
                     }
                 }
                 Op::Throw => return Err(Unwind::Throw(frame.pop())),
@@ -1707,6 +1904,11 @@ impl Engine {
                 | Op::Shl
                 | Op::Shr
                 | Op::UShr => {
+                    if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..] {
+                        frame.stack.pop();
+                        frame.replace_number(Value::Number(arithmetic(op, a, b)));
+                        continue;
+                    }
                     let (right, left) = (frame.pop(), frame.pop());
                     if let Value::Str(old) = &left
                         && op == Op::Add
@@ -1717,6 +1919,13 @@ impl Engine {
                     frame.push(value);
                 }
                 Op::Lt | Op::Gt | Op::Le | Op::Ge => {
+                    if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..]
+                        && let Some(value) = number_op(Some(&op), a, b)
+                    {
+                        frame.stack.truncate(frame.stack.len() - 2);
+                        self.fused(&chunk, frame, value)?;
+                        continue;
+                    }
                     let (right, left) = (frame.pop(), frame.pop());
                     let value = self.compare(op, left, right)?;
                     frame.push(Value::Bool(value));
@@ -1831,6 +2040,22 @@ impl Engine {
 
     // --------------------------------------------------------------- globals
 
+    /// A data property of the global object that no `let` or `const` hides,
+    /// found through the property cache.
+    fn cached_global(&mut self, name: &Text) -> Option<Value> {
+        if !self.lexicals.is_empty() {
+            let at = (name.as_ptr() as usize >> 4) % NOT_LEXICAL;
+            let known = self.not_lexical[at].as_ref();
+            if !known.is_some_and(|known| Text::ptr_eq(known, name)) {
+                if self.lexicals.contains_key(&**name) {
+                    return None;
+                }
+                self.not_lexical[at] = Some(name.clone());
+            }
+        }
+        self.heap.fast_get(self.global_object, name)
+    }
+
     /// The value of a global; `None` when nothing declares it.
     fn global(&mut self, name: &str) -> Result<Option<Value>, Unwind> {
         match self.lexicals.get(name) {
@@ -1944,10 +2169,7 @@ impl Engine {
             }
             Value::Str(text) => {
                 if key == "length" {
-                    let count = match &self.last_text {
-                        Some((last, chars)) if Text::ptr_eq(last, text) => chars.len(),
-                        _ => units::count(text),
-                    };
+                    let count = text.units_len();
                     return Ok(Value::Number(count as f64));
                 }
                 if let Some(index) = crate::value::array_index(key) {
@@ -1971,18 +2193,19 @@ impl Engine {
         {
             return chars.clone();
         }
-        let chars: Rc<[char]> = units::units(text).collect();
+        let chars: Rc<[char]> = if text.is_ascii() {
+            text.bytes().map(char::from).collect()
+        } else {
+            units::units(text).collect()
+        };
         if text.len() > 64 {
             self.last_text = Some((text.clone(), chars.clone()));
         }
         chars
     }
 
-    pub(crate) fn char_at(&mut self, text: &Text, index: usize) -> Option<char> {
-        if text.len() <= 64 {
-            return units::units(text).nth(index);
-        }
-        self.chars_of(text).get(index).copied()
+    pub(crate) fn char_at(&self, text: &Text, index: usize) -> Option<char> {
+        text.unit_at(index)
     }
 
     /// Reads `key` from `id` and its prototypes; getters see `receiver`.
@@ -2190,6 +2413,21 @@ impl Engine {
 
     // ----------------------------------------------------------------- calls
 
+    /// The arguments on top of the stack, in a vector an earlier call left.
+    fn arguments_from(&mut self, frame: &mut Frame, count: u8) -> Vec<Value> {
+        let mut args = self.stacks.pop().unwrap_or_default();
+        let at = frame.stack.len().saturating_sub(count as usize);
+        args.extend(frame.stack.drain(at..));
+        args
+    }
+
+    fn recycle(&mut self, mut vector: Vec<Value>) {
+        if self.stacks.len() < SPARE_FRAMES && vector.capacity() <= 16 {
+            vector.clear();
+            self.stacks.push(vector);
+        }
+    }
+
     /// Calls from the running frame: what it returns is a frame to run first.
     fn enter(
         &mut self,
@@ -2231,6 +2469,7 @@ impl Engine {
         {
             env.release();
             frame.stack.clear();
+            frame.regs.clear();
             frame.handlers.clear();
             frame.completions.clear();
             frame.pending = None;
@@ -2348,7 +2587,9 @@ impl Engine {
                 _ => return Err(self.not_callable(&callee, "a function")),
             };
             let this = if stateful { Value::Object(id) } else { this };
-            return self.native(function, this, &args, None).map(Called::Done);
+            let result = self.native(function, this, &args, None).map(Called::Done);
+            self.recycle(args);
+            return result;
         }
     }
 
@@ -2382,6 +2623,7 @@ impl Engine {
         };
         let (proto, parent, home) = (proto.clone(), env.clone(), *home);
         let chunk = proto.chunk.clone();
+        self.charge(CALL_COST)?;
         let mut spare = self.spare.pop();
         if let Some(frame) = &mut spare {
             match Rc::get_mut(&mut frame.env) {
@@ -2428,12 +2670,22 @@ impl Engine {
             let extra = self.heap.alloc_array(extra);
             env.set(slot + rest, Value::Object(extra));
         }
-        for value in args.into_iter().take(chunk.n_params as usize) {
+        for value in args.drain(..).take(chunk.n_params as usize) {
             env.set(slot, value);
             slot += 1;
         }
+        self.recycle(args);
         if let Some(itself) = proto.itself {
             env.set(itself, Value::Object(id));
+        }
+        if !chunk.registers.is_empty() {
+            frame.regs.resize(chunk.n_locals as usize, Value::Undefined);
+            let mut values = frame.env.values.borrow_mut();
+            for &slot in &chunk.registers {
+                if let Some(value) = values.get_mut(slot as usize) {
+                    core::mem::swap(value, &mut frame.regs[slot as usize]);
+                }
+            }
         }
         if frame.stack.capacity() == 0 {
             frame.stack = self.stacks.pop().unwrap_or_default();
@@ -3300,7 +3552,7 @@ impl Engine {
 
     /// `s += x`: empties `s`, which is about to be overwritten, so that its
     /// text has one owner left. Only when nothing can throw before the store.
-    fn release_target(&mut self, frame: &Frame, old: &Text, right: &Value) {
+    fn release_target(&mut self, frame: &mut Frame, old: &Text, right: &Value) {
         if !matches!(right, Value::Str(_) | Value::Number(_) | Value::Bool(_)) {
             return;
         }
@@ -3308,6 +3560,9 @@ impl Engine {
         match frame.chunk.code.get(frame.ip) {
             Some(&Op::SetLocal(slot)) if holds(&frame.env.get(slot)) => {
                 frame.env.set(slot, Value::Undefined);
+            }
+            Some(&(Op::SetReg(slot) | Op::PopReg(slot))) if holds(frame.reg(slot)) => {
+                frame.set_reg(slot, Value::Undefined);
             }
             Some(&Op::SetOuter(hops, slot)) => {
                 if let Some(env) = outer_env(&frame.env, hops)
@@ -3472,13 +3727,32 @@ impl Engine {
 
     /// Compiles a regular expression, reporting the usual `SyntaxError`.
     pub fn make_regex(&mut self, pattern: &str, flags: &str) -> Result<Value, JsError> {
-        let regex = crate::regex::Regex::new(pattern, flags)
-            .map_err(|message| JsError::new(message, 0, 0))?;
+        let regex = self.compiled_regex(pattern, flags)?;
         let id = self.heap.alloc(Object::RegExp {
-            regex: Rc::new(regex),
+            regex,
             last_index: 0,
         });
         Ok(Value::Object(id))
+    }
+
+    pub(crate) fn compiled_regex(
+        &mut self,
+        pattern: &str,
+        flags: &str,
+    ) -> Result<Rc<crate::regex::Regex>, JsError> {
+        let key = (String::from(pattern), String::from(flags));
+        if let Some(known) = self.regexes.get(&key) {
+            return Ok(known.clone());
+        }
+        let regex = crate::regex::Regex::new(pattern, flags)
+            .map_err(|message| JsError::new(message, 0, 0))?;
+        // shortcut: forgets everything when full; an LRU if a page needs more.
+        if self.regexes.len() >= 64 {
+            self.regexes.clear();
+        }
+        let regex = Rc::new(regex);
+        self.regexes.insert(key, regex.clone());
+        Ok(regex)
     }
 
     // ---------------------------------------------------------------- errors
@@ -3782,6 +4056,34 @@ fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
         .ok_or_else(|| broken("jump before the start of the code"))
 }
 
+/// What the binary operator `op` makes of two numbers.
+#[inline(always)]
+fn number_op(op: Option<&Op>, a: f64, b: f64) -> Option<Value> {
+    let op = *op?;
+    Some(match op {
+        Op::Lt => Value::Bool(a < b),
+        Op::Gt => Value::Bool(a > b),
+        Op::Le => Value::Bool(a <= b),
+        Op::Ge => Value::Bool(a >= b),
+        Op::StrictEq | Op::Eq => Value::Bool(a == b),
+        Op::StrictNe | Op::Ne => Value::Bool(a != b),
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Mod
+        | Op::Pow
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::UShr => Value::Number(arithmetic(op, a, b)),
+        _ => return None,
+    })
+}
+
+#[inline(always)]
 fn arithmetic(op: Op, a: f64, b: f64) -> f64 {
     let shift = || int32(b) as u32 & 31;
     match op {

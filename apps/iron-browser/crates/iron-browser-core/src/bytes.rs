@@ -25,6 +25,14 @@ pub(crate) fn bytes(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Val
         Some(Value::Number(n)) => *n as usize,
         _ => 0,
     };
+    if operation == "deflate" {
+        return Ok(Value::str(
+            &compress(&algorithm, &a)
+                .into_iter()
+                .map(char::from)
+                .collect::<String>(),
+        ));
+    }
     let out = match algorithm.as_str() {
         "SHA-1" if operation == "digest" => Some(iron_net::websocket::sha1(&a).to_vec()),
         "SHA-256" => hashed::<Sha256>(&operation, &a, &b, &c, n),
@@ -42,6 +50,101 @@ pub(crate) fn bytes(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Val
     Ok(out.map_or(Value::Null, |out| {
         Value::str(&out.into_iter().map(char::from).collect::<String>())
     }))
+}
+
+/// RFC 1951 to 1952: one block with the fixed code, matches found through the
+/// last place each three bytes were seen.
+fn compress(format: &str, data: &[u8]) -> Vec<u8> {
+    struct Bits(Vec<u8>, u32, u32);
+    impl Bits {
+        /// Lowest bit first.
+        fn put(&mut self, value: u32, count: u32) {
+            self.1 |= value << self.2;
+            self.2 += count;
+            while self.2 >= 8 {
+                self.0.push(self.1 as u8);
+                self.1 >>= 8;
+                self.2 -= 8;
+            }
+        }
+        /// Huffman codes go highest bit first.
+        fn code(&mut self, code: u32, count: u32) {
+            self.put(code.reverse_bits() >> (32 - count), count);
+        }
+        /// A literal, the end or a length, in the fixed code.
+        fn symbol(&mut self, s: u32) {
+            match s {
+                0..=143 => self.code(0x30 + s, 8),
+                144..=255 => self.code(0x190 + s - 144, 9),
+                256..=279 => self.code(s - 256, 7),
+                _ => self.code(0xc0 + s - 280, 8),
+            }
+        }
+        /// A length or distance: its group, then the rest of the bits.
+        fn group(value: u32, per: u32) -> (u32, u32, u32) {
+            if value < per * 2 {
+                return (value, 0, 0);
+            }
+            let extra = value.ilog2() - per.ilog2();
+            let group = per * extra + (value >> extra);
+            (group, value & ((1 << extra) - 1), extra)
+        }
+    }
+    let mut out = Bits(Vec::new(), 0, 0);
+    match format {
+        "gzip" => out.0.extend([31, 139, 8, 0, 0, 0, 0, 0, 0, 255]),
+        "deflate" => out.0.extend([0x78, 0x9c]),
+        _ => {}
+    }
+    // The last block, fixed code.
+    out.put(3, 3);
+    let mut seen = alloc::vec![usize::MAX; 1 << 15];
+    let mut at = 0;
+    while at < data.len() {
+        let mut length = 0;
+        let mut distance = 0;
+        if at + 3 <= data.len() {
+            let key = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], 0]);
+            let slot = (key.wrapping_mul(2_654_435_761) >> 17) as usize;
+            let last = core::mem::replace(&mut seen[slot], at);
+            if last < at && at - last <= 32768 {
+                let most = (data.len() - at).min(258);
+                length = (0..most)
+                    .take_while(|&i| data[last + i] == data[at + i])
+                    .count();
+                distance = at - last;
+            }
+        }
+        if length < 3 {
+            out.symbol(u32::from(data[at]));
+            at += 1;
+            continue;
+        }
+        if length == 258 {
+            out.symbol(285);
+        } else {
+            let (group, rest, extra) = Bits::group(length as u32 - 3, 4);
+            out.symbol(257 + group);
+            out.put(rest, extra);
+        }
+        let (group, rest, extra) = Bits::group(distance as u32 - 1, 2);
+        out.code(group, 5);
+        out.put(rest, extra);
+        at += length;
+    }
+    out.symbol(256);
+    out.put(0, 7);
+    match format {
+        "gzip" => {
+            out.0.extend(iron_font::inflate::crc32(data).to_le_bytes());
+            out.0.extend((data.len() as u32).to_le_bytes());
+        }
+        "deflate" => out
+            .0
+            .extend(iron_font::inflate::adler32(data).to_be_bytes()),
+        _ => {}
+    }
+    out.0
 }
 
 fn hashed<H: Hash>(operation: &str, a: &[u8], b: &[u8], c: &[u8], n: usize) -> Option<Vec<u8>> {
@@ -124,6 +227,7 @@ fn ctr(key: &[u8], counter: &[u8], data: &[u8], bits: usize) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iron_image::inflate::{inflate_gzip, inflate_raw, inflate_zlib};
     use iron_net::{hex, unhex};
 
     #[test]
@@ -145,5 +249,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hex(&out), "874d6191b620e3261bef6864990db6ce");
+    }
+
+    #[test]
+    fn what_is_compressed_unpacks_to_itself() {
+        let mut data: Vec<u8> = (0..70_000u32).map(|i| (i * i % 251) as u8).collect();
+        data.extend([7; 1000]);
+        for input in [&data[..], b"", b"a", b"abcabcabcabc"] {
+            assert_eq!(
+                inflate_gzip(&compress("gzip", input), 1 << 20).unwrap(),
+                input
+            );
+            assert_eq!(
+                inflate_zlib(&compress("deflate", input), 1 << 20).unwrap(),
+                input
+            );
+            let raw = inflate_raw(&compress("deflate-raw", input), 1 << 20).unwrap();
+            assert_eq!(raw.0, input);
+        }
+        assert!(compress("gzip", &data).len() < data.len() / 2);
     }
 }

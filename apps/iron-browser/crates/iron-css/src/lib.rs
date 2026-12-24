@@ -21,7 +21,7 @@ mod cascade;
 mod color;
 mod counters;
 mod effects;
-pub use effects::{Blend, ClipPath, Effects, Filter};
+pub use effects::{Blend, ClipPath, Effects, Filter, parse_filters};
 mod grid;
 mod hints;
 mod links;

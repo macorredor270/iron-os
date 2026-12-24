@@ -9,8 +9,15 @@ use crate::units::Text;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
+
+/// What [`Op::NameFunction`] puts before a name.
+pub const PREFIXES: [&str; 3] = ["", "get ", "set "];
+
+// Every instruction is copied to be run.
+const _: () = assert!(core::mem::size_of::<Op>() <= 8);
 
 /// One instruction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,6 +44,9 @@ pub enum Op {
     /// Local slot of the running frame.
     GetLocal(u16),
     SetLocal(u16),
+    /// A local nothing captures: it lives in the frame, not in an environment.
+    GetReg(u16),
+    SetReg(u16),
     /// `GetOuter(hops, slot)`: variable of an enclosing function, `hops` frames
     /// up and `slot` inside that environment.
     GetOuter(u16, u16),
@@ -128,10 +138,29 @@ pub enum Op {
     /// `[object, key, function] -> [object]`: a method, enumerable in object
     /// literals and not in classes.
     DefineMethod(bool),
-    /// Name the function on top after the computed key below it, with a prefix.
-    NameFunction(&'static str),
+    /// Name the function on top after the computed key below it, with a prefix
+    /// from [`PREFIXES`] (an index, so that an instruction stays small).
+    NameFunction(u8),
     /// `[iterable] -> [array]`: at most `n` items, for `[a, b] = …`.
     IterTake(u16),
+    // ---- fused sequences, see `Chunk::fuse`. Each replaces only the first
+    // instruction of its sequence and leaves the rest in place, so jumps into
+    // it still work and a value that is not a number takes the plain path.
+    /// `GetReg, Const(number), <operator>`
+    RegConst(u16, u32),
+    /// `GetReg, GetReg`
+    RegReg(u16, u16),
+    /// `GetReg, <operator>`: the register is the right operand.
+    RegOperand(u16),
+    /// `Const(number), <operator>`
+    ConstOperand(u32),
+    /// `Const(string), GetProp`
+    ConstProp(u32),
+    /// `SetReg, Pop`
+    PopReg(u16),
+    /// `x++` or `--x` as a statement: the register, the step and how many
+    /// instructions of the sequence to skip.
+    Bump(u16, i8, u8),
     /// Ends the iterator of a loop left early: `hops` environments up.
     IterClose(u16, u16),
     /// Read a global, `undefined` when there is none (`typeof x`).
@@ -212,6 +241,43 @@ pub enum Op {
     Instanceof,
 }
 
+impl Op {
+    /// A binary operator with a fast path for two numbers.
+    fn takes_numbers(self) -> bool {
+        matches!(
+            self,
+            Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Mod
+                | Op::Pow
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::UShr
+                | Op::Lt
+                | Op::Gt
+                | Op::Le
+                | Op::Ge
+                | Op::StrictEq
+                | Op::StrictNe
+                | Op::Eq
+                | Op::Ne
+        )
+    }
+
+    fn step(self) -> i8 {
+        match self {
+            Op::Inc => 1,
+            Op::Dec => -1,
+            _ => 0,
+        }
+    }
+}
+
 /// A constant of a chunk.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Constant {
@@ -273,6 +339,8 @@ pub struct Chunk {
     pub at: usize,
     /// Slots that hold `let`/`const` bindings, which start in the TDZ.
     pub let_slots: Vec<u16>,
+    /// Slots that move to the frame's registers, as nothing captures them.
+    pub registers: Vec<u16>,
     /// Where each string constant is.
     strings: BTreeMap<String, u32>,
     /// Where each number constant is, by its bits: `-0` is not `0`.
@@ -290,6 +358,127 @@ impl Chunk {
     pub fn push(&mut self, op: Op) -> usize {
         self.code.push(op);
         self.code.len() - 1
+    }
+
+    /// Turns the locals of a function that only its own code reads into
+    /// registers. The first three slots stay where they are, and so does whatever a nested
+    /// function, a loop environment or an iterator instruction names.
+    pub fn allocate_registers(&mut self) {
+        let mut captured = vec![false; self.n_locals as usize];
+        let mut keep = |slot: u16| {
+            if let Some(flag) = captured.get_mut(slot as usize) {
+                *flag = true;
+            }
+        };
+        // `this` and `new.target`, which `super` reads from the environment.
+        (0..3).for_each(&mut keep);
+        for spec in &self.loop_envs {
+            (spec.start..spec.end).for_each(&mut keep);
+            for (new, old) in &spec.copy {
+                keep(*new);
+                keep(*old);
+            }
+        }
+        for op in &self.code {
+            match *op {
+                Op::GetOuter(_, slot)
+                | Op::SetOuter(_, slot)
+                | Op::IterClose(_, slot)
+                | Op::IterNext(slot, _)
+                | Op::ForInNext(slot, _) => keep(slot),
+                _ => {}
+            }
+        }
+        self.named_from_inside(1, &mut keep);
+        self.registers = (0..self.n_locals)
+            .filter(|slot| !captured[*slot as usize])
+            .collect();
+        for op in &mut self.code {
+            match *op {
+                Op::GetLocal(slot) if captured.get(slot as usize) == Some(&false) => {
+                    *op = Op::GetReg(slot);
+                }
+                Op::SetLocal(slot) if captured.get(slot as usize) == Some(&false) => {
+                    *op = Op::SetReg(slot);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The slots that functions `depth` levels down may reach `depth` or more
+    /// environments up (loop environments only add hops).
+    fn named_from_inside(&self, depth: u16, keep: &mut impl FnMut(u16)) {
+        for constant in &self.constants {
+            let Constant::Function(proto) = constant else {
+                continue;
+            };
+            for op in &proto.chunk.code {
+                if let Op::GetOuter(hops, slot)
+                | Op::SetOuter(hops, slot)
+                | Op::IterClose(hops, slot) = *op
+                    && hops >= depth
+                {
+                    keep(slot);
+                }
+            }
+            proto.chunk.named_from_inside(depth.saturating_add(1), keep);
+        }
+    }
+
+    /// Fuses the common sequences into one instruction.
+    pub fn fuse(&mut self) {
+        for at in 0..self.code.len() {
+            let number = |index: u32| {
+                matches!(
+                    self.constants.get(index as usize),
+                    Some(Constant::Number(_))
+                )
+            };
+            let operator = |op: Option<&Op>| op.is_some_and(|op| op.takes_numbers());
+            let rest = &self.code[at + 1..];
+            let fused = match self.code[at] {
+                Op::GetReg(slot) => match (rest.first(), rest.get(1)) {
+                    (Some(&Op::Const(index)), next) if number(index) && operator(next) => {
+                        Op::RegConst(slot, index)
+                    }
+                    (Some(&Op::ToNumeric), _) => match *rest {
+                        [_, Op::Dup, step, Op::SetReg(to), Op::Pop, Op::Pop, ..]
+                            if to == slot && step.step() != 0 =>
+                        {
+                            Op::Bump(slot, step.step(), 6)
+                        }
+                        [_, step, Op::SetReg(to), Op::Pop, ..]
+                            if to == slot && step.step() != 0 =>
+                        {
+                            Op::Bump(slot, step.step(), 4)
+                        }
+                        _ => continue,
+                    },
+                    (next, _) if operator(next) => Op::RegOperand(slot),
+                    // Not when the second starts a sequence of its own.
+                    (Some(&Op::GetReg(other)), next)
+                        if !matches!(next, Some(Op::Const(_) | Op::ToNumeric))
+                            && !operator(next) =>
+                    {
+                        Op::RegReg(slot, other)
+                    }
+                    _ => continue,
+                },
+                Op::Const(index) if number(index) && operator(rest.first()) => {
+                    Op::ConstOperand(index)
+                }
+                Op::Const(index)
+                    if rest.first() == Some(&Op::GetProp)
+                        && matches!(self.constants.get(index as usize), Some(Constant::Str(_))) =>
+                {
+                    Op::ConstProp(index)
+                }
+                Op::SetReg(slot) if rest.first() == Some(&Op::Pop) => Op::PopReg(slot),
+                _ => continue,
+            };
+            self.code[at] = fused;
+        }
     }
 
     pub fn len(&self) -> usize {
