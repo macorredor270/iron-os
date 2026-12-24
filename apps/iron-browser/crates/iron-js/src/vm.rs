@@ -1943,10 +1943,7 @@ impl Engine {
             }
             Value::Str(text) => {
                 if key == "length" {
-                    let count = match &self.last_text {
-                        Some((last, chars)) if Text::ptr_eq(last, text) => chars.len(),
-                        _ => units::count(text),
-                    };
+                    let count = text.units_len();
                     return Ok(Value::Number(count as f64));
                 }
                 if let Some(index) = crate::value::array_index(key) {
@@ -1977,11 +1974,8 @@ impl Engine {
         chars
     }
 
-    pub(crate) fn char_at(&mut self, text: &Text, index: usize) -> Option<char> {
-        if text.len() <= 64 {
-            return units::units(text).nth(index);
-        }
-        self.chars_of(text).get(index).copied()
+    pub(crate) fn char_at(&self, text: &Text, index: usize) -> Option<char> {
+        text.unit_at(index)
     }
 
     /// Reads `key` from `id` and its prototypes; getters see `receiver`.
