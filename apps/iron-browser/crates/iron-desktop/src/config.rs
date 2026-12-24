@@ -78,6 +78,8 @@ pub struct Config {
     pub waybar_on: bool,
     pub tiling: bool,
     pub gap: i32,
+    /// Panels and windows move into place.
+    pub animations: bool,
     pub radius: i32,
     pub border: i32,
     /// Width of the master column, percent.
@@ -157,6 +159,7 @@ impl Default for Config {
             waybar_on: false,
             tiling: true,
             gap: 16,
+            animations: true,
             radius: 12,
             border: 1,
             master: 50,
@@ -442,6 +445,7 @@ impl Config {
                     (self.taskbar_on, self.waybar_on) = (t, w);
                 }
             }
+            ("escritorio", "animaciones") => self.animations = value != "no",
             ("escritorio", "modo") => match value {
                 "mosaico" => self.tiling = true,
                 "flotante" => self.tiling = false,

@@ -257,7 +257,12 @@ impl Window {
         let theme = &cfg.theme;
         let left = cr.x + GAP_L;
         let right = cr.x + cr.w - GAP_L;
-        let grouped = |l: &Line| matches!(l.mark, Mark::Row(_) | Mark::Swatch(_) | Mark::Switch(_));
+        let grouped = |l: &Line| {
+            matches!(
+                l.mark,
+                Mark::Row(_) | Mark::Swatch(_) | Mark::Switch(_) | Mark::Stepper
+            )
+        };
         let card = ui::blend(theme.surface, theme.text, 1);
         for (i, line) in self.list.iter().enumerate() {
             let (top, height) = self.line_box(i);
@@ -295,6 +300,48 @@ impl Window {
                 _ => (theme.text, false),
             };
             let mut x = left;
+            if line.mark == Mark::Toolbar {
+                let tools = [
+                    &icons::BACK,
+                    &icons::NEW_FOLDER,
+                    &icons::RENAME,
+                    &icons::TRASH,
+                ];
+                for (n, icon) in tools.into_iter().enumerate() {
+                    let at = Rect {
+                        x: row.x + n as i32 * TOOL_W,
+                        w: TOOL_W - GAP_S,
+                        ..row
+                    };
+                    ui::round(c, at, 8, card, card);
+                    let pad = (at.w - icons::SIZE) / 2;
+                    let y = at.y + (at.h - icons::SIZE) / 2;
+                    icons::draw(c, inside, icon, at.x + pad, y, theme.text);
+                }
+                let at = row.x + 4 * TOOL_W + GAP_M;
+                let prompt = ui::fit(&line.text, right - at, false);
+                ui::text(c, at, row.y, LIST_ROW, &prompt, theme.accent, false);
+                continue;
+            }
+            if line.mark == Mark::Stepper {
+                let text = ui::fit(&line.text, right - left - 112, false);
+                ui::text(c, left, row.y, LIST_ROW, &text, theme.text, false);
+                for (from_right, sign) in [(24, "+"), (88, "−")] {
+                    let at = Rect {
+                        x: right - from_right,
+                        y: row.y + (LIST_ROW - 24) / 2,
+                        w: 24,
+                        h: 24,
+                    };
+                    let fill = ui::blend(theme.surface, theme.text, 3);
+                    ui::round(c, at, 12, fill, fill);
+                    let x = at.x + (at.w - ui::width(sign, true)) / 2;
+                    ui::text(c, x, at.y, at.h, sign, theme.text, true);
+                }
+                let x = right - 44 - ui::width(&line.value, false) / 2;
+                ui::text(c, x, row.y, LIST_ROW, &line.value, theme.text, false);
+                continue;
+            }
             if let Mark::Row(Some(icon)) = line.mark {
                 let y = row.y + (LIST_ROW - icons::SIZE) / 2;
                 icons::draw(c, inside, icon, x, y, theme.accent);

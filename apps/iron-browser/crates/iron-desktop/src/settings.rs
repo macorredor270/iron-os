@@ -38,6 +38,13 @@ const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
         "Radio de las esquinas",
     ),
     (
+        "escritorio",
+        "animaciones",
+        Kind::Choice(&["si", "no"]),
+        "si",
+        "Animaciones",
+    ),
+    (
         "tema",
         "theme",
         Kind::Choice(&["dark", "light"]),
@@ -92,8 +99,8 @@ pub const HEADINGS: usize = GROUPS.len();
 const GROUPS: [(usize, &str); 4] = [
     (0, "Barra"),
     (1, "Ventanas"),
-    (3, "Colores"),
-    (10, "Atajos"),
+    (4, "Colores"),
+    (11, "Atajos"),
 ];
 
 /// What the list shows: a heading or the row with that index.
@@ -217,9 +224,13 @@ impl Settings {
     }
 
     /// A click selects; on the selected line it acts like Enter.
-    pub fn click(&mut self, line: usize, text: &str) -> Option<String> {
+    pub fn click(&mut self, line: usize, step: Option<char>, text: &str) -> Option<String> {
         let at = self.first + line.checked_sub(HEADER)?;
         let index = layout().nth(at)?.ok()?;
+        if let (Some(c), Kind::Number(..)) = (step, ROWS[index].2) {
+            (self.selected, self.typed) = (index, None);
+            return self.key(Key::Char(c), text);
+        }
         if index == self.selected {
             return self.key(Key::Enter, text);
         }
@@ -234,7 +245,7 @@ impl Settings {
         self.first = self.first.min(at.saturating_sub(1));
         self.first = self.first.max((at + 1).saturating_sub(visible));
         let help = if self.message.is_empty() {
-            "Intro cambia · + y - en los números"
+            ""
         } else {
             &self.message
         };
@@ -263,6 +274,8 @@ impl Settings {
                 };
                 let mark = match color {
                     _ if key == "theme" => Mark::Switch(saved == "light"),
+                    _ if key == "animaciones" => Mark::Switch(saved != "no"),
+                    _ if matches!(ROWS[row].2, Kind::Number(..)) => Mark::Stepper,
                     Some(color) => Mark::Swatch(color),
                     None => Mark::Row(None),
                 };

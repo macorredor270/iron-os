@@ -57,6 +57,14 @@ pub const TITLE_H: i32 = 36;
 const FLOAT: i32 = 10;
 /// How long a panel takes to open.
 const ANIM_MS: u64 = 150;
+/// The quick settings panel, its tiles and its round buttons.
+const PANEL_W: i32 = 336;
+const PANEL_H: i32 = 344;
+const TILES: i32 = 4;
+const TILE_H: i32 = 64;
+const ROUND: i32 = 48;
+/// Width of a button of the file manager's toolbar.
+pub(crate) const TOOL_W: i32 = 40;
 /// Terminal text size, and its character cell: the fixed-width font is 0.6 em
 /// wide.
 const MONO_PX: i32 = 15;
@@ -868,6 +876,10 @@ mod tests {
         d.handle(Input::MiddlePress(at.x + 5, at.y + 5), &mut Pages);
         assert_eq!(d.window_count(), 0);
         click_item(&mut d, BarItem::Exit);
+        // Past the four tiles to the first button that leaves.
+        for _ in 0..4 {
+            d.handle(Input::Key(Key::Tab), &mut Pages);
+        }
         for _ in 0..2 {
             d.handle(Input::Key(Key::Enter), &mut Pages);
         }

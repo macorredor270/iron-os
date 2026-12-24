@@ -22,6 +22,10 @@ pub enum Choice {
     Theme,
     /// Opens the workspace overview.
     Overview,
+    /// The next kind of bar.
+    Bar,
+    /// Motion on or off.
+    Animations,
     /// A card of the overview.
     Workspace(usize),
     Exit,
@@ -67,6 +71,10 @@ impl Popup {
 
     pub fn is_grid(&self) -> bool {
         self.grid
+    }
+
+    pub fn is_panel(&self) -> bool {
+        matches!(self.power.first(), Some((_, Choice::Theme)))
     }
 
     pub fn is_overview(&self) -> bool {

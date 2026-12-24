@@ -22,7 +22,7 @@ pub const RADIUS_S: i32 = 6;
 /// Secondary text: labels under icons.
 pub const TEXT_S: i32 = 13;
 /// Height of a line in a file or settings list.
-pub const LIST_ROW: i32 = 28;
+pub const LIST_ROW: i32 = 34;
 
 /// One line of a file or settings list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +46,10 @@ pub enum Mark {
     Swatch(Color),
     /// A setting that is on or off.
     Switch(bool),
+    /// A number with minus and plus buttons.
+    Stepper,
+    /// The file manager's buttons; the text is its prompt.
+    Toolbar,
 }
 
 impl Line {

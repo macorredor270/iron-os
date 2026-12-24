@@ -49,9 +49,14 @@ impl Desktop {
 
     /// The quick settings: leaving first, then what changes in place.
     pub(crate) fn open_power(&mut self) {
-        let mut entries = self.power_entries();
-        entries.push((String::from("Tema claro"), Choice::Theme));
-        entries.push((String::from("Escritorios"), Choice::Overview));
+        // Tiles first, so nothing that leaves is ever preselected.
+        let mut entries = alloc::vec![
+            (String::from("Tema claro"), Choice::Theme),
+            (String::from("Barra"), Choice::Bar),
+            (String::from("Animaciones"), Choice::Animations),
+            (String::from("Escritorios"), Choice::Overview),
+        ];
+        entries.extend(self.power_entries());
         self.show_popup(Popup::new(Vec::new(), entries));
     }
 
@@ -71,6 +76,7 @@ impl Desktop {
     pub(crate) fn popup_rect(&self) -> Rect {
         let tall = |rows: i32| rows * APP_H + APPS_TOP + 72;
         let (w, h, most) = match &self.popup {
+            Some(p) if p.is_panel() => (PANEL_W, PANEL_H, PANEL_H),
             Some(p) if p.is_overview() => {
                 let (cw, ch) = self.card_size();
                 let w = WORKSPACES as i32 * (cw + GAP_L) + GAP_L;
@@ -136,6 +142,24 @@ impl Desktop {
                 })
                 .collect();
         }
+        if popup.is_panel() {
+            let n = popup.power().len() as i32 - TILES;
+            let tile = (r.w - 2 * GAP_L - GAP_M) / 2;
+            let tiles = (0..TILES).map(|i| Rect {
+                x: r.x + GAP_L + i % 2 * (tile + GAP_M),
+                y: r.y + GAP_L + i / 2 * (TILE_H + GAP_M),
+                w: tile,
+                h: TILE_H,
+            });
+            let width = n * ROUND + (n - 1) * PANEL;
+            let power = (0..n).map(|i| Rect {
+                x: r.x + (r.w - width) / 2 + i * (ROUND + PANEL),
+                y: r.y + r.h - GAP_L - ROUND,
+                w: ROUND,
+                h: ROUND,
+            });
+            return tiles.chain(power).enumerate().collect();
+        }
         if !popup.is_grid() {
             return (0..popup.power().len())
                 .map(|i| {
@@ -174,10 +198,105 @@ impl Desktop {
         grid.chain(power).collect()
     }
 
+    /// The quick settings: toggle tiles, load bars, the time and round
+    /// buttons to leave.
+    fn draw_panel(&mut self, clip: Rect, r: Rect, cells: Vec<(usize, Rect)>) {
+        let Some(popup) = &self.popup else {
+            return;
+        };
+        let theme = &self.config.theme;
+        let radius = self.config.radius;
+        let c = &mut self.frame;
+        let off = ui::blend(theme.surface, theme.text, 1);
+        for &(i, cell) in &cells {
+            let (label, choice) = &popup.power()[i];
+            let lit = i == popup.selected() || self.hover == Some(cell);
+            let line = if lit { theme.accent } else { off };
+            if (i as i32) < TILES {
+                let (on, state) = match choice {
+                    Choice::Theme if self.config.light => (true, "Activado"),
+                    Choice::Animations if self.config.animations => (true, "Activadas"),
+                    Choice::Theme => (false, "Desactivado"),
+                    Choice::Animations => (false, "Desactivadas"),
+                    Choice::Bar => match (self.config.taskbar_on, self.config.waybar_on) {
+                        (true, true) => (false, "Ambas"),
+                        (false, _) => (false, "Waybar"),
+                        _ => (false, "Tareas"),
+                    },
+                    _ => (false, "Ver todos"),
+                };
+                let fill = if on {
+                    ui::blend(theme.surface, theme.accent, 4)
+                } else {
+                    off
+                };
+                let line = if lit { theme.accent } else { fill };
+                ui::round(c, cell, radius, fill, line);
+                let x = cell.x + GAP_M + GAP_S;
+                ui::text(c, x, cell.y + 8, 24, label, theme.text, true);
+                ui::text(c, x, cell.y + 32, 24, state, theme.text, false);
+                continue;
+            }
+            let fill = match choice {
+                _ if i == popup.selected() && popup.asking() => theme.accent,
+                _ => off,
+            };
+            ui::round(
+                c,
+                cell,
+                cell.w / 2,
+                fill,
+                if lit { theme.accent } else { line },
+            );
+            let icon = match choice {
+                Choice::Reboot => &icons::REBOOT,
+                Choice::PowerOff => &icons::POWER,
+                _ => &icons::EXIT,
+            };
+            let ink = if fill == theme.accent {
+                theme.surface
+            } else {
+                theme.text
+            };
+            let pad = (cell.w - icons::SIZE) / 2;
+            icons::draw(c, clip, icon, cell.x + pad, cell.y + pad, ink);
+        }
+        let mut y = r.y + GAP_L + 2 * TILE_H + GAP_M + GAP_L;
+        for (name, value) in [("CPU", self.cpu), ("RAM", self.memory)] {
+            let Some(value) = value else {
+                continue;
+            };
+            ui::text(c, r.x + GAP_L, y, 24, name, theme.muted, false);
+            let track = Rect {
+                x: r.x + GAP_L + 48,
+                y: y + 9,
+                w: r.w - 2 * GAP_L - 96,
+                h: 6,
+            };
+            ui::round(c, track, 3, off, off);
+            let done = Rect {
+                w: (track.w * i32::from(value) / 100).max(6),
+                ..track
+            };
+            ui::round(c, done, 3, theme.accent, theme.accent);
+            let text = format!("{value}%");
+            let x = r.x + r.w - GAP_L - ui::width(&text, false);
+            ui::text(c, x, y, 24, &text, theme.text, false);
+            y += 24;
+        }
+        let asked = cells.get(popup.selected()).filter(|_| popup.asking());
+        let (text, color) = match asked {
+            Some(_) => ("Pulsa otra vez para confirmar", theme.accent),
+            None => (self.clock.as_str(), theme.text),
+        };
+        let x = r.x + (r.w - ui::width(text, true)) / 2;
+        ui::text(c, x, r.y + r.h - GAP_L - ROUND - 36, 28, text, color, true);
+    }
+
     pub(crate) fn show_popup(&mut self, popup: Popup) {
         self.close_popup();
         self.popup = Some(popup);
-        self.anim = Some(0);
+        self.anim = self.config.animations.then_some(0);
         self.damage(shadow::reach(self.popup_rect()));
     }
 
@@ -195,6 +314,27 @@ impl Desktop {
         let Some(choice) = choice else {
             return;
         };
+        // Toggles change in place and leave the panel open.
+        let toggle = match choice {
+            Choice::Theme if self.config.light => Some(("tema", "theme", "dark")),
+            Choice::Theme => Some(("tema", "theme", "light")),
+            Choice::Animations if self.config.animations => {
+                Some(("escritorio", "animaciones", "no"))
+            }
+            Choice::Animations => Some(("escritorio", "animaciones", "si")),
+            Choice::Bar => Some(match (self.config.taskbar_on, self.config.waybar_on) {
+                (true, true) => ("escritorio", "barra", "tareas"),
+                (false, _) => ("escritorio", "barra", "ambas"),
+                _ => ("escritorio", "barra", "waybar"),
+            }),
+            _ => None,
+        };
+        if let Some((section, key, value)) = toggle {
+            let text = crate::config::set_value(&self.config_text, section, key, value);
+            self.save_config(Some(text));
+            self.invalidate();
+            return;
+        }
         self.close_popup();
         match choice {
             Choice::Browser => self.run(Command::Browser, loader),
@@ -210,12 +350,7 @@ impl Desktop {
             Choice::Exit => self.actions.push(Action::Exit),
             Choice::Reboot => self.actions.push(Action::Reboot),
             Choice::PowerOff => self.actions.push(Action::PowerOff),
-            Choice::Theme => {
-                let next = if self.config.light { "dark" } else { "light" };
-                let text = crate::config::set_value(&self.config_text, "tema", "theme", next);
-                self.save_config(Some(text));
-                self.invalidate();
-            }
+            Choice::Theme | Choice::Bar | Choice::Animations => {}
             Choice::Overview => self.open_overview(),
             Choice::Workspace(n) => self.switch(n),
         }
@@ -285,6 +420,9 @@ impl Desktop {
             }
             return;
         }
+        if popup.is_panel() {
+            return self.draw_panel(clip, r, cells);
+        }
         let grid = popup.is_grid();
         let ask = "¿Seguro? Intro otra vez";
         if grid {
@@ -317,11 +455,7 @@ impl Desktop {
                 damage::fill(c, clip, caret, theme.accent);
             }
         } else {
-            let title = if popup.asking() {
-                ask
-            } else {
-                "Ajustes rápidos"
-            };
+            let title = if popup.asking() { ask } else { "Salir" };
             ui::text(
                 c,
                 r.x + GAP_L,
@@ -374,7 +508,7 @@ impl Desktop {
                 ui::text_px(c, x, cell.y + 80, 22, &label, theme.text, ui::TEXT_S);
                 continue;
             }
-            let Some((label, choice)) = popup.power().get(i - popup.apps_len()) else {
+            let Some((label, _)) = popup.power().get(i - popup.apps_len()) else {
                 continue;
             };
             if grid && state == State::Rest {
@@ -382,18 +516,6 @@ impl Desktop {
             }
             ui::row(c, cell, radius, theme, state);
             let x = cell.x + (cell.w - ui::width(label, false)) / 2;
-            if *choice == Choice::Theme {
-                ui::text(c, cell.x + GAP_M, cell.y, cell.h, label, theme.text, false);
-                let at = cell.x + cell.w - GAP_M - ui::SWITCH_W;
-                ui::switch(
-                    c,
-                    at,
-                    cell.y + (cell.h - ui::SWITCH_H) / 2,
-                    self.config.light,
-                    theme,
-                );
-                continue;
-            }
             ui::text(c, x, cell.y, cell.h, label, theme.text, false);
         }
     }

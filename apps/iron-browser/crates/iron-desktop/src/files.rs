@@ -124,6 +124,22 @@ impl Files {
         }
     }
 
+    /// A click on toolbar button `n`: back, new folder, rename, delete.
+    pub fn tool(&mut self, n: usize) -> Option<Request> {
+        // Delete again confirms; any other button drops what was asked.
+        if self.mode == Mode::Delete && n == 3 {
+            return self.key(Key::Char('s'));
+        }
+        self.mode = Mode::Browse;
+        let key = [
+            Key::Backspace,
+            Key::Char('n'),
+            Key::Char('r'),
+            Key::Char('d'),
+        ];
+        self.key(*key.get(n)?)
+    }
+
     /// A click on visible line `line`: selects, or opens the selected one.
     pub fn click(&mut self, line: usize) -> Option<Request> {
         let index = self.first + line.checked_sub(HEADER)?;
@@ -238,11 +254,11 @@ impl Files {
             ),
             Mode::Browse if self.loading => format!("Cargando… {}", self.entries.len()),
             Mode::Browse if !self.message.is_empty() => self.message.clone(),
-            Mode::Browse => String::from("Intro abrir · N carpeta nueva · R renombrar · D borrar"),
+            Mode::Browse => String::new(),
         };
         let mut out = alloc::vec![
             Line::new(self.path.clone(), Mark::Title),
-            Line::new(help, Mark::Help),
+            Line::new(help, Mark::Toolbar),
         ];
         out.extend(self.entries.iter().skip(self.first).take(visible).map(|e| {
             let icon = if e.dir {

@@ -140,7 +140,7 @@ run_case() {
         monitor "$sock" "mouse_button 1" "mouse_button 0"
         sleep 2
         # Power menu: "Salir a la consola", then confirm.
-        monitor "$sock" "sendkey ret" "sendkey ret"
+        monitor "$sock" "sendkey tab" "sendkey tab" "sendkey tab" "sendkey tab" "sendkey ret" "sendkey ret"
         sleep 4
         monitor "$sock" "screendump $dir/after.ppm"
         monitor "$sock" "quit"
