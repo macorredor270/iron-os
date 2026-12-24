@@ -49,6 +49,7 @@ fn prototype_chain_is_followed() {
 }
 
 #[test]
+#[cfg_attr(feature = "gc-stress", ignore = "stress never reuses a slot")]
 fn collector_frees_unreachable_objects_and_reuses_slots() {
     let mut heap = Heap::new();
     // The heap starts with the standard library's native methods.
