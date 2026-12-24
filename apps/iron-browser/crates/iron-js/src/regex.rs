@@ -74,6 +74,9 @@ struct Set {
     class: Class,
     negated: bool,
     fold: bool,
+    /// With `v` and `i`, each operand is closed under folding before any
+    /// complement is taken.
+    closed: bool,
     /// The answers for ASCII, worked out once.
     ascii: u128,
 }
@@ -374,6 +377,11 @@ impl Regex {
 
     fn in_set(&self, index: usize, code: u32) -> bool {
         let set = &self.sets[index];
+        if set.closed {
+            let mut variants = case_variants(code);
+            variants.retain(|other| *other == code || same_letter(code, *other, self.unicode));
+            return set.class.contains_any(&variants) != set.negated;
+        }
         let inside = set.class.contains(code)
             || (set.fold
                 && case_variants(code).into_iter().any(|other| {
@@ -386,6 +394,20 @@ impl Regex {
 }
 
 impl Class {
+    /// Whether one of `variants` is in each leaf the operations ask about.
+    fn contains_any(&self, variants: &[u32]) -> bool {
+        match self {
+            Class::Union(parts) => parts.iter().any(|part| part.contains_any(variants)),
+            Class::Not(inner) => !inner.contains_any(variants),
+            Class::And(parts) => parts.iter().all(|part| part.contains_any(variants)),
+            Class::Minus(parts) => {
+                parts[0].contains_any(variants)
+                    && !parts[1..].iter().any(|part| part.contains_any(variants))
+            }
+            leaf => variants.iter().any(|code| leaf.contains(*code)),
+        }
+    }
+
     fn contains(&self, code: u32) -> bool {
         match self {
             Class::Ranges(ranges) => ranges.iter().any(|&(a, b)| a <= code && code <= b),
@@ -878,6 +900,7 @@ impl Parser {
             class,
             negated,
             fold: self.fold,
+            closed: self.fold && self.sets_mode,
             ascii: 0,
         });
         Node::Unit(Unit::Set(self.sets.len() - 1))
@@ -899,6 +922,15 @@ impl Parser {
             '(' => self.group(),
             '[' if self.sets_mode => atom(self.set_class()?),
             '[' => atom(self.class()?),
+            '\\' if self.sets_mode && self.peek() == Some('p') => {
+                self.at = start;
+                if let Some(operand) = self.string_property() {
+                    return atom(self.string_set(operand, false));
+                }
+                self.at = start + 1;
+                let class = self.class_escape()?.ok_or("Invalid escape")?;
+                atom(self.set(class, false))
+            }
             '*' | '+' | '?' => Err("Nothing to repeat"),
             '{' | '}' | ']' if self.unicode => Err("Lone quantifier brackets"),
             '{' => {
@@ -1235,12 +1267,19 @@ impl Parser {
     /// A class with the `v` flag, after `[`. Strings become alternatives.
     fn set_class(&mut self) -> Parsed<Node> {
         let negated = self.peek() == Some('^');
+        let operand = self.nested_class()?;
+        Ok(self.string_set(operand, negated))
+    }
+
+    /// A class that may also hold strings, which are tried before its
+    /// characters.
+    fn string_set(&mut self, operand: Operand, negated: bool) -> Node {
         let Operand {
             class, mut strings, ..
-        } = self.nested_class()?;
+        } = operand;
         let set = self.set(class, false);
         if negated || strings.is_empty() {
-            return Ok(set);
+            return set;
         }
         // Longest first; the empty string comes after the single characters.
         strings.sort_by_key(|s| core::cmp::Reverse(s.len()));
@@ -1258,7 +1297,32 @@ impl Parser {
         if empty {
             branches.push(Node::Empty);
         }
-        Ok(Node::Alt(branches))
+        Node::Alt(branches)
+    }
+
+    /// `\p{…}` naming a property of strings, which only `v` has.
+    fn string_property(&mut self) -> Option<Operand> {
+        let all = self.eat("\\p{RGI_Emoji}");
+        let mut singles = Vec::new();
+        let mut strings = Vec::new();
+        for (name, bounds, sequences) in data::STRING_PROPERTIES {
+            if all || self.eat(&alloc::format!("\\p{{{name}}}")) {
+                singles.extend(bounds.chunks(2).map(|pair| (pair[0], pair[1])));
+                strings.extend(
+                    sequences
+                        .split_whitespace()
+                        .map(|sequence| sequence.chars().map(u32::from).collect()),
+                );
+                if !all {
+                    break;
+                }
+            }
+        }
+        (!singles.is_empty() || !strings.is_empty()).then(|| Operand {
+            class: Class::Ranges(singles),
+            strings,
+            single: None,
+        })
     }
 
     fn nested_class(&mut self) -> Parsed<Operand> {
@@ -1345,6 +1409,9 @@ impl Parser {
         };
         if self.eat("[") {
             return self.nested_class();
+        }
+        if let Some(operand) = self.string_property() {
+            return Ok(operand);
         }
         if self.eat("\\q{") {
             let mut strings = Vec::new();

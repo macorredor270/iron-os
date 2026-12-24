@@ -2098,6 +2098,10 @@ pub fn number_to_string(value: f64) -> String {
     if value == 0.0 {
         return String::from("0");
     }
+    // Whole numbers of up to fifteen digits need no search for the shortest.
+    if value == (value as i64) as f64 && value < 1e15 && value > -1e15 {
+        return (value as i64).to_string();
+    }
     let magnitude = if value < 0.0 { -value } else { value };
     if magnitude >= 1.0e21 || magnitude < 1.0e-6 {
         let formatted = alloc::format!("{:e}", value);
