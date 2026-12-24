@@ -13,7 +13,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use iron_core::boot_info;
 use iron_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
-use iron_core::heap::KernelHeap;
+use iron_core::heap::{KernelHeap, Pages};
 use iron_core::memory::{MemoryKind, MemoryMapBuilder};
 use iron_core::sync::SpinLock;
 
@@ -847,11 +847,54 @@ fn grow_heap(bytes: usize) -> Option<(usize, usize)> {
     Some((start as usize, mapped as usize))
 }
 
+/// Backs one heap page with memory; true if it is mapped now.
+fn map_heap_page(address: usize) -> bool {
+    if translate(address as u64).is_some() {
+        return true;
+    }
+    let Some(frame) = allocate_frame() else {
+        return false;
+    };
+    let nx = NX.load(Ordering::Relaxed);
+    let mapped = map_4k(address as u64, frame, WRITABLE | nx).is_ok();
+    if !mapped {
+        free_frame(frame);
+    }
+    mapped
+}
+
+/// Takes the memory of one heap page back.
+fn unmap_heap_page(address: usize) {
+    let mut table = read_cr3();
+    for level in (0..4).rev() {
+        let entry = phys_to_virt(table)
+            .cast::<u64>()
+            .wrapping_add(index(address as u64, level));
+        // SAFETY: walking valid tables; the heap no longer uses the page.
+        unsafe {
+            let value = entry.read_volatile();
+            if value & PRESENT == 0 {
+                return;
+            }
+            table = value & ADDRESS_MASK;
+            if level == 0 {
+                entry.write_volatile(0);
+                invalidate(address as u64);
+                free_frame(table);
+            }
+        }
+    }
+}
+
 fn init_heap() -> Result<(), &'static str> {
     let (start, size) = grow_heap(HEAP_INITIAL as usize).ok_or("cannot map the initial heap")?;
     // SAFETY: freshly mapped memory reserved for the heap.
     unsafe { HEAP.add_region(start, size) };
     HEAP.set_grow(grow_heap);
+    HEAP.set_pages(Pages {
+        map: map_heap_page,
+        unmap: unmap_heap_page,
+    });
     serial::write_str("[OK] Kernel heap at ");
     serial::write_hex64(start as u64);
     serial::write_str(", grows on demand up to 64 GiB\n");

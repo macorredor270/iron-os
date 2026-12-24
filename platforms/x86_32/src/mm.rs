@@ -21,7 +21,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use iron_core::boot_info;
 use iron_core::frame_allocator::{FRAME_SIZE, FrameAllocator};
-use iron_core::heap::KernelHeap;
+use iron_core::heap::{KernelHeap, Pages};
 use iron_core::memory::{MemoryKind, MemoryMapBuilder, MemoryRegion};
 use iron_core::sync::SpinLock;
 
@@ -623,11 +623,48 @@ fn grow_heap(bytes: usize) -> Option<(usize, usize)> {
     Some((start as usize, mapped as usize))
 }
 
+/// Backs one heap page with memory; true if it is mapped now.
+fn map_heap_page(address: usize) -> bool {
+    if translate(address as u64).is_some() {
+        return true;
+    }
+    let Some(frame) = allocate_frame() else {
+        return false;
+    };
+    let mapped = map_4k(address as u32, frame as u32, WRITABLE).is_ok();
+    if !mapped {
+        free_frame(frame);
+    }
+    mapped
+}
+
+/// Takes the memory of one heap page back.
+fn unmap_heap_page(address: usize) {
+    let directory = directory_entries(PAGE_DIRECTORY.load(Ordering::Relaxed));
+    // SAFETY: heap tables always exist; the heap no longer uses the page.
+    unsafe {
+        let table = directory.add(address >> 22).read_volatile() & ADDRESS_MASK;
+        let entry = phys_to_virt(table as u64)
+            .cast::<u32>()
+            .add((address >> 12) & 0x3ff);
+        let value = entry.read_volatile();
+        if value & PRESENT != 0 {
+            entry.write_volatile(0);
+            invalidate(address as u32);
+            free_frame((value & ADDRESS_MASK) as u64);
+        }
+    }
+}
+
 fn init_heap() -> Result<(), &'static str> {
     let (start, size) = grow_heap(HEAP_INITIAL as usize).ok_or("cannot map the initial heap")?;
     // SAFETY: freshly mapped memory reserved for the heap.
     unsafe { HEAP.add_region(start, size) };
     HEAP.set_grow(grow_heap);
+    HEAP.set_pages(Pages {
+        map: map_heap_page,
+        unmap: unmap_heap_page,
+    });
     puts("[OK] Kernel heap at ");
     put_hex(start as u64);
     puts(", grows on demand up to 224 MiB\n");

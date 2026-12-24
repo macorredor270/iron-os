@@ -4,17 +4,51 @@
 //! free block always leaves pieces that can hold a free-list node. The heap can
 //! grow: when an allocation fails it asks the architecture (through a
 //! registered callback) to map more virtual memory and retries.
+//!
+//! Large free blocks are "hollow": they give their whole pages back to the
+//! system, except the one with the list node, and map them again on use.
 
 use crate::sync::SpinLock;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};
 
 const UNIT: usize = 16;
+const PAGE: usize = 4096;
+/// Free blocks from this size on give their pages back.
+const HOLLOW_MIN: usize = 256 * 1024;
 
 #[repr(C)]
 struct Node {
-    size: usize,
+    /// The size, with [`HOLLOW`] in its free low bit.
+    tagged: usize,
     next: *mut Node,
+}
+
+/// Mark of a free block none of whose [`inner`] pages is mapped.
+const HOLLOW: usize = 1;
+
+impl Node {
+    const fn size(&self) -> usize {
+        self.tagged & !HOLLOW
+    }
+
+    const fn hollow(&self) -> bool {
+        self.tagged & HOLLOW != 0
+    }
+}
+
+/// How the architecture backs heap pages with memory.
+#[derive(Clone, Copy)]
+pub struct Pages {
+    /// Maps the page at an address; true if it is (or already was) mapped.
+    pub map: fn(usize) -> bool,
+    /// Unmaps the page at an address and frees its memory, if mapped.
+    pub unmap: fn(usize),
+}
+
+/// The whole pages of a free block, without the one that holds its node.
+fn inner(start: usize, end: usize) -> (usize, usize) {
+    ((start + UNIT).next_multiple_of(PAGE), end & !(PAGE - 1))
 }
 
 const _: () = assert!(core::mem::size_of::<Node>() <= UNIT);
@@ -30,6 +64,7 @@ pub struct Heap {
     head: *mut Node,
     total: usize,
     free: usize,
+    pages: Option<Pages>,
 }
 
 // SAFETY: the raw pointers refer to memory owned by the heap; it is only used
@@ -48,6 +83,7 @@ impl Heap {
             head: ptr::null_mut(),
             total: 0,
             free: 0,
+            pages: None,
         }
     }
 
@@ -92,7 +128,25 @@ impl Heap {
         }
         self.total += end - begin;
         // SAFETY: the caller guarantees the range is owned by the heap.
-        unsafe { self.insert_free(begin, end - begin) };
+        unsafe { self.insert_free(begin, end - begin, false) };
+    }
+
+    /// Maps the pages of `start..end`, part of the hollow block `block`.
+    fn fill(&self, block: (usize, usize), start: usize, end: usize) -> bool {
+        let Some(pages) = self.pages else {
+            return true;
+        };
+        let first = start & !(PAGE - 1);
+        for page in (first..end).step_by(PAGE) {
+            if !(pages.map)(page) {
+                let (low, high) = inner(block.0, block.1);
+                for page in (first.max(low)..page.min(high)).step_by(PAGE) {
+                    (pages.unmap)(page);
+                }
+                return false;
+            }
+        }
+        true
     }
 
     fn block_size(layout: Layout) -> Option<(usize, usize)> {
@@ -107,12 +161,15 @@ impl Heap {
         let mut node = self.head;
         while !node.is_null() {
             // SAFETY: nodes in the list are valid free blocks.
-            let (block_size, next) = unsafe { ((*node).size, (*node).next) };
+            let (block_size, next, hollow) =
+                unsafe { ((*node).size(), (*node).next, (*node).hollow()) };
             let block_start = node as usize;
             let block_end = block_start + block_size;
             if let Some(start) = align_up(block_start, align)
                 && let Some(end) = start.checked_add(size)
                 && end <= block_end
+                // The piece left behind needs its node mapped too.
+                && (!hollow || self.fill((block_start, block_end), start, (end + UNIT).min(block_end)))
             {
                 // Unlink the block, then return the unused front/back pieces.
                 // SAFETY: `previous` is null or a valid node preceding `node`.
@@ -128,10 +185,10 @@ impl Heap {
                 // SAFETY: the pieces are parts of a free block we own.
                 unsafe {
                     if start > block_start {
-                        self.insert_free(block_start, start - block_start);
+                        self.insert_free(block_start, start - block_start, hollow);
                     }
                     if block_end > end {
-                        self.insert_free(end, block_end - end);
+                        self.insert_free(end, block_end - end, hollow);
                     }
                 }
                 return NonNull::new(start as *mut u8);
@@ -150,11 +207,12 @@ impl Heap {
             return;
         };
         // SAFETY: forwarded caller contract.
-        unsafe { self.insert_free(pointer.as_ptr() as usize, size) };
+        unsafe { self.insert_free(pointer.as_ptr() as usize, size, false) };
     }
 
     /// Inserts a free block keeping address order and merging neighbours.
-    unsafe fn insert_free(&mut self, start: usize, size: usize) {
+    /// `hollow`: it is a piece of a hollow block.
+    unsafe fn insert_free(&mut self, start: usize, size: usize, hollow: bool) {
         self.free += size;
         let mut previous: *mut Node = ptr::null_mut();
         let mut next = self.head;
@@ -169,26 +227,56 @@ impl Heap {
                 "double free"
             );
             debug_assert!(
-                previous.is_null() || previous as usize + (*previous).size <= start,
+                previous.is_null() || previous as usize + (*previous).size() <= start,
                 "double free"
             );
 
-            let node = start as *mut Node;
-            node.write(Node { size, next });
+            // `mapped`: the part of the merged block that may have pages.
+            let mut node = start as *mut Node;
+            let mut mapped = if hollow {
+                (start, start)
+            } else {
+                (start, start + size)
+            };
+            let (mut size, mut after, mut hollow) = (size, next, hollow);
             // Merge with the following block.
             if !next.is_null() && start + size == next as usize {
-                (*node).size += (*next).size;
-                (*node).next = (*next).next;
+                size += (*next).size();
+                after = (*next).next;
+                mapped.1 = if (*next).hollow() {
+                    next as usize + UNIT
+                } else {
+                    start + size
+                };
+                hollow |= (*next).hollow();
             }
-            // Link from (and possibly merge into) the preceding block.
-            if previous.is_null() {
+            // Merge into (or link from) the preceding block.
+            if !previous.is_null() && previous as usize + (*previous).size() == start {
+                size += (*previous).size();
+                hollow |= (*previous).hollow();
+                if !(*previous).hollow() {
+                    mapped.0 = previous as usize;
+                }
+                node = previous;
+            } else if previous.is_null() {
                 self.head = node;
-            } else if previous as usize + (*previous).size == start {
-                (*previous).size += (*node).size;
-                (*previous).next = (*node).next;
             } else {
                 (*previous).next = node;
             }
+            if let Some(pages) = self.pages
+                && (hollow || size >= HOLLOW_MIN)
+            {
+                hollow = true;
+                let (low, high) = inner(node as usize, node as usize + size);
+                let first = (mapped.0 & !(PAGE - 1)).max(low);
+                for page in (first..mapped.1.next_multiple_of(PAGE).min(high)).step_by(PAGE) {
+                    (pages.unmap)(page);
+                }
+            }
+            node.write(Node {
+                tagged: size | if hollow { HOLLOW } else { 0 },
+                next: after,
+            });
         }
     }
 }
@@ -226,6 +314,11 @@ impl KernelHeap {
 
     pub fn set_grow(&self, grow: GrowFn) {
         *self.grow.lock() = Some(grow);
+    }
+
+    /// Lets large free blocks give their pages back.
+    pub fn set_pages(&self, pages: Pages) {
+        self.heap.lock().pages = Some(pages);
     }
 
     /// `(total, used, free blocks)`.
@@ -269,7 +362,7 @@ unsafe impl GlobalAlloc for KernelHeap {
 
 #[cfg(test)]
 mod tests {
-    use super::{Heap, UNIT};
+    use super::{Heap, PAGE, Pages, UNIT};
     use core::alloc::Layout;
     use core::ptr::NonNull;
 
@@ -375,5 +468,103 @@ mod tests {
         assert_eq!(heap.free_blocks(), 2);
         unsafe { heap.deallocate(pointer, big) };
         assert_eq!(heap.free_bytes(), heap.total_bytes());
+    }
+
+    /// Pages of a pretend address space: unmapping a page poisons it, so that
+    /// reading a node or data of an unmapped page fails the test.
+    mod paged {
+        use super::super::PAGE;
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+
+        extern crate std;
+
+        std::thread_local! {
+            pub static MAPPED: RefCell<BTreeSet<usize>> = const { RefCell::new(BTreeSet::new()) };
+            pub static LIMIT: RefCell<usize> = const { RefCell::new(usize::MAX) };
+        }
+
+        pub fn map(page: usize) -> bool {
+            assert_eq!(page % PAGE, 0);
+            MAPPED.with_borrow_mut(|mapped| {
+                if mapped.contains(&page) {
+                    return true;
+                }
+                if mapped.len() >= LIMIT.with_borrow(|limit| *limit) {
+                    return false;
+                }
+                mapped.insert(page)
+            })
+        }
+
+        pub fn unmap(page: usize) {
+            assert_eq!(page % PAGE, 0);
+            if MAPPED.with_borrow_mut(|mapped| mapped.remove(&page)) {
+                unsafe { (page as *mut u8).write_bytes(0xee, PAGE) };
+            }
+        }
+
+        pub fn count() -> usize {
+            MAPPED.with_borrow(|mapped| mapped.len())
+        }
+    }
+
+    #[test]
+    fn large_free_blocks_give_their_pages_back() {
+        extern crate std;
+        const SIZE: usize = 8 << 20;
+        let base = unsafe { std::alloc::alloc(Layout::from_size_align(SIZE, PAGE).unwrap()) };
+        let start = base as usize;
+        paged::MAPPED.with_borrow_mut(|mapped| mapped.extend((start..start + SIZE).step_by(PAGE)));
+        let mut heap = Heap::new();
+        heap.pages = Some(Pages {
+            map: paged::map,
+            unmap: paged::unmap,
+        });
+        unsafe { heap.add_region(start, SIZE) };
+        assert_eq!(paged::count(), 1);
+
+        let mut live: std::vec::Vec<(NonNull<u8>, Layout, u8)> = std::vec::Vec::new();
+        let mut seed = 0x1234_5678u32;
+        for step in 0..20_000usize {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let random = (seed >> 8) as usize;
+            if live.len() > 40 || (random.is_multiple_of(2) && !live.is_empty()) {
+                let (pointer, layout, tag) = live.swap_remove(random / 2 % live.len());
+                let bytes = unsafe { core::slice::from_raw_parts(pointer.as_ptr(), layout.size()) };
+                assert!(bytes.iter().all(|&byte| byte == tag));
+                unsafe { heap.deallocate(pointer, layout) };
+            } else {
+                let size = if random.is_multiple_of(9) {
+                    1 + random % 900_000
+                } else {
+                    1 + random % 6000
+                };
+                let layout = Layout::from_size_align(size, 1 << (random % 13)).unwrap();
+                // Now and then no page is left: the heap must stay whole.
+                let limit = if step.is_multiple_of(5) {
+                    0
+                } else {
+                    usize::MAX
+                };
+                paged::LIMIT.with_borrow_mut(|pages| *pages = limit);
+                if let Some(pointer) = heap.allocate(layout) {
+                    let (first, end) =
+                        (pointer.as_ptr() as usize, pointer.as_ptr() as usize + size);
+                    paged::MAPPED.with_borrow(|mapped| {
+                        let mut pages = (first & !(PAGE - 1)..end).step_by(PAGE);
+                        assert!(pages.all(|page| mapped.contains(&page)));
+                    });
+                    let tag = step as u8 | 1;
+                    unsafe { pointer.as_ptr().write_bytes(tag, size) };
+                    live.push((pointer, layout, tag));
+                }
+            }
+        }
+        for (pointer, layout, _) in live {
+            unsafe { heap.deallocate(pointer, layout) };
+        }
+        assert_eq!((heap.free_bytes(), heap.free_blocks()), (SIZE, 1));
+        assert_eq!(paged::count(), 1);
     }
 }
