@@ -300,7 +300,11 @@ fn test262() {
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let work = std::env::temp_dir().join(format!("iron-test262-{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
-    let chunks: Vec<&[PathBuf]> = files.chunks(files.len().div_ceil(jobs).max(1)).collect();
+    // Dealt like cards: slow tests sit in the same folders, so a shard of
+    // consecutive files would keep one core busy long after the rest finish.
+    let chunks: Vec<Vec<&PathBuf>> = (0..jobs)
+        .map(|i| files.iter().skip(i).step_by(jobs).collect())
+        .collect();
     let results: Vec<Vec<String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .iter()
@@ -320,7 +324,8 @@ fn test262() {
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut failures = String::new();
     let (mut old_passed, mut old_total) = (0, 0);
-    for (file, result) in files.iter().zip(results.iter().flatten()) {
+    for (index, file) in files.iter().enumerate() {
+        let result = &results[index % jobs][index / jobs];
         let relative = file.strip_prefix(root.join("test")).unwrap();
         let folder: PathBuf = relative.components().take(2).collect();
         let count = folders.entry(folder.display().to_string()).or_default();

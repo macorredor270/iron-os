@@ -66,6 +66,19 @@ fn early_errors() {
 }
 
 #[test]
+fn functions_in_switch_clauses_reach_the_function() {
+    Engine::new(Limits::default())
+        .eval(
+            "function f(n) { var before = typeof g + typeof h;
+               switch (n) { case 1: function g() {} break; default: function h() {} }
+               return before + typeof g + typeof h }
+             if (f(1) !== 'undefinedundefinedfunctionundefined') throw f(1);
+             if (f(2) !== 'undefinedundefinedundefinedfunction') throw f(2);",
+        )
+        .unwrap();
+}
+
+#[test]
 fn block_functions_reach_the_function_only_in_sloppy_mode() {
     let mut engine = Engine::new(Limits::default());
     let out = engine
@@ -110,4 +123,45 @@ fn nested_forms() {
         let _ = Engine::new(Limits::default()).eval(&source);
         assert!(start.elapsed().as_secs() < 5, "{open}");
     }
+}
+
+#[test]
+fn direct_eval_sees_its_caller_and_keeps_its_own() {
+    Engine::new(Limits::default())
+        .eval(
+            "var o = { m() { return eval('super.toString') } };
+             if (o.m() !== Object.prototype.toString) throw 'super';
+             function F() { return eval('new.target') }
+             if (new F() !== F) throw 'new.target';
+             eval('let a = 1'); (0, eval)('const b = 2');
+             if (typeof a !== 'undefined' || typeof b !== 'undefined') throw 'lexical leaked';
+             (function () { 'use strict'; var x = 1; eval('var x = 2'); if (x !== 1) throw 'strict var' })();",
+        )
+        .unwrap();
+    for source in [
+        "eval('super.x')",
+        "eval('new.target')",
+        "(0, eval)('return')",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+}
+
+/// Locals may live in registers; these all have to reach the same variable.
+#[test]
+fn eval_with_arguments_and_closures_share_their_locals() {
+    Engine::new(Limits::default())
+        .eval(
+            "function f(a) { var x = 1, get = () => x + a; eval('x = 2; a = 3'); if (get() !== 5) throw 'eval ' + get();
+               if (arguments.length !== 1 || arguments[0] !== 0) throw 'arguments';
+               with ({ y: 1 }) { x = y + 6; } if (get() !== 10 || eval('x') !== 7) throw 'with';
+               for (let i = 0; i < 2; i++) { eval('x += i') } return x }
+             if (f(0) !== 8) throw 'loop';
+             function g() { var n = 0; function h() { n++ } h(); return eval('h(), n') }
+             if (g() !== 2) throw 'closure';",
+        )
+        .unwrap();
 }

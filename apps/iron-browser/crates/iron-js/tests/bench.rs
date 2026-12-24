@@ -1,4 +1,6 @@
 //! `cargo test --release -p iron-js --test bench -- --ignored --nocapture`
+//!
+//! `BENCH_ONLY=loop` runs one workload.
 use iron_js::{Engine, Limits};
 use std::time::Instant;
 
@@ -30,6 +32,22 @@ const WORKLOADS: &[(&str, &str)] = &[
     (
         "regex",
         "var re=/(\\d+)-(\\w+)/,s=0; for(var i=0;i<60000;i++){var m=re.exec('id '+i+'-abc'); s+=m[1].length}",
+    ),
+    (
+        "string-index",
+        "var s='abcdefghij'.repeat(5000),h=0; for(var i=0;i<s.length;i++){h=(h+s.charCodeAt(i)+s[i].length+s.slice(i,i+3).length)|0}",
+    ),
+    (
+        "string-unicode",
+        "var s='añ😀déf'.repeat(3000),h=0; for(var i=0;i<s.length;i++){h=(h+s.charCodeAt(i))|0} for(var i=0;i<2000;i++)h+=s.indexOf('é',i*7)",
+    ),
+    (
+        "split-replace",
+        "var s='alpha, beta, gamma, delta; '.repeat(500),n=0; for(var k=0;k<40;k++){n+=s.split(', ').length+s.replace(/a/g,'A').length+s.replaceAll('beta','B').length+s.split(/[,;] */).join('|').toUpperCase().length}",
+    ),
+    (
+        "regex-long",
+        "var s='lorem ipsum dolor sit amet '.repeat(4000)+'key=value42',n=0; for(var k=0;k<50;k++){n+=/(\\w+)=(\\w+\\d)/.exec(s)[0].length+s.search(/\\d+/)}",
     ),
     (
         "classes",
@@ -70,7 +88,11 @@ fn bench() {
         median(start.collect()),
         engine.live_objects()
     );
+    let only = std::env::var("BENCH_ONLY").ok();
     for (name, code) in WORKLOADS {
+        if only.as_ref().is_some_and(|only| only != name) {
+            continue;
+        }
         let times = (0..5).map(|_| {
             let mut engine = Engine::new(limits());
             let t = Instant::now();
