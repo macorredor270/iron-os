@@ -1784,6 +1784,19 @@ mod corner_tests {
     }
 
     #[test]
+    fn an_outline_is_a_ring_outside_the_box() {
+        let html = "<body style=margin:0><div style='margin:5px;width:9px;height:9px;\
+                    outline:2px solid #ff0000'></div></body>";
+        let doc = iron_html::parse(html).unwrap();
+        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+        let styles = iron_css::cascade(&doc, &ua, &[]);
+        let list = build_display_list(&iron_layout::layout(&doc, &styles, 100, 50));
+        assert!(list.iter().any(
+            |i| matches!(i, DisplayItem::RoundRect { rect, border: 2, .. } if (rect.x, rect.w) == (3, 13))
+        ));
+    }
+
+    #[test]
     fn a_negative_z_index_goes_under_a_background_outside_its_context() {
         let html = "<body style=margin:0><div style=position:relative;background:#0000ff>\
                     <p style=position:absolute;z-index:-1;width:9px;height:9px;background:#ff0000></p>\

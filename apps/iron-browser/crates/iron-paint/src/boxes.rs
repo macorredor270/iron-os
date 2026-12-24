@@ -359,6 +359,25 @@ impl Painter<'_> {
                 inset: false,
             });
         }
+        let ring = b.style.outline.used_width();
+        if ring > 0 {
+            // shortcut: drawn under the background, so a negative offset is
+            // taken as none.
+            let out = b.style.outline_offset.max(0) + ring;
+            list.push(DisplayItem::RoundRect {
+                rect: Rect {
+                    x: bb.x - out,
+                    y: bb.y - out,
+                    w: bb.w + out * 2,
+                    h: bb.h + out * 2,
+                },
+                radius: radius.map(|r| if r > 0 { r + out } else { 0 }),
+                fill: Color::TRANSPARENT,
+                border: ring,
+                border_color: b.style.outline.color.unwrap_or(b.style.color),
+                gradient: None,
+            });
+        }
         let shape = |fill, border, border_color| DisplayItem::RoundRect {
             rect: bb,
             radius,
