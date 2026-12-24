@@ -190,6 +190,10 @@ fn document(xml: &str) -> Result<Document, &'static str> {
         } else {
             let end = rest.find('<').unwrap_or(rest.len());
             let (text, after) = rest.split_at(end);
+            // Only a CDATA section may end so (XML 1.0, 2.4).
+            if text.contains("]]>") {
+                return Err("`]]>` in text");
+            }
             if !open.is_empty() {
                 dom.append_text(parent, &decode(text)?);
             } else if !text.chars().all(is_space) {
