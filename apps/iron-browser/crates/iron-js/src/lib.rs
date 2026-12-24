@@ -83,3 +83,19 @@ impl core::fmt::Display for JsError {
 }
 pub use value::{Attr, Heap, Object, PlainObject, Value};
 pub use vm::{Engine, Limits, NativeFn};
+
+/// Stack in use, counted from where the running script started, past which the
+/// parser and the compiler give up. IRON OS gives a program 1 MiB; the rest is
+/// the host's.
+pub(crate) const MAX_NEST_BYTES: usize = 768 * 1024;
+/// Operators and member accesses in a row: they cost the parser no stack, but
+/// make a tree that deep, which is walked and dropped by recursion.
+pub(crate) const MAX_CHAIN: usize = 5000;
+pub(crate) const TOO_DEEP: &str = "SyntaxError: code is nested too deeply";
+
+/// Roughly where the stack is now.
+#[inline(never)]
+pub(crate) fn stack_mark() -> usize {
+    let here = 0u8;
+    core::ptr::from_ref(core::hint::black_box(&here)) as usize
+}

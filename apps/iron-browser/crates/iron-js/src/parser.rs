@@ -25,7 +25,13 @@ use crate::lexer::{Keyword, Punct, Token, TokenKind};
 
 /// Parse a whole script.
 pub fn parse(src: &str) -> Result<Program, JsError> {
+    parse_from(src, crate::stack_mark())
+}
+
+/// [`parse`], for source met while a script that started at `stack` runs.
+pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
+    parser.stack = stack;
     let program = parser.parse_program()?;
     if !parser.private_uses.is_empty() {
         return Err(parser.error("this private name is not declared"));
@@ -38,6 +44,8 @@ pub fn parse(src: &str) -> Result<Program, JsError> {
 /// What the code around a direct `eval` lets its source say.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EvalContext {
+    /// Where the running script's stack started; 0 means here.
+    pub stack: usize,
     pub new_target: bool,
     pub super_property: bool,
     pub super_call: bool,
@@ -50,6 +58,9 @@ pub(crate) fn parse_eval(src: &str, context: EvalContext) -> Result<Program, JsE
     parser.super_property = context.super_property;
     parser.super_call = context.super_call;
     parser.field_value = context.field;
+    if context.stack != 0 {
+        parser.stack = context.stack;
+    }
     parser.parse_program()
 }
 
@@ -57,6 +68,11 @@ pub struct Parser {
     source: Rc<str>,
     tokens: Vec<Token>,
     pos: usize,
+    /// Where the stack was at the start, and how long a chain has grown.
+    stack: usize,
+    links: usize,
+    /// Where each direct `eval(` is.
+    evals: Vec<usize>,
     /// Each `(` token and its `)`, in the order the `(` come.
     parens: Vec<(usize, usize)>,
     /// Set while parsing the init of a `for` head, where `in` is not an
@@ -115,6 +131,9 @@ impl Parser {
             }
         }
         let mut parser = Parser {
+            stack: crate::stack_mark(),
+            links: 0,
+            evals: Vec::new(),
             parens,
             source: Rc::from(src),
             tokens,
@@ -238,6 +257,7 @@ impl Parser {
         }
         self.check_declarations(&[&body], true)?;
         Ok(Program {
+            evals: core::mem::take(&mut self.evals),
             body,
             source: self.source.clone(),
         })
@@ -361,6 +381,7 @@ impl Parser {
     // ------------------------------------------------------------- statements
 
     fn parse_statement(&mut self) -> Result<Stmt, JsError> {
+        self.descend()?;
         if self.at_punct(Punct::LBrace) {
             return self.parse_nested_block();
         }
@@ -738,22 +759,35 @@ impl Parser {
         Ok(decls)
     }
 
+    /// An `else if` chain is read and built in loops, so its length costs no stack.
     fn parse_if(&mut self) -> Result<Stmt, JsError> {
-        self.bump();
-        self.expect_punct(Punct::LParen)?;
-        let test = self.parse_expression()?;
-        self.expect_punct(Punct::RParen)?;
-        let consequent = self.parse_statement()?;
-        let alternate = if self.eat_kw(Keyword::Else) {
-            Some(Box::new(self.parse_statement()?))
-        } else {
-            None
-        };
-        Ok(Stmt::If {
-            test,
-            consequent: Box::new(consequent),
-            alternate,
-        })
+        let mut arms = Vec::new();
+        let mut last = None;
+        loop {
+            self.bump();
+            self.expect_punct(Punct::LParen)?;
+            let test = self.parse_expression()?;
+            self.expect_punct(Punct::RParen)?;
+            arms.push((test, self.parse_statement()?));
+            if arms.len() > crate::MAX_CHAIN {
+                return Err(self.error(crate::TOO_DEEP));
+            }
+            if !self.eat_kw(Keyword::Else) {
+                break;
+            }
+            if !self.at_kw(Keyword::If) {
+                last = Some(self.parse_statement()?);
+                break;
+            }
+        }
+        while let Some((test, consequent)) = arms.pop() {
+            last = Some(Stmt::If {
+                test,
+                consequent: Box::new(consequent),
+                alternate: last.map(Box::new),
+            });
+        }
+        Ok(last.unwrap_or(Stmt::Empty))
     }
 
     /// `for await (x of y)`, rewritten as a loop over `await iterator.next()`.
@@ -1645,6 +1679,7 @@ impl Parser {
     }
 
     fn parse_binding_target(&mut self) -> Result<Pattern, JsError> {
+        self.descend()?;
         match self.current_kind() {
             TokenKind::Ident(name) => {
                 self.check_name(&name, true)?;
@@ -1749,11 +1784,41 @@ impl Parser {
         result
     }
 
+    /// Refuses source that would overflow the stack.
+    fn descend(&self) -> Result<(), JsError> {
+        if self.stack.abs_diff(crate::stack_mark()) > crate::MAX_NEST_BYTES {
+            return Err(self.error(crate::TOO_DEEP));
+        }
+        Ok(())
+    }
+
+    /// One more node over the last one, in a loop.
+    fn link(&mut self) -> Result<(), JsError> {
+        self.links += 1;
+        if self.links > crate::MAX_CHAIN {
+            return Err(self.error(crate::TOO_DEEP));
+        }
+        Ok(())
+    }
+
     fn parse_assignment(&mut self) -> Result<Expr, JsError> {
+        self.descend()?;
+        // `links` ends as the longest chain inside, not the sum of them.
+        let outer = core::mem::take(&mut self.links);
+        let expr = self.parse_assignment_here();
+        self.links = self.links.max(outer);
+        expr
+    }
+
+    fn parse_assignment_here(&mut self) -> Result<Expr, JsError> {
         if let Some(arrow) = self.try_parse_arrow()? {
             return Ok(arrow);
         }
         let left = self.parse_conditional()?;
+        self.finish_assignment(left)
+    }
+
+    fn finish_assignment(&mut self, left: Expr) -> Result<Expr, JsError> {
         if let Some(op) = self.assign_op() {
             self.bump();
             let value = self.parse_assignment()?;
@@ -1852,19 +1917,41 @@ impl Parser {
         })
     }
 
+    /// `a ? b : c ? d : e` is read and built in loops, like `else if`.
     fn parse_conditional(&mut self) -> Result<Expr, JsError> {
-        let test = self.parse_binary(1)?;
-        if self.eat_punct(Punct::Question) {
+        // The arms are siblings in height: each test starts counting afresh.
+        let before = self.links;
+        let mut last = self.parse_binary(1)?;
+        let mut peak = self.links;
+        let mut arms = Vec::new();
+        while self.eat_punct(Punct::Question) {
+            if arms.len() >= crate::MAX_CHAIN {
+                return Err(self.error(crate::TOO_DEEP));
+            }
+            self.links = before;
             let consequent = self.parse_assignment()?;
             self.expect_punct(Punct::Colon)?;
-            let alternate = self.parse_assignment()?;
-            return Ok(Expr::Conditional {
+            arms.push((last, consequent));
+            if let Some(arrow) = self.try_parse_arrow()? {
+                last = arrow;
+                break;
+            }
+            last = self.parse_binary(1)?;
+            peak = peak.max(self.links);
+            if !self.at_punct(Punct::Question) {
+                last = self.finish_assignment(last)?;
+                break;
+            }
+        }
+        self.links = self.links.max(peak);
+        while let Some((test, consequent)) = arms.pop() {
+            last = Expr::Conditional {
                 test: Box::new(test),
                 consequent: Box::new(consequent),
-                alternate: Box::new(alternate),
-            });
+                alternate: Box::new(last),
+            };
         }
-        Ok(test)
+        Ok(last)
     }
 
     fn binary_op(&self) -> Option<(u8, bool, BinaryOp)> {
@@ -1914,6 +2001,7 @@ impl Parser {
                 precedence + 1
             };
             let right = self.parse_binary(next_minimum)?;
+            self.link()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -1924,6 +2012,7 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, JsError> {
+        self.descend()?;
         let op = match &self.peek().kind {
             TokenKind::Punct(Punct::Not) => Some(UnaryOp::Not),
             TokenKind::Punct(Punct::BitNot) => Some(UnaryOp::BitNot),
@@ -1978,6 +2067,7 @@ impl Parser {
         let mut expr = self.parse_primary()?;
         let mut chain = false;
         loop {
+            self.link()?;
             if self.at_punct(Punct::Dot) {
                 self.bump();
                 let name = self.expect_property_name()?;
@@ -1996,6 +2086,9 @@ impl Parser {
                     optional: false,
                 };
             } else if self.at_punct(Punct::LParen) {
+                if matches!(&expr, Expr::Ident(name) if name == "eval") {
+                    self.evals.push(self.peek().span.start);
+                }
                 let args = self.parse_arguments()?;
                 expr = Expr::Call {
                     callee: Box::new(expr),
@@ -2059,6 +2152,7 @@ impl Parser {
                 break;
             }
         }
+        self.links -= 1;
         Ok(if chain {
             Expr::Chain(Box::new(expr))
         } else {
@@ -2228,6 +2322,7 @@ impl Parser {
     }
 
     fn parse_new(&mut self) -> Result<Expr, JsError> {
+        self.descend()?;
         self.bump();
         if matches!(self.current_kind(), TokenKind::Keyword(Keyword::Import))
             && matches!(self.at(1).kind, TokenKind::Punct(Punct::LParen))
@@ -2245,6 +2340,7 @@ impl Parser {
         }
         let mut callee = self.parse_primary()?;
         loop {
+            self.link()?;
             if self.at_punct(Punct::Dot) {
                 self.bump();
                 let name = self.expect_property_name()?;
@@ -2266,6 +2362,7 @@ impl Parser {
                 break;
             }
         }
+        self.links -= 1;
         let args = if self.at_punct(Punct::LParen) {
             self.parse_arguments()?
         } else {

@@ -138,6 +138,10 @@ impl Attr {
     }
 
     /// A read-only property that cannot be removed.
+    const fn bits(self) -> u8 {
+        self.writable as u8 | (self.enumerable as u8) << 1 | (self.configurable as u8) << 2
+    }
+
     pub const fn frozen() -> Attr {
         Attr {
             writable: false,
@@ -150,9 +154,11 @@ impl Attr {
 /// Properties past this count get an index; a scan wins below it.
 const INDEXED: usize = 12;
 /// Objects with more properties than this stop sharing their shape.
-const SHARED: usize = 24;
+const SHARED: usize = 48;
 /// Most ways out of a shared shape: past it, objects are being used as maps.
-const FAN_OUT: usize = 32;
+/// The empty one is where every kind of object starts, so it takes many more.
+const FAN_OUT: usize = 64;
+const ROOT_FAN_OUT: usize = 4096;
 /// Size of the property cache, a power of two.
 const CACHE: usize = 1024;
 
@@ -238,20 +244,28 @@ impl Shape {
             return None;
         }
         let mut next = self.next.borrow_mut();
-        let known = next.iter().find(
-            |shape| matches!(shape.keys.last(), Some((name, a)) if &**name == key && *a == attr),
-        );
-        if let Some(shape) = known {
-            return Some(shape.clone());
-        }
-        if next.len() >= FAN_OUT {
+        // In order of the key each adds, to be found by halves.
+        let found = next.binary_search_by(|shape| match shape.keys.last() {
+            Some((name, a)) => (**name).cmp(key).then(a.bits().cmp(&attr.bits())),
+            None => core::cmp::Ordering::Less,
+        });
+        let at = match found {
+            Ok(at) => return Some(next[at].clone()),
+            Err(at) => at,
+        };
+        let most = if self.keys.is_empty() {
+            ROOT_FAN_OUT
+        } else {
+            FAN_OUT
+        };
+        if next.len() >= most {
             return None;
         }
         let mut keys = Vec::with_capacity(self.keys.len() + 1);
         keys.extend_from_slice(&self.keys);
         keys.push((Rc::from(key), attr));
         let shape = Rc::new(Shape::new(keys, true));
-        next.push(shape.clone());
+        next.insert(at, shape.clone());
         Some(shape)
     }
 
@@ -426,6 +440,29 @@ pub struct Hit {
     depth: u8,
     /// For a global: how many `let`/`const` names there were.
     stamp: u32,
+}
+
+/// What one instruction remembers about the property it names.
+#[derive(Clone, Debug, Default)]
+pub struct Site {
+    pub(crate) hit: Cell<Hit>,
+    added: RefCell<Option<Box<Added>>>,
+}
+
+impl PartialEq for Site {
+    fn eq(&self, other: &Site) -> bool {
+        self.hit == other.hit
+    }
+}
+
+/// A write that adds the property: from which shape, past which prototypes,
+/// none of which has it, to which shape.
+#[derive(Clone, Debug)]
+struct Added {
+    from: u32,
+    protos: [(ObjId, u32); 4],
+    depth: u8,
+    to: Rc<Shape>,
 }
 
 /// An entry of the cache for keys that are computed.
@@ -967,6 +1004,14 @@ impl Heap {
         heap
     }
 
+    /// The elements of an array that `push` and `pop` may change directly.
+    pub(crate) fn dense(&mut self, id: ObjId) -> Option<&mut Vec<Value>> {
+        if self.has_extras(id) || self.sealed.contains(&id) {
+            return None;
+        }
+        self.array_mut(id)
+    }
+
     /// Turns the proxy `id` into the page's `document.all`.
     pub fn undefined_like(&mut self, id: ObjId) -> Value {
         if let Some(&Object::Proxy {
@@ -1048,6 +1093,10 @@ impl Heap {
         let mut envs: Vec<Rc<ScopeEnv>> = Vec::new();
         let mut weak: Vec<ObjId> = Vec::new();
         roots.iter().for_each(|value| push(&mut work, value));
+        // The values waiting for a weak key, and how many collections of
+        // `weak` have been read into it.
+        let mut waiting: BTreeMap<ObjId, Vec<ObjId>> = BTreeMap::new();
+        let mut read = 0;
         loop {
             while let Some(id) = work.pop() {
                 let index = id as usize;
@@ -1055,6 +1104,9 @@ impl Heap {
                     continue;
                 }
                 marks[index] = true;
+                if !waiting.is_empty() {
+                    work.extend(waiting.remove(&id).into_iter().flatten());
+                }
                 if let Some(fields) = self.fields(id) {
                     for value in &fields.props.values {
                         push(&mut work, value);
@@ -1130,18 +1182,21 @@ impl Heap {
                 }
                 None => {
                     // The value of a weak key lives as long as the key does.
-                    for id in &weak {
+                    // Each entry is read once, however long their chain.
+                    for id in &weak[read..] {
                         if let Some(Object::Collection { entries, .. }) = self.get(*id) {
                             for (key, value) in entries.list.values() {
-                                if let (Value::Object(key), Value::Object(value)) = (key, value)
-                                    && marks[*key as usize]
-                                    && !marks[*value as usize]
-                                {
-                                    work.push(*value);
+                                if let (Value::Object(key), Value::Object(value)) = (key, value) {
+                                    if marks[*key as usize] {
+                                        work.push(*value);
+                                    } else {
+                                        waiting.entry(*key).or_default().push(*value);
+                                    }
                                 }
                             }
                         }
                     }
+                    read = weak.len();
                     if work.is_empty() {
                         break;
                     }
@@ -1331,24 +1386,85 @@ impl Heap {
         }
     }
 
+    /// Repeats the addition `site` made last, if every shape is the same.
+    fn add_again(&mut self, id: ObjId, site: &Site, value: &Value) -> bool {
+        let added = site.added.borrow();
+        let Some(added) = added.as_deref() else {
+            return false;
+        };
+        let Some(fields) = self.plain(id) else {
+            return false;
+        };
+        if fields.props.id() != added.from {
+            return false;
+        }
+        let mut next = fields.prototype;
+        for &(proto, shape) in &added.protos[..usize::from(added.depth)] {
+            let Some(fields) = self.plain(proto).filter(|_| next == Some(proto)) else {
+                return false;
+            };
+            if fields.props.id() != shape {
+                return false;
+            }
+            next = fields.prototype;
+        }
+        if next.is_some() || self.sealed.contains(&id) {
+            return false;
+        }
+        let Some(Some(Object::Plain(fields))) = self.objects.get_mut(id as usize) else {
+            return false;
+        };
+        fields.props.shape = Some(added.to.clone());
+        fields.props.values.push(value.clone());
+        true
+    }
+
+    /// [`Heap::fast_add`], remembered when the shapes are shared ones.
+    fn add_at(&mut self, id: ObjId, key: &str, site: &Site, value: &Value) -> bool {
+        let Some(fields) = self.plain(id) else {
+            return false;
+        };
+        let from = fields.props.id();
+        let mut next = fields.prototype;
+        let mut protos = [(0, 0); 4];
+        let mut depth = 0;
+        while let Some(proto) = next
+            && depth < protos.len()
+            && let Some(fields) = self.plain(proto)
+        {
+            protos[depth] = (proto, fields.props.id());
+            depth += 1;
+            next = fields.prototype;
+        }
+        if !self.fast_add(id, key, value) {
+            return false;
+        }
+        if next.is_none()
+            && let Some(to) = self.plain(id).and_then(|f| f.props.shape.clone())
+            && to.shared
+        {
+            *site.added.borrow_mut() = Some(Box::new(Added {
+                from,
+                protos,
+                depth: depth as u8,
+                to,
+            }));
+        }
+        true
+    }
+
     /// Writes an own data property of a plain object, or adds it; false leaves
     /// the write to `[[Set]]`.
-    pub(crate) fn set_field(
-        &mut self,
-        id: ObjId,
-        key: &str,
-        site: &Cell<Hit>,
-        value: &Value,
-    ) -> bool {
-        if self.write_slot(id, &site.get(), value) {
+    pub(crate) fn set_field(&mut self, id: ObjId, key: &str, site: &Site, value: &Value) -> bool {
+        if self.write_slot(id, &site.hit.get(), value) || self.add_again(id, site, value) {
             return true;
         }
         match self.learn(id, key) {
             Some((hit, _)) if hit.depth == 0 => {
-                site.set(hit);
+                site.hit.set(hit);
                 self.write_slot(id, &hit, value)
             }
-            _ => self.fast_add(id, key, value),
+            _ => self.add_at(id, key, site, value),
         }
     }
 
@@ -1655,6 +1771,26 @@ impl Heap {
     /// Whether an array has anything besides its elements, accessors included.
     pub(crate) fn has_extras(&self, id: ObjId) -> bool {
         self.extras.contains_key(&id)
+    }
+
+    /// Whether no prototype of `id` has an index property: a hole is then absent.
+    pub(crate) fn bare_prototypes(&self, id: ObjId) -> bool {
+        self.chain(id).skip(1).all(|owner| {
+            let (elements, named) = match self.get(owner) {
+                Some(Object::Array(elements)) => (elements.len(), self.extras.get(&owner)),
+                Some(Object::Plain(plain)) if self.primitive_of(owner).is_none() => {
+                    (0, Some(plain))
+                }
+                _ => return false,
+            };
+            elements == 0
+                && named.is_none_or(|object| {
+                    object
+                        .props
+                        .iter()
+                        .all(|(key, _, _)| array_index(key).is_none())
+                })
+        })
     }
 
     pub fn getter(&self, id: ObjId, key: &str) -> Option<Value> {
