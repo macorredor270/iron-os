@@ -25,7 +25,20 @@ use crate::lexer::{Keyword, Punct, Token, TokenKind};
 
 /// Parse a whole script.
 pub fn parse(src: &str) -> Result<Program, JsError> {
-    Parser::new(src)?.parse_program()
+    let mut parser = Parser::new(src)?;
+    let program = parser.parse_program()?;
+    if !parser.private_uses.is_empty() {
+        return Err(parser.error("this private name is not declared"));
+    }
+    Ok(program)
+}
+
+/// Direct `eval` code: the class around it may declare its private names and
+/// allow its `super(…)`.
+pub(crate) fn parse_eval(src: &str) -> Result<Program, JsError> {
+    let mut parser = Parser::new(src)?;
+    parser.super_call = true;
+    parser.parse_program()
 }
 
 pub struct Parser {
@@ -37,6 +50,10 @@ pub struct Parser {
     no_in: bool,
     /// Inside a field initialiser, where `arguments` is an early error.
     field_value: bool,
+    /// Private names used and not yet found declared by a class around.
+    private_uses: Vec<String>,
+    /// Whether `super(…)` is allowed: in a derived constructor and its arrows.
+    super_call: bool,
     /// Set by any `await`. A module that has one is evaluated as asynchronous.
     // shortcut: an `await` inside a function counts too, which only lets later
     // siblings not queue behind that module; track function depth if it matters.
@@ -71,6 +88,8 @@ impl Parser {
             pos: 0,
             no_in: false,
             field_value: false,
+            private_uses: Vec::new(),
+            super_call: false,
             saw_await: false,
             functions: 0,
             loops: 0,
@@ -100,6 +119,8 @@ impl Parser {
             TokenKind::Keyword(k @ (Keyword::Yield | Keyword::Await)) => *k,
             TokenKind::Ident(name) if name == "yield" => Keyword::Yield,
             TokenKind::Ident(name) if name == "await" => Keyword::Await,
+            TokenKind::Reserved(name) if name == "yield" => Keyword::Yield,
+            TokenKind::Reserved(name) if name == "await" => Keyword::Await,
             _ => return,
         };
         let is_name = match keyword {
@@ -122,6 +143,10 @@ impl Parser {
                 ),
             },
         };
+        // Spelled with escapes it is a name or nothing.
+        if !is_name && matches!(token.kind, TokenKind::Reserved(_)) {
+            return;
+        }
         self.tokens[self.pos].kind = if is_name {
             TokenKind::Ident(String::from(if keyword == Keyword::Yield {
                 "yield"
@@ -282,6 +307,9 @@ impl Parser {
         match kind {
             TokenKind::Ident(name) | TokenKind::Reserved(name) => {
                 self.bump();
+                if name.starts_with("@@#") {
+                    self.private_uses.push(name.clone());
+                }
                 Ok(name)
             }
             TokenKind::Keyword(keyword) => {
@@ -960,6 +988,7 @@ impl Parser {
             let expr = self.parse_expression_no_in()?;
             if self.at_kw(Keyword::In) || self.at_ident("of") {
                 let of = self.at_ident("of");
+                self.check_target(&expr)?;
                 self.bump();
                 let right = if of {
                     self.parse_assignment()?
@@ -1121,6 +1150,9 @@ impl Parser {
             None
         };
         self.expect_punct(Punct::LBrace)?;
+        // The heritage does not see this class's names.
+        let uses = self.private_uses.len();
+        let derived = super_class.is_some();
         let mut members = Vec::new();
         // Private names declared, and whether an accessor may still pair.
         let mut private: BTreeMap<String, Option<(MethodKind, bool)>> = BTreeMap::new();
@@ -1244,7 +1276,11 @@ impl Parser {
                 members.push(class_initialiser(is_static, key, alloc::vec![assign]));
                 continue;
             }
-            let function = self.parse_method_function(is_async, is_generator)?;
+            let constructor = !is_static && matches!(&key, PropKey::Ident(n) if n == "constructor");
+            let outer = core::mem::replace(&mut self.super_call, derived && constructor);
+            let function = self.parse_method_function(is_async, is_generator);
+            self.super_call = outer;
+            let function = function?;
             if !is_static
                 && let PropKey::Ident(ref n) = key
                 && n == "constructor"
@@ -1258,6 +1294,9 @@ impl Parser {
                 function: Box::new(function),
             });
         }
+        let outside = self.private_uses.split_off(uses);
+        self.private_uses
+            .extend(outside.into_iter().filter(|n| !private.contains_key(n)));
         self.expect_punct(Punct::RBrace)?;
         Ok(Class {
             span: self.span_from(start),
@@ -1327,7 +1366,10 @@ impl Parser {
             return Err(self.error("a function declaration needs a name"));
         };
         self.check_name(&name, true)?;
-        let (params, body) = self.function_parts(is_generator, is_async)?;
+        let outer = core::mem::replace(&mut self.super_call, false);
+        let parts = self.function_parts(is_generator, is_async);
+        self.super_call = outer;
+        let (params, body) = parts?;
         Ok(Function {
             span: self.span_from(start),
             name: Some(name),
@@ -1353,7 +1395,10 @@ impl Parser {
         if let Some(name) = &name {
             self.check_name(name, true)?;
         }
-        let (params, body) = self.function_parts(is_generator, is_async)?;
+        let outer = core::mem::replace(&mut self.super_call, false);
+        let parts = self.function_parts(is_generator, is_async);
+        self.super_call = outer;
+        let (params, body) = parts?;
         Ok(Function {
             span: self.span_from(start),
             name,
@@ -1674,8 +1719,24 @@ impl Parser {
                 }
                 Ok(())
             }
-            // Objects are checked by the compiler.
-            Expr::Object(_) => Ok(()),
+            Expr::Object(props) => {
+                for (i, prop) in props.iter().enumerate() {
+                    match prop {
+                        ObjectProp::KeyValue { value, .. } => self.check_target(value)?,
+                        ObjectProp::Shorthand(name) => {
+                            self.check_target(&Expr::Ident(name.clone()))?;
+                        }
+                        ObjectProp::Spread(e)
+                            if i + 1 == props.len()
+                                && matches!(e, Expr::Ident(_) | Expr::Member { .. }) =>
+                        {
+                            self.check_target(e)?;
+                        }
+                        _ => return Err(self.error("invalid destructuring target")),
+                    }
+                }
+                Ok(())
+            }
             _ => Err(self.error("invalid assignment target")),
         }
     }
@@ -1985,6 +2046,9 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::Super) => {
                 self.bump();
+                if self.at_punct(Punct::LParen) && !self.super_call {
+                    return Err(self.error("`super()` outside a derived constructor"));
+                }
                 Ok(Expr::Super)
             }
             TokenKind::Keyword(Keyword::True) => {

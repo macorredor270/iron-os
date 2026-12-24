@@ -435,9 +435,7 @@ impl<'a> Lexer<'a> {
                     match Keyword::lookup(&name) {
                         // A reserved word spelled with escapes is only a
                         // property name. `yield` and `await` depend on context.
-                        Some(k) if escaped && !matches!(k, Keyword::Yield | Keyword::Await) => {
-                            TokenKind::Reserved(name)
-                        }
+                        Some(_) if escaped => TokenKind::Reserved(name),
                         Some(keyword) => TokenKind::Keyword(keyword),
                         None => TokenKind::Ident(name),
                     }
