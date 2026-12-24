@@ -2045,6 +2045,22 @@ mod tests {
     }
 
     #[test]
+    fn thousands_of_custom_properties_fit_the_step_budget() {
+        let source = "<body><p id='a' style='content:\"a;b\";x:url(c;d); color:red;color:blue'></p><script>\
+            var a=document.getElementById('a'),s=a.style,r=[s.length,s.color,s.content,s.getPropertyValue('x')];\
+            for(var i=0;i<3000;i++)s.setProperty('--c'+i,'#aabbcc');\
+            s.setProperty('--c0','1');s.removeProperty('--c1');\
+            a.textContent=r.concat(s.length,s.getPropertyValue('--c0'),s.getPropertyValue('--c2999')).join('|');</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.ran, 1, "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "3|blue|\"a;b\"|url(c;d)|3002|1|#aabbcc"
+        );
+    }
+
+    #[test]
     fn math_elements_have_their_own_class() {
         let source = "<body><p id='a'></p><math id='m'></math><script>\
             document.getElementById('a').textContent=\

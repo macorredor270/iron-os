@@ -499,22 +499,28 @@
 
   // ---- styles ----
   // Splits at a character, outside quotes and brackets.
+  // One `split` over the whole text: reading it a character at a time copies it
+  // each time, which a long style attribute makes quadratic.
+  var CSS_MARKS = /(\\[^]|["'()\[\]{}; ])/;
   function splitCss(text, mark) {
-    var out = [], from = 0, depth = 0, quote = '';
-    for (var i = 0; i < text.length; i += 1) {
-      var c = text.charAt(i);
-      if (c === '\\') i += 1;
-      else if (quote) { if (c === quote) quote = ''; }
-      else if (c === '"' || c === "'") quote = c;
-      else if (c === '(' || c === '[' || c === '{') depth += 1;
-      else if (c === ')' || c === ']' || c === '}') depth -= 1;
-      else if (c === mark && !depth) { out.push(text.slice(from, i)); from = i + 1; }
+    var out = [], part = '', depth = 0, quote = '';
+    var tokens = text.split(CSS_MARKS);
+    for (var i = 0; i < tokens.length; i += 1) {
+      var c = tokens[i];
+      if (c.length === 1) {
+        if (quote) { if (c === quote) quote = ''; }
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[' || c === '{') depth += 1;
+        else if (c === ')' || c === ']' || c === '}') depth -= 1;
+        else if (c === mark && !depth) { out.push(part); part = ''; continue; }
+      }
+      part += c;
     }
-    out.push(text.slice(from));
+    out.push(part);
     return out;
   }
   function declarations(text) {
-    var out = [];
+    var out = [], at = new Map();
     splitCss(text.replace(/\/\*[^]*?\*\//g, ''), ';').forEach(function (part) {
       var colon = part.indexOf(':');
       if (colon < 1) return;
@@ -522,11 +528,14 @@
       if (name.slice(0, 2) !== '--') name = name.toLowerCase();
       var important = /\s*!\s*important$/i.exec(value);
       if (important) value = value.slice(0, important.index);
-      out = out.filter(function (d) { return d[0] !== name; });
-      if (value) out.push([name, value, important ? 'important' : '']);
+      // The last one wins, and takes its place in the order.
+      if (at.has(name)) out[at.get(name)] = null;
+      at.delete(name);
+      if (value) { at.set(name, out.length); out.push([name, value, important ? 'important' : '']); }
     });
-    return out;
+    return out.filter(Boolean);
   }
+  function written(d) { return d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';'; }
   var SIDES = ['top', 'right', 'bottom', 'left'];
   // `margin: 1px 2px` seen as `margin-left`.
   function fromShorthand(all, name) {
@@ -542,13 +551,21 @@
     // What is declared, read again when the text it came from changes.
     $all() {
       var text = this.$text();
-      if (this.$seen !== text) { this.$seen = text; this.$parsed = declarations(text); }
+      if (this.$seen !== text) this.$keep(text, declarations(text), false);
       return this.$parsed;
     }
-    get cssText() { return this.$all().map(function (d) { return d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';'; }).join(' '); }
+    // `ours`: the text is exactly how `all` is written, so one can be appended.
+    $keep(text, all, ours) {
+      var at = new Map();
+      for (var i = 0; i < all.length; i += 1) at.set(all[i][0], i);
+      this.$seen = text; this.$parsed = all; this.$at = at; this.$ours = ours;
+    }
+    get cssText() { return this.$all().map(written).join(' '); }
     set cssText(value) { this.$save(declarations(String(value))); }
     $save(all) {
-      this.$store(all.map(function (d) { return d[0] + ': ' + d[1] + (d[2] ? ' !important' : '') + ';'; }).join(' '));
+      var text = all.map(written).join(' ');
+      this.$store(text);
+      this.$keep(this.$text(), all, this.$text() === text);
     }
     get length() { return this.$all().length; }
     get parentRule() { return null; }
@@ -570,16 +587,22 @@
       value = value === null || value === undefined ? '' : String(value).trim();
       if (!value) { this.removeProperty(name); return; }
       if (/[;{}]/.test(splitCss(value, ';')[1] === undefined ? '' : ';')) return;
-      var all = this.$all().slice(), entry = [name, value, priority ? 'important' : ''];
-      for (var i = 0; i < all.length; i += 1) {
-        if (all[i][0] === name) {
-          if (all[i][1] === value && all[i][2] === entry[2]) return;
-          all[i] = entry;
-          return this.$save(all);
-        }
+      var all = this.$all(), entry = [name, value, priority ? 'important' : ''], i = this.$at.get(name);
+      if (i !== undefined) {
+        if (all[i][1] === value && all[i][2] === entry[2]) return;
+        all = all.slice();
+        all[i] = entry;
+        return this.$save(all);
       }
+      if (!this.$ours || !all.length) return this.$save(all.concat([entry]));
+      // A new name goes at the end: a script that sets thousands of custom
+      // properties does not write the earlier ones again each time.
+      var text = this.$seen + ' ' + written(entry);
+      this.$store(text);
+      if (this.$text() !== text) { this.$seen = undefined; return; }
+      this.$at.set(name, all.length);
       all.push(entry);
-      this.$save(all);
+      this.$seen = text;
     }
     removeProperty(name) {
       name = this.$name(name);
