@@ -102,6 +102,8 @@ struct Shell {
     jobs: Vec<Job>,
     done: Vec<(isize, i32)>,
     pgid: usize,
+    /// `$$`; subshells keep the value of the shell that forked them.
+    pid: usize,
     modes: Option<sys::Termios>,
     job_control: bool,
     interactive: bool,
@@ -124,7 +126,7 @@ impl Shell {
     fn get(&self, name: &str) -> Option<String> {
         match name {
             "?" => return Some(self.status.to_string()),
-            "$" => return Some(self.pgid.to_string()),
+            "$" => return Some(self.pid.to_string()),
             "#" => return Some(self.positional.len().to_string()),
             "!" => return Some(self.last_background.to_string()),
             "0" => return Some(self.name.clone()),
@@ -341,12 +343,14 @@ impl Shell {
     }
 
     /// Reads commands from standard input until it ends.
-    fn repl(&mut self) {
+    fn repl(&mut self, quiet: bool) {
         let mut history = self.modes.is_some().then(|| {
             let home = self.get("HOME").unwrap_or_default();
             editor::History::load(Some(format!("{home}/.iron_history")))
         });
-        write(1, "IRON OS user shell\nType 'help' for commands.\n");
+        if !quiet {
+            write(1, "IRON OS user shell\nType 'help' for commands.\n");
+        }
         let mut pending = String::new();
         loop {
             self.reap();
@@ -377,7 +381,8 @@ impl Shell {
                     }
                 }
             } else {
-                if pending.is_empty() {
+                if quiet {
+                } else if pending.is_empty() {
                     write(1, "\x1b[1;36miron\x1b[0m ");
                     write(1, &cwd());
                     write(1, " $ ");
@@ -473,8 +478,8 @@ fn read_script(path: &str) -> Result<String, i64> {
 pub fn main() -> i32 {
     let mut shell = Shell {
         pgid: sys::getpgrp().unwrap_or(sys::getpid()),
+        pid: sys::getpid(),
         modes: sys::tcgetattr(0).ok(),
-        job_control: true,
         name: String::from("iron-shell"),
         ..Shell::default()
     };
@@ -491,29 +496,40 @@ pub fn main() -> i32 {
             shell.export(name);
         }
     }
-    let _ = sys::sigaction(2, on_signal as *const () as usize, 0);
-    let _ = sys::sigaction(sys::SIGTSTP, 1, 0);
-    let _ = sys::sigaction(sys::SIGTTIN, 1, 0);
-    let _ = sys::sigaction(sys::SIGTTOU, 1, 0);
-
     let mut args: Vec<String> = iron_rt::args().skip(1).map(str::to_string).collect();
-    let mut command = false;
-    while let Some(flag) = args.first().filter(|a| a.len() > 1 && a.starts_with('-')) {
-        let flag = flag.clone();
+    let (mut command, mut stdin) = (false, false);
+    // `-ec`, `+x`, `-o pipefail`: flags may be grouped, as in `set`.
+    while let Some(word) = args
+        .first()
+        .filter(|a| a.len() > 1 && a.starts_with(['-', '+']))
+    {
+        let word = word.clone();
         args.remove(0);
-        if flag == "--" {
+        if word == "--" {
             break;
         }
-        if flag == "-c" {
-            command = true;
-        } else if flag == "-o" && !args.is_empty() {
-            let option = args.remove(0);
-            shell.set_options(&[flag, option]);
-        } else if shell.set_options(&[flag]) != 0 {
-            return 2;
+        if word == "--login" {
+            continue;
+        }
+        for flag in word.chars().skip(1) {
+            match flag {
+                'c' => command = true,
+                's' => stdin = true,
+                // Whether it is interactive follows from the arguments.
+                'i' | 'l' => {}
+                _ => {
+                    let mut option = alloc::vec![format!("{}{flag}", &word[..1])];
+                    if flag == 'o' && !args.is_empty() {
+                        option.push(args.remove(0));
+                    }
+                    if shell.set_options(&option) != 0 {
+                        return 2;
+                    }
+                }
+            }
         }
     }
-    if command || !args.is_empty() {
+    if command || (!stdin && !args.is_empty()) {
         if args.is_empty() {
             diagnostic("-c: expected a command");
             return 2;
@@ -540,8 +556,18 @@ pub fn main() -> i32 {
         shell.source(&text);
         shell.reap();
     } else {
-        shell.interactive = true;
-        shell.repl();
+        // Only here: a script or `-c` keeps its children in its own process
+        // group and dies on Ctrl+C like any other program.
+        shell.positional = args;
+        // `sh -s` fed by a program is a script: no banner, no prompts.
+        let quiet = stdin && shell.modes.is_none();
+        shell.job_control = !quiet;
+        shell.interactive = !quiet;
+        let _ = sys::sigaction(2, on_signal as *const () as usize, 0);
+        for signal in [sys::SIGTSTP, sys::SIGTTIN, sys::SIGTTOU] {
+            let _ = sys::sigaction(signal, 1, 0);
+        }
+        shell.repl(quiet);
     }
     shell.exit(shell.status)
 }

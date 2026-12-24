@@ -4,7 +4,13 @@
 
 extern crate std;
 
-use std::{format, process::Command, string::String, vec::Vec};
+use std::{
+    format,
+    io::Write,
+    process::{Command, Stdio},
+    string::String,
+    vec::Vec,
+};
 
 const CASES: &[(&str, &str)] = &[
     ("echo a  'b  c' \"d$((1+2))\"", "a b  c d3\n"),
@@ -133,9 +139,15 @@ const CASES: &[(&str, &str)] = &[
     ),
     ("r() { r; }; r; echo no", ""),
     ("echo 'ñandú €' ${#HOME}", "ñandú € 4\n"),
+    ("echo ~ ~/x", "/tmp /tmp/x\n"),
+    (
+        "/bin/sh -c 'kill -9 $$'; echo $?; /nonexistent; echo $?; /etc/passwd; echo $?",
+        "137\n127\n126\n",
+    ),
 ];
 
 fn shell() -> std::path::PathBuf {
+    // Cargo locks the target directory, so both tests may call this.
     let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sh-test");
     let status = Command::new(env!("CARGO"))
         .args(["build", "--release", "--bin", "iron-shell"])
@@ -178,4 +190,54 @@ fn scripts() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Arguments, standard input, expected output and exit status.
+#[test]
+fn invocation() {
+    let shell = shell();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sh-test/args.sh");
+    std::fs::write(&script, "echo ${0##*/} \"$@\"; exit 4\n").unwrap();
+    let script = script.to_str().unwrap();
+    for (args, input, expected, code) in [
+        (
+            &["-c", "echo $0 $# $2", "name", "a", "b"][..],
+            "",
+            "name 2 b\n",
+            0,
+        ),
+        (&["-ec", "false; echo no"], "", "", 1),
+        (&["-o", "pipefail", "-c", "false | true"], "", "", 1),
+        (&["-c", "nonexistent-command"], "", "", 127),
+        (&["-c", "/etc/passwd"], "", "", 126),
+        (&["-c", "kill -TERM $$"], "", "", -1),
+        (&[script, "x y", "z"], "", "args.sh x y z\n", 4),
+        (&["/nonexistent"], "", "", 127),
+        (&["-s", "p", "q"], "echo $2 $1\nexit 5\n", "q p\n", 5),
+    ] {
+        let mut child = Command::new(&shell)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A shell that reads no input may be gone already.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let output = child.wait_with_output().unwrap();
+        let got = String::from_utf8_lossy(&output.stdout);
+        // Piped input still prints the prompt, as it always has.
+        let got: String = got
+            .split_inclusive('\n')
+            .map(|line| line.rsplit("$ ").next().unwrap())
+            .filter(|line| !line.contains('\x1b'))
+            .collect();
+        assert_eq!(
+            (got.as_str(), output.status.code().unwrap_or(-1)),
+            (expected, code),
+            "{args:?}"
+        );
+    }
 }
