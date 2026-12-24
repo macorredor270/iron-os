@@ -1820,3 +1820,180 @@ mod strerror_tests {
         assert_eq!(strerror(999), "Unknown error");
     }
 }
+
+// --- Calls used by the ironbox tools ---
+
+#[cfg(target_arch = "x86_64")]
+mod nr_tools {
+    pub const FCHOWNAT: usize = 260;
+    pub const FTRUNCATE: usize = 77;
+    pub const GETUID: usize = 102;
+    pub const GETGID: usize = 104;
+    pub const GETGROUPS: usize = 115;
+    pub const STATFS: usize = 137;
+    pub const SYNC: usize = 162;
+    pub const SCHED_GETAFFINITY: usize = 204;
+}
+#[cfg(target_arch = "x86")]
+mod nr_tools {
+    pub const FCHOWNAT: usize = 298;
+    pub const FTRUNCATE: usize = 194; // ftruncate64
+    pub const GETUID: usize = 199;
+    pub const GETGID: usize = 200;
+    pub const GETGROUPS: usize = 205;
+    pub const STATFS: usize = 268; // statfs64
+    pub const SYNC: usize = 36;
+    pub const SCHED_GETAFFINITY: usize = 242;
+}
+#[cfg(target_arch = "aarch64")]
+mod nr_tools {
+    pub const FCHOWNAT: usize = 54;
+    pub const FTRUNCATE: usize = 46;
+    pub const GETUID: usize = 174;
+    pub const GETGID: usize = 176;
+    pub const GETGROUPS: usize = 158;
+    pub const STATFS: usize = 43;
+    pub const SYNC: usize = 81;
+    pub const SCHED_GETAFFINITY: usize = 123;
+}
+
+/// `u32::MAX` leaves that id unchanged.
+pub fn fchownat(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), i64> {
+    const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+    with_cstr(path, |ptr| {
+        // SAFETY: NUL-terminated path, plain integer arguments.
+        check(unsafe {
+            syscall6(
+                nr_tools::FCHOWNAT,
+                AT_FDCWD as usize,
+                ptr as usize,
+                uid as usize,
+                gid as usize,
+                if follow { 0 } else { AT_SYMLINK_NOFOLLOW },
+                0,
+            )
+        })
+    })
+    .map(|_| ())
+}
+
+pub fn ftruncate(fd: usize, len: u64) -> Result<(), i64> {
+    // i386 passes the 64-bit length in two registers.
+    let high = if cfg!(target_arch = "x86") {
+        (len >> 32) as usize
+    } else {
+        0
+    };
+    // SAFETY: plain integer arguments.
+    check(unsafe { syscall3(nr_tools::FTRUNCATE, fd, len as usize, high) }).map(|_| ())
+}
+
+pub fn getuid() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { syscall1(nr_tools::GETUID, 0) as u32 }
+}
+
+pub fn getgid() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { syscall1(nr_tools::GETGID, 0) as u32 }
+}
+
+pub fn getgroups(groups: &mut [u32]) -> Result<usize, i64> {
+    // SAFETY: the buffer holds `len` group ids.
+    check(unsafe {
+        syscall2(
+            nr_tools::GETGROUPS,
+            groups.len(),
+            groups.as_mut_ptr() as usize,
+        )
+    })
+}
+
+pub struct StatFs {
+    pub block_size: u64,
+    pub blocks: u64,
+    pub free: u64,
+    pub available: u64,
+}
+
+pub fn statfs(path: &str) -> Result<StatFs, i64> {
+    let mut raw = [0u64; 16];
+    with_cstr(path, |ptr| {
+        let out = raw.as_mut_ptr() as usize;
+        // SAFETY: NUL-terminated path; the buffer is larger than `struct statfs`.
+        check(unsafe {
+            if cfg!(target_arch = "x86") {
+                // statfs64 takes the structure size (84) as its second argument.
+                syscall3(nr_tools::STATFS, ptr as usize, 84, out)
+            } else {
+                syscall2(nr_tools::STATFS, ptr as usize, out)
+            }
+        })
+    })?;
+    Ok(if cfg!(target_arch = "x86") {
+        // u32 type, u32 bsize, then u64 counters.
+        StatFs {
+            block_size: raw[0] >> 32,
+            blocks: raw[1],
+            free: raw[2],
+            available: raw[3],
+        }
+    } else {
+        StatFs {
+            block_size: raw[1],
+            blocks: raw[2],
+            free: raw[3],
+            available: raw[4],
+        }
+    })
+}
+
+pub fn sync() -> Result<(), i64> {
+    // SAFETY: no arguments.
+    check(unsafe { syscall1(nr_tools::SYNC, 0) }).map(|_| ())
+}
+
+/// Bytes written to the CPU mask of the calling process.
+pub fn sched_getaffinity(mask: &mut [u8]) -> Result<usize, i64> {
+    // SAFETY: the buffer holds `len` bytes.
+    check(unsafe {
+        syscall3(
+            nr_tools::SCHED_GETAFFINITY,
+            0,
+            mask.len(),
+            mask.as_mut_ptr() as usize,
+        )
+    })
+}
+
+/// [`execve`] without its argument count and size limits. Returns the errno.
+pub fn execve_all(path: &str, argv: &[&str], envp: &[&str]) -> i64 {
+    let c = |s: &str| {
+        let mut v = alloc::vec::Vec::with_capacity(s.len() + 1);
+        v.extend_from_slice(s.as_bytes());
+        v.push(0);
+        v
+    };
+    let strings: alloc::vec::Vec<_> = core::iter::once(&path)
+        .chain(argv)
+        .chain(envp)
+        .map(|s| c(s))
+        .collect();
+    let pointers = |range: core::ops::Range<usize>| {
+        let mut v: alloc::vec::Vec<*const u8> = strings[range].iter().map(|s| s.as_ptr()).collect();
+        v.push(core::ptr::null());
+        v
+    };
+    let args = pointers(1..1 + argv.len());
+    let env = pointers(1 + argv.len()..strings.len());
+    // SAFETY: all strings and both pointer arrays are NUL-terminated and alive.
+    let result = unsafe {
+        syscall3(
+            nr::EXECVE,
+            strings[0].as_ptr() as usize,
+            args.as_ptr() as usize,
+            env.as_ptr() as usize,
+        )
+    };
+    (-result) as i64
+}

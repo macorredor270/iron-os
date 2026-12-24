@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use iron_box::applets::{self, DirEntry, SysEnv, SysInfo};
+use iron_box::cmd;
 use iron_rt::sys::{
     self, AT_FDCWD, O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY, S_IFDIR, S_IFMT, Stat,
 };
@@ -164,7 +165,16 @@ impl SysEnv for LinuxEnv {
 }
 
 fn main() -> i32 {
-    let args: Vec<&str> = iron_rt::args().collect();
+    let mut args: Vec<&str> = iron_rt::args().collect();
+    let name = args
+        .first()
+        .map_or("", |a| a.rsplit('/').next().unwrap_or(a));
+    if let Some(&(_, standard, tool, help)) = cmd::lookup(name) {
+        match tool {
+            Some(tool) => return cmd::run(tool, help, &args),
+            None => args[0] = standard,
+        }
+    }
     let mut env = LinuxEnv;
     applets::dispatch(&mut env, &args)
 }
