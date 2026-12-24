@@ -384,7 +384,11 @@ mod tests {
         };
         assert_eq!([run.width("iiii"), run.width("WWWW")], [48, 48]);
         let ink = set.glyph('W', 20).unwrap();
-        assert!(ink.x >= -1 && ink.x + ink.width as i32 <= 14);
+        // The bitmap has a blank margin: look at what is painted.
+        let painted = |x: &usize| (0..ink.height).any(|y| ink.at(*x, y) > 0);
+        let first = (0..ink.width).find(painted).unwrap() as i32 + ink.x;
+        let last = (0..ink.width).rfind(painted).unwrap() as i32 + ink.x;
+        assert!(first >= -1 && last < 14, "{first}..{last}");
     }
 
     #[test]

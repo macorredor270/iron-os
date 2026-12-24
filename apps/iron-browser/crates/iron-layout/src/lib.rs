@@ -1841,7 +1841,7 @@ fn layout_fresh(
     if let Some(node) = node.filter(|_| style.flex_container || style.grid_container) {
         align_static(ctx, node, &style, lb.content);
     }
-    if style.position != Position::Static {
+    if style.position != Position::Static || style.stacks {
         place_out_of_flow(ctx, &mut lb, mark, depth, false);
     }
     lb

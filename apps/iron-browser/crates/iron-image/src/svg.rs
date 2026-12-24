@@ -1719,7 +1719,7 @@ mod tests {
 
     #[test]
     fn hsl_colours() {
-        assert_eq!(color("hsl(12, 93%, 43%)", [0; 3]), Some([212, 54, 8]));
+        assert_eq!(color("hsl(12, 93%, 43%)", [0; 3]), Some([212, 48, 8]));
         assert_eq!(color("hsl(240deg 100% 50%)", [0; 3]), Some([0, 0, 255]));
     }
 
