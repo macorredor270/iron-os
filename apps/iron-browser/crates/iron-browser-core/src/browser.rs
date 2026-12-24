@@ -387,9 +387,9 @@ impl Prefetched {
     }
 }
 
-const MAX_IMAGES: usize = 64;
+pub(crate) const MAX_IMAGES: usize = 64;
 const MAX_IMAGE_TOTAL: usize = 16 << 20;
-const MAX_IMAGE_BYTES: usize = 4 << 20;
+pub(crate) const MAX_IMAGE_BYTES: usize = 4 << 20;
 const MAX_IMAGE_PIXELS: usize = 16 << 20;
 const IMAGE_CACHE: usize = 128;
 const MAX_FONTS: usize = 24;
@@ -623,7 +623,7 @@ fn svg_markup(
 
 /// The address of the picture that `<img>` `id` shows in a page of that size:
 /// of the `<source>`s before it in a `<picture>`, else its own.
-fn image_source(dom: &Document, id: NodeId, view: View) -> Option<String> {
+pub(crate) fn image_source(dom: &Document, id: NodeId, view: View) -> Option<String> {
     let first = |e: &iron_dom::ElementData| {
         // A `data:` address holds commas: a candidate ends at white space.
         let address = e.attr("srcset")?.split_whitespace().next()?;
@@ -659,7 +659,7 @@ fn image_source(dom: &Document, id: NodeId, view: View) -> Option<String> {
 }
 
 /// Bytes of a `data:` URL body (`image/png;base64,....` or percent-encoded).
-fn decode_data_url(data: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_data_url(data: &str) -> Option<Vec<u8>> {
     let (meta, body) = data.split_once(',')?;
     if meta.ends_with(";base64") {
         iron_net::x509::base64_decode(body.trim())
@@ -946,15 +946,8 @@ fn pictures(dom: &Document, styles: &StyleMap, view: View) -> Vec<(NodeId, Strin
         })
         .collect();
     let mut hidden = BTreeMap::new();
-    // `new Image()` is never in the tree, but a canvas may draw it.
-    let detached = (0..dom.len()).map(NodeId).filter(|&id| {
-        id != Document::ROOT
-            && dom.parent(id).is_none()
-            && dom.element(id).is_some_and(|e| e.tag == "img")
-    });
     nodes
         .into_iter()
-        .chain(detached)
         .filter_map(|id| {
             // Parents come first.
             let above = dom.parent(id).is_some_and(|p| hidden.contains_key(&p));
@@ -1323,6 +1316,7 @@ impl Browser {
     /// Brings what the document names now (style sheets, pictures) and draws
     /// it again.
     fn refresh(&mut self, loader: &mut dyn Loader) {
+        self.take_pictures();
         let mut dom = core::mem::take(&mut self.dom);
         let url = self.url.clone();
         self.load_stylesheets(&mut dom, &url, loader);
@@ -1487,6 +1481,25 @@ impl Browser {
         self.images = out;
         self.backgrounds = backgrounds;
         self.pictured = (wanted, css);
+    }
+
+    /// Puts what scripts downloaded in the cache the painter reads.
+    fn take_pictures(&mut self) {
+        let Some(js) = self.js.as_ref() else {
+            return;
+        };
+        for (url, (image, moved)) in page_dom::pictures(js) {
+            let slot = partitioned(&self.url, &url);
+            if moved {
+                self.redirected.insert(slot.clone());
+            }
+            if !self.image_cache.iter().any(|(own, _)| *own == slot) {
+                if self.image_cache.len() == IMAGE_CACHE {
+                    self.image_cache.remove(0);
+                }
+                self.image_cache.push((slot, image));
+            }
+        }
     }
 
     /// Hands the decoded pictures to scripts, marking those they may draw
@@ -2552,7 +2565,7 @@ fn resolve_href_display(base: &str, href: &str) -> String {
 
 /// The cache key of `resource` as used by `page`: one site cannot tell what
 /// another has already loaded.
-fn origin(url: &str) -> Option<String> {
+pub(crate) fn origin(url: &str) -> Option<String> {
     Url::parse(url).map(|u| u.origin())
 }
 
@@ -3128,23 +3141,16 @@ mod tests {
     }
 
     #[test]
-    fn a_new_image_is_among_the_pictures() {
+    fn a_new_image_loads_before_its_event_fires() {
         let mut f = files();
-        let page = "<script>new Image().src = 'x.png'</script>";
-        f.0.insert(String::from("/www/i.html"), Vec::from(page.as_bytes()));
+        let gif =
+            "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==";
+        let page = format!(
+            "<p id=o></p><script>var i = new Image(); i.onload = function () {{ \
+             o.textContent = 'ok' + i.naturalWidth }}; i.src = '{gif}'</script>"
+        );
+        f.0.insert(String::from("/www/i.html"), page.into_bytes());
         let b = Browser::with_images(60, 10, "/www/i.html", &mut f, true);
-        let view = b.view;
-        let styles = iron_css::cascade_with(
-            &b.dom,
-            &iron_css::parse_stylesheet(""),
-            &[],
-            view.width,
-            view.height,
-        );
-        assert!(
-            pictures(&b.dom, &styles, view)
-                .iter()
-                .any(|(_, s)| s == "x.png")
-        );
+        assert!(b.dom.dump().contains("ok1"), "{}", b.dom.dump());
     }
 }

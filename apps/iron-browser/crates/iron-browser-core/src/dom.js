@@ -1582,9 +1582,18 @@
     get currentSrc() { return this.src; },
     get x() { return box(this)[0]; },
     get y() { return box(this)[1]; },
-    decode: function decode() { return Promise.resolve(); }
+    decode: function decode() {
+      var image = this;
+      return new Promise(function (resolve, reject) {
+        if (!image.$loading && dom.canvas.call(image, 'source')) return resolve();
+        (image.$decoding || (image.$decoding = [])).push([resolve, reject]);
+        fetchPicture(image);
+      });
+    }
   });
   function imageSize(image, name, at) {
+    var decoded = dom.canvas.call(image, 'source');
+    if (decoded) return decoded[at - 2];
     var value = parseInt(getAttr.call(image, name), 10);
     return isNaN(value) ? box(image)[at] : value;
   }
@@ -2595,6 +2604,23 @@
   };
   // Images and style sheets are the browser's to bring, once scripts rest:
   // the page hears that they arrived without waiting for it.
+  // An <img> waits for its picture: the event loop brings it and answers.
+  var pictures = [];
+  function fetchPicture(element) {
+    element.$loading = true;
+    if (pictures.indexOf(element) < 0) pictures.push(element);
+  }
+  w.$iron_next_picture = function () { return pictures.shift() || null; };
+  w.$iron_picture_done = function (element, ok) {
+    element.$loading = false;
+    element.$fetched = true;
+    var waiting = element.$decoding || [];
+    element.$decoding = null;
+    waiting.forEach(function (pair) {
+      if (ok) pair[0](); else pair[1](new DOMException('The picture cannot be decoded.', 'EncodingError'));
+    });
+    dispatch(element, new Event(ok ? 'load' : 'error'), true);
+  };
   function loaded(element) {
     element.$loading = true;
     later(function () {
@@ -2608,7 +2634,7 @@
     // A new size empties a canvas at once, drawn on again or not.
     if (tag === 'canvas' && (name === 'width' || name === 'height') && element.$context) element.$context.$size();
     if (tag === 'script' && name === 'src') runScript(element);
-    else if (tag === 'img' && name === 'src') loaded(element);
+    else if (tag === 'img' && name === 'src') fetchPicture(element);
     else if (((tag === 'link' && name === 'href') || (tag === 'iframe' && name === 'src')) && element.isConnected) loaded(element);
   }
 
@@ -3656,10 +3682,18 @@
     if (step === 0) return advance('interactive');
     if (step === 1) {
       dispatch(document, new Event('DOMContentLoaded', { bubbles: true }), true);
+      // Pictures someone may look at are brought before the window's `load`:
+      // those with a listener, and all of them on a page with a canvas.
+      var draws = !!dom.query.call(document, 'canvas', true);
+      dom.query.call(document, 'img[src],img[srcset]', false).forEach(function (element) {
+        if (!element.$fetched && (draws || element.$ears || hasAttr.call(element, 'onload'))) fetchPicture(element);
+      });
       return;
     }
     advance('complete');
     dom.query.call(document, 'img,iframe,link[rel~=stylesheet]', false).forEach(function (element) {
+      // A picture hears `load` when it arrives.
+      if (dom.tag.call(element) === 'img') return;
       element.$loading = false;
       if (element.$ears || hasAttr.call(element, 'onload')) dispatch(element, new Event('load'), true);
     });

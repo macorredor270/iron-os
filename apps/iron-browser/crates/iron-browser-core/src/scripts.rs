@@ -10,10 +10,11 @@
 //! Limits: at most [`MAX_SCRIPTS`] scripts and [`MAX_SOURCE`] bytes of source
 //! per page. A script that fails does not stop the next one.
 
-use crate::browser::{Fetched, Loader, Post, Prefetched, document_base, fetch_now};
+use crate::browser::{self, Fetched, Loader, Post, Prefetched, document_base, fetch_now};
 use crate::page_dom::{self as dom, View};
 use crate::websocket;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -196,6 +197,7 @@ fn pump(
     let mut any = false;
     for _ in 0..ROUNDS {
         let mut ran = pump_imports(engine, page_url, loader, errors);
+        ran |= pump_pictures(engine, page_url, loader, errors);
         ran |= pump_scripts(engine, page_url, loader, errors);
         store_cookies(engine, page_url, loader, errors);
         if pump_fetches(engine, page_url, loader, errors) {
@@ -989,6 +991,103 @@ fn take_requests(engine: &mut Engine, errors: &mut Vec<String>) -> Vec<Request> 
 }
 
 /// Answers the requests scripts made; whether there was any.
+/// Brings the pictures that `<img>` elements wait for, and only then fires
+/// their `load` (or `error`).
+fn pump_pictures(
+    engine: &mut Engine,
+    page_url: &str,
+    loader: &mut Option<&mut dyn Loader>,
+    errors: &mut Vec<String>,
+) -> bool {
+    let mut wanted = Vec::new();
+    while wanted.len() < browser::MAX_IMAGES {
+        let element = call(engine, "$iron_next_picture", Vec::new(), errors);
+        let Some(id) = dom::node_of(engine, &element) else {
+            break;
+        };
+        let view = dom::view_of(engine);
+        let Some(document) = dom::document(engine) else {
+            break;
+        };
+        let base = browser::document_base(document, page_url);
+        let src = browser::image_source(document, id, view);
+        wanted.push((element, id, base, src));
+    }
+    if wanted.is_empty() {
+        return false;
+    }
+    let address = |base: &str, src: &str| match browser::resolve_href(base, src) {
+        browser::Target::Network(u) => Some(u),
+        browser::Target::File(p) => Some(format!("file://{p}")),
+        _ => None,
+    };
+    let ahead = wanted
+        .iter()
+        .filter_map(|(_, _, base, src)| {
+            let src = src.as_deref().filter(|s| !s.starts_with("data:"))?;
+            address(base, src)
+                .filter(|u| !u.starts_with("file://") && dom::picture(engine, u).is_none())
+        })
+        .collect();
+    let mut ahead = match loader.as_mut() {
+        Some(loader) => Prefetched::new(&mut **loader, ahead),
+        None => Prefetched::default(),
+    };
+    for (element, id, base, src) in wanted {
+        let mut downloaded = None;
+        let shown = src.as_deref().and_then(|src| {
+            if let Some(data) = src.strip_prefix("data:") {
+                let bytes = browser::decode_data_url(data)?;
+                return Some((Rc::new(iron_image::decode(&bytes).ok()?), false));
+            }
+            let url = address(&base, src)?;
+            let (image, moved) = dom::picture(engine, &url).unwrap_or_else(|| {
+                let found = load_picture(page_url, &url, loader, &mut ahead);
+                downloaded = Some((url.clone(), found.clone()));
+                found
+            });
+            let origin = browser::origin(&url);
+            let foreign =
+                url.starts_with("file://") || moved || origin != browser::origin(page_url);
+            Some((image?, foreign))
+        });
+        let ok = Value::Bool(shown.is_some());
+        dom::set_picture(engine, id, downloaded, shown);
+        call(engine, "$iron_picture_done", vec![element, ok], errors);
+    }
+    true
+}
+
+fn load_picture(
+    page_url: &str,
+    url: &str,
+    loader: &mut Option<&mut dyn Loader>,
+    ahead: &mut Prefetched,
+) -> dom::Picture {
+    let Some(loader) = loader.as_mut() else {
+        return (None, false);
+    };
+    let mut moved = false;
+    let data = match url.strip_prefix("file://") {
+        // Only a local page may read local files.
+        Some(path) if page_url.starts_with("file://") || page_url.starts_with('/') => {
+            loader.load(path).ok()
+        }
+        Some(_) => None,
+        None => match ahead.fetch(&mut **loader, url) {
+            Ok(f) if f.status < 400 && f.body.len() <= browser::MAX_IMAGE_BYTES => {
+                moved = browser::origin(&f.url) != browser::origin(page_url);
+                Some(f.body)
+            }
+            _ => None,
+        },
+    };
+    (
+        data.and_then(|d| iron_image::decode(&d).ok().map(Rc::new)),
+        moved,
+    )
+}
+
 fn pump_fetches(
     engine: &mut Engine,
     page_url: &str,
