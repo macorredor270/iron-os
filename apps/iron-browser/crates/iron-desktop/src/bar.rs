@@ -282,9 +282,11 @@ impl Desktop {
             let fg = if minimized { theme.muted } else { theme.text };
             // One rounded item; in the taskbar it holds its two boxes too.
             let part = matches!(item, BarItem::Minimize(_) | BarItem::Close(_));
+            // A thin bar leaves its indicators clear of the text.
+            let inset = if r.h < 40 { 1 } else { 4 };
             let mut pill = Rect {
-                y: r.y + 4,
-                h: r.h - 8,
+                y: r.y + inset,
+                h: r.h - 2 * inset,
                 ..r
             };
             if task.is_some() && taskbar.is_some_and(|t| contains(t, r.x, r.y)) {
