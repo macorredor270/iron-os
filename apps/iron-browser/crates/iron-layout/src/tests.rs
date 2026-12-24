@@ -1315,3 +1315,155 @@ fn the_edges_of_an_inline_box_are_not_underlined() {
     let styles = cascade(&doc, &sheet, &[]);
     walk(layout(&doc, &styles, 800, 600).root.as_ref().unwrap());
 }
+
+/// Every text fragment of a layout, in tree order, with its place.
+fn pieces(html: &str, width: i32) -> Vec<(i32, i32, String)> {
+    fn walk(b: &LayoutBox, out: &mut Vec<(i32, i32, String)>) {
+        for f in b.lines.iter().flat_map(|l| &l.fragments) {
+            out.push((f.rect.x, f.rect.y, f.text.clone()));
+        }
+        b.children.iter().for_each(|c| walk(c, out));
+    }
+    let mut out = Vec::new();
+    walk(run(html, width).root.as_ref().unwrap(), &mut out);
+    out
+}
+
+#[test]
+fn overflow_wrap_cuts_a_word_wider_than_the_line() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    let css = "<style>div { overflow-wrap: break-word }</style>";
+    let cut = pieces(&format!("{css}<div>{long}</div>"), 80);
+    assert!(cut.len() > 1, "{cut:?}");
+    assert_eq!(cut.iter().map(|p| p.2.as_str()).collect::<String>(), long);
+    assert_eq!(pieces(&format!("<div>{long}</div>"), 80).len(), 1);
+}
+
+#[test]
+fn line_clamp_keeps_the_first_lines() {
+    let html = "<style>div { -webkit-line-clamp: 2 }</style>\
+                <div>one two three four five six seven eight nine</div>";
+    let lines = pieces(html, 80);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].2.ends_with("..."), "{lines:?}");
+}
+
+#[test]
+fn a_flex_row_lines_up_first_baselines() {
+    let html = "<style>.r { display: flex; align-items: baseline } .b { font-size: 48px }</style>\
+                <div class=\"r\"><span class=\"b\">A</span><span>a</span></div>";
+    let text = pieces(html, 400);
+    assert!(text[1].1 > text[0].1, "{text:?}");
+}
+
+#[test]
+fn columns_put_lines_side_by_side() {
+    let html = "<style>div { column-count: 2; column-gap: 20px }</style>\
+                <div>one two three four five six seven eight nine ten</div>";
+    let lines = pieces(html, 200);
+    let right: Vec<_> = lines.iter().filter(|p| p.0 >= 110).collect();
+    assert!(!right.is_empty(), "{lines:?}");
+    assert_eq!(right[0].1, lines[0].1, "{lines:?}");
+}
+
+#[test]
+fn a_closed_details_shows_only_its_summary() {
+    let closed = pieces("<details>x<summary>s</summary><div>y</div></details>", 200);
+    // The marker and the summary.
+    assert_eq!(closed.len(), 2, "{closed:?}");
+    assert!(
+        closed[0].2 == "\u{25b8}" && closed[1].2 == "s",
+        "{closed:?}"
+    );
+    let open = pieces(
+        "<details open><summary>s</summary><div>y</div></details>",
+        200,
+    );
+    assert_eq!(open.len(), 3, "{open:?}");
+    assert_eq!(open[0].2, "\u{25be}");
+}
+
+#[test]
+fn text_decoration_details_and_shadow_reach_the_text() {
+    let html = "<style>div { text-decoration: underline wavy red 3px; \
+                text-shadow: 1px 2px 4px blue }</style><div>a</div>";
+    let layout = run(html, 200);
+    fn first(b: &LayoutBox) -> Option<TextExtras> {
+        let own = b.lines.iter().flat_map(|l| &l.fragments).next();
+        own.map(|f| f.style.extras)
+            .or_else(|| b.children.iter().find_map(first))
+    }
+    let extras = first(layout.root.as_ref().unwrap()).unwrap();
+    assert_eq!(extras.line_style, LineStyle::Wavy);
+    assert_eq!(extras.thickness, 3);
+    assert!(extras.line_color.is_some());
+    assert!(matches!(extras.shadow, Some((1, 2, _))));
+}
+
+#[test]
+fn balanced_text_evens_out_its_lines() {
+    let text = "<div>aaaa bbbb cccc dddd eeee</div>";
+    let second = |css: &str| {
+        pieces(&format!("<style>{css}</style>{text}"), 260)[1]
+            .2
+            .clone()
+    };
+    assert_eq!(second(""), "eeee");
+    assert_eq!(second("div { text-wrap: balance }"), "dddd eeee");
+}
+
+#[test]
+fn word_break_normal_does_not_undo_overflow_wrap() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
+    for css in [
+        "overflow-wrap: break-word; word-break: normal",
+        "word-break: normal; overflow-wrap: break-word",
+    ] {
+        let html = format!("<style>div {{ {css} }}</style><div>{long}</div>");
+        assert!(pieces(&html, 80).len() > 1, "{css}");
+    }
+}
+
+#[test]
+fn a_gradient_takes_stops_in_pixels() {
+    let html = "<style>div { background: repeating-linear-gradient(45deg, \
+                black 0 5px, white 5px 10px) }</style><div>a</div>";
+    fn first(b: &LayoutBox) -> Option<Gradient> {
+        let layers = b.style.layers.as_ref().and_then(|l| l.iter().next());
+        match layers.map(|l| l.image) {
+            Some(BackgroundImage::Gradient(g)) => Some(g),
+            _ => b.children.iter().find_map(first),
+        }
+    }
+    let layout = run(html, 200);
+    let gradient = first(layout.root.as_ref().unwrap()).unwrap();
+    let stops = gradient.stops_along(100);
+    assert_eq!([0, 1, 2, 3].map(|i| stops[i].1), [0, 5000, 5000, 10000]);
+}
+
+#[test]
+fn a_small_scrolling_box_is_cut_and_can_be_scrolled() {
+    let html = "<style>.s { height: 40px; overflow-y: auto }</style>\
+                <div class=\"s\"><div>a</div><div>b</div><div>c</div><div>d</div></div>";
+    fn scroller(b: &mut LayoutBox) -> Option<&mut LayoutBox> {
+        if b.style.scrolls {
+            return Some(b);
+        }
+        b.children.iter_mut().find_map(scroller)
+    }
+    let mut layout = run(html, 200);
+    let b = scroller(layout.root.as_mut().unwrap()).unwrap();
+    assert!(b.style.clips);
+    let (_, tall) = b.scroll_size();
+    assert!(tall > 40, "{tall}");
+    assert_eq!(b.scroll_content(0, 1000), (0, tall - 40));
+}
+
+#[test]
+fn a_soft_hyphen_shows_only_where_the_line_breaks() {
+    let html = "<div>abcdef\u{ad}ghijkl</div>";
+    let cut = pieces(html, 120);
+    assert_eq!(cut[0].2, "abcdef-", "{cut:?}");
+    assert_eq!(cut[1].2, "ghijkl", "{cut:?}");
+    assert_eq!(pieces(html, 400)[0].2, "abcdefghijkl");
+}

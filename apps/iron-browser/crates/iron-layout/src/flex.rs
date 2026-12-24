@@ -408,6 +408,14 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
     }
     let line_count = laid.len();
     for (li, (mut line_boxes, line_cross)) in laid.into_iter().enumerate() {
+        let baseline_of = |b: &LayoutBox| first_baseline(b).map(|y| y - b.margin_box().y);
+        let shared = |idx: usize| !column && flex.baseline && items[idx].style.align_self.is_none();
+        let lowest = line_boxes
+            .iter()
+            .filter(|(idx, _)| shared(*idx))
+            .filter_map(|(_, b)| baseline_of(b))
+            .max()
+            .unwrap_or(0);
         for (idx, b) in &mut line_boxes {
             let it = &items[*idx];
             let align = it.style.align_self.unwrap_or(flex.align);
@@ -443,6 +451,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 _ => match align {
                     Align::End => free,
                     Align::Center => free / 2,
+                    _ if shared(*idx) => baseline_of(b).map_or(0, |own| lowest - own),
                     _ => 0,
                 },
             } + cross_pos;
@@ -572,4 +581,13 @@ pub(super) fn column_cross(
     }
     let (_, max) = content_widths(ctx, it.node, s.clone(), it.content, depth + 1);
     (max - it.edges.0).min(room).max(0)
+}
+
+/// Where the first line of text in a box sits, in page coordinates.
+fn first_baseline(b: &LayoutBox) -> Option<i32> {
+    let own = b.lines.first().and_then(|line| {
+        let f = line.fragments.iter().find(|f| !f.text.is_empty())?;
+        Some(f.rect.y + f.style.ascent())
+    });
+    own.or_else(|| b.children.iter().find_map(first_baseline))
 }
