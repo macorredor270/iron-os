@@ -1610,7 +1610,7 @@ impl Engine {
                     {
                         // `name_callee` finds the name if this cannot be called.
                         self.last_prop = None;
-                        if value == Value::Undefined {
+                        if matches!(value, Value::Undefined) {
                             self.push_missing(Some(Value::Object(id)), name.clone());
                         }
                         frame.replace_top(value);
@@ -1656,16 +1656,8 @@ impl Engine {
                     }
                 }
                 Op::CallMethod(count) => {
-                    if count <= 1 && self.dense_call(frame, count)? {
-                        continue;
-                    }
-                    let args = self.arguments_from(frame, count);
-                    let (callee, this) = (frame.pop(), frame.pop());
-                    let (at, held) = (frame.ip - 1, callee.clone());
-                    match self.enter(frame, callee, this, args) {
-                        Ok(Some(call)) => return Ok(call),
-                        Ok(None) => {}
-                        Err(unwind) => return Err(self.name_callee(unwind, &held, &chunk, at)),
+                    if let Some(call) = self.call_method(&chunk, frame, count)? {
+                        return Ok(call);
                     }
                 }
                 Op::Return => return Ok(Exit::Return(frame.pop())),
@@ -1676,6 +1668,24 @@ impl Engine {
                 },
             }
         }
+    }
+
+    /// `CallMethod`, out of the dispatch loop: its error path weighs on it.
+    #[inline(never)]
+    fn call_method(
+        &mut self,
+        chunk: &Chunk,
+        frame: &mut Frame,
+        count: u8,
+    ) -> Result<Option<Exit>, Unwind> {
+        if count <= 1 && self.dense_call(frame, count)? {
+            return Ok(None);
+        }
+        let args = self.arguments_from(frame, count);
+        let (callee, this) = (frame.pop(), frame.pop());
+        let (at, held) = (frame.ip - 1, callee.clone());
+        self.enter(frame, callee, this, args)
+            .map_err(|unwind| self.name_callee(unwind, &held, chunk, at))
     }
 
     #[inline(never)]
