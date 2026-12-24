@@ -573,6 +573,7 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
 /// Properties by their exact name, besides those [`box_sides`] knows.
 pub(crate) const KNOWN: &[&str] = &[
     "-webkit-backdrop-filter",
+    "-webkit-column-break-inside",
     "-webkit-line-clamp",
     "accent-color",
     "align-content",
@@ -609,6 +610,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "bottom",
     "box-shadow",
     "box-sizing",
+    "break-inside",
     "clear",
     "clip",
     "clip-path",
@@ -698,6 +700,7 @@ pub(crate) const KNOWN: &[&str] = &[
     "overflow-wrap",
     "overflow-x",
     "overflow-y",
+    "page-break-inside",
     "place-content",
     "place-items",
     "place-self",
@@ -1083,6 +1086,9 @@ fn set(
             style.columns = found;
         }
         "column-span" => style.column_span = first == "all",
+        "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => {
+            style.avoid_break = first.starts_with("avoid")
+        }
         "column-rule" => {
             let mut rule = BorderSide {
                 visible: false,
@@ -1455,6 +1461,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
         "column-count" | "column-width" | "columns" => copy!(columns),
         "column-span" => copy!(column_span),
+        "break-inside" | "page-break-inside" | "-webkit-column-break-inside" => copy!(avoid_break),
         "column-rule" => copy!(column_rule),
         "text-transform" => copy!(text_transform),
         "fill" => copy!(fill),

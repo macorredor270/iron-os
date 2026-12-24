@@ -1524,3 +1524,14 @@ fn a_positioned_child_of_a_spanning_box_is_placed_once() {
     let span = text.iter().find(|p| p.2 == "span").unwrap();
     assert_eq!((abs[0].0, abs[0].1), (span.0 + 5, span.1), "{text:?}");
 }
+
+#[test]
+fn a_paragraph_is_split_between_columns_unless_it_must_not() {
+    let css = "div { column-count: 2 } p { margin: 0 }";
+    let text = "<div><p>aaaa bbbb cccc dddd eeee ffff gggg hhhh</p></div>";
+    let split = pieces(&format!("<style>{css}</style>{text}"), 200);
+    assert!(split.iter().any(|p| p.0 > 100), "{split:?}");
+    let kept = format!("<style>{css} p {{ break-inside: avoid }}</style>{text}");
+    let kept = pieces(&kept, 200);
+    assert!(kept.iter().all(|p| p.0 < 100), "{kept:?}");
+}

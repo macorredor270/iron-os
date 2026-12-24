@@ -1321,85 +1321,160 @@ fn flow_columns(b: &mut LayoutBox, count: i32, step: i32, spanning: bool) -> i32
     let top_of_content = b.content.y;
     if b.lines.is_empty()
         && let [only] = b.children.as_mut_slice()
-        && !(spanning && only.style.column_span)
+        && !(spanning && only.style.column_span || only.style.avoid_break)
     {
         only.content.h = flow_columns(only, count, step, false);
         let area = only.margin_box();
         return area.y + area.h - top_of_content;
     }
-    let spans: Vec<(i32, i32, bool)> = match b.children.is_empty() {
-        true => b
-            .lines
-            .iter()
-            .map(|l| (l.rect.y, l.rect.h, false))
-            .collect(),
-        false => b
-            .children
-            .iter()
-            .map(|c| {
-                let area = c.margin_box();
-                (area.y, area.h, spanning && c.style.column_span)
-            })
-            .collect(),
-    };
-    let Some(&(top, ..)) = spans.first() else {
+    let pieces = column_pieces(b, spanning);
+    let Some(top) = pieces.first().map(|p| p.y) else {
         return b.content.h;
     };
+    // How far each piece moves.
+    let mut moves: Vec<(i32, i32)> = Vec::with_capacity(pieces.len());
     let mut bottom = top;
-    let mut at = 0;
-    while at < spans.len() {
-        if spans[at].2 {
-            translate(&mut b.children[at], 0, bottom - spans[at].0);
-            bottom += spans[at].1;
-            at += 1;
+    for part in pieces.chunk_by(|a, b| !a.span && !b.span) {
+        let first = part[0].y;
+        if part[0].span {
+            moves.push((0, bottom - first));
+            bottom += part[0].h;
             continue;
         }
-        let end = spans[at..]
-            .iter()
-            .position(|s| s.2)
-            .map_or(spans.len(), |n| at + n);
-        let part = &spans[at..end];
-        let first = part[0].0;
         // The column and upward shift of each piece when columns are `tall`.
         let places = |tall: i32| {
             let (mut column, mut start) = (0, first);
             part.iter()
-                .map(|&(y, h, _)| {
-                    if y + h - start > tall && y > start {
-                        (column, start) = (column + 1, y);
+                .map(|p| {
+                    if p.y + p.h - start > tall && p.y > start {
+                        (column, start) = (column + 1, p.y);
                     }
                     (column, first - start)
                 })
                 .collect::<Vec<(i32, i32)>>()
         };
-        let total = part
-            .iter()
-            .map(|&(y, h, _)| y + h - first)
-            .max()
-            .unwrap_or(0);
+        let total = part.iter().map(|p| p.y + p.h - first).max().unwrap_or(0);
         let mut tall = (total / count).max(1);
         while places(tall).last().is_some_and(|p| p.0 >= count) {
             tall += (tall / 16).max(1);
         }
         let shift = bottom - first;
-        for (i, (column, dy)) in places(tall).into_iter().enumerate() {
-            let (dx, dy) = (column * step, dy + shift);
-            bottom = bottom.max(part[i].0 + dy + part[i].1);
-            if let Some(child) = b.children.get_mut(at + i) {
-                translate(child, dx, dy);
-            } else {
-                let line = &mut b.lines[at + i];
-                line.rect.x += dx;
-                line.rect.y += dy;
-                for f in &mut line.fragments {
-                    f.rect.x += dx;
-                    f.rect.y += dy;
-                }
-            }
+        for (p, (column, dy)) in part.iter().zip(places(tall)) {
+            moves.push((column * step, dy + shift));
+            bottom = bottom.max(p.y + dy + shift + p.h);
         }
-        at = end;
+    }
+    if b.children.is_empty() {
+        for (line, &(dx, dy)) in b.lines.iter_mut().zip(&moves) {
+            move_line(line, dx, dy);
+        }
+        return bottom - top_of_content;
+    }
+    let mut at = 0;
+    for mut child in core::mem::take(&mut b.children) {
+        let index = pieces[at].child;
+        let own = pieces[at..].iter().take_while(|p| p.child == index).count();
+        let (mine, shifts) = (&pieces[at..at + own], &moves[at..at + own]);
+        at += own;
+        if shifts.iter().all(|&m| m == shifts[0]) {
+            translate(&mut child, shifts[0].0, shifts[0].1);
+            b.children.push(child);
+            continue;
+        }
+        // Its lines ended up in several columns: one box for each.
+        // shortcut: every one keeps all the edges, and `repaint` and scripts
+        // see the first.
+        let lines = core::mem::take(&mut child.lines);
+        let (mut from, mut piece) = (0, 0);
+        while piece < own {
+            let shift = shifts[piece];
+            let run = shifts[piece..].iter().take_while(|&&m| m == shift).count();
+            let to = mine[piece + run - 1].lines;
+            let mut part = child.clone();
+            part.lines = lines[from..to].to_vec();
+            if from > 0 {
+                part.marker = None;
+            }
+            let last = &part.lines[part.lines.len() - 1].rect;
+            (part.content.y, part.content.h) =
+                (part.lines[0].rect.y, last.y + last.h - part.lines[0].rect.y);
+            translate(&mut part, shift.0, shift.1);
+            b.children.push(part);
+            (from, piece) = (to, piece + run);
+        }
     }
     bottom - top_of_content
+}
+
+/// What a column box moves as one.
+struct Piece {
+    child: usize,
+    /// Where its lines end, when it is part of a child's.
+    lines: usize,
+    y: i32,
+    h: i32,
+    span: bool,
+}
+
+/// The lines of `b`, or its children: those that are only text in their
+/// lines, keeping two together at each end (`orphans` and `widows`).
+fn column_pieces(b: &LayoutBox, spanning: bool) -> Vec<Piece> {
+    let piece = |child, lines, y, h, span| Piece {
+        child,
+        lines,
+        y,
+        h,
+        span,
+    };
+    if b.children.is_empty() {
+        let lines = b.lines.iter().enumerate();
+        return lines
+            .map(|(i, l)| piece(i, 0, l.rect.y, l.rect.h, false))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for (i, child) in b.children.iter().enumerate() {
+        let area = child.margin_box();
+        let style = &child.style;
+        let span = spanning && style.column_span;
+        let count = child.lines.len();
+        let whole = span
+            || count < 4
+            || !child.children.is_empty()
+            || style.avoid_break
+            || style.clips
+            || style.clips_x
+            || style.height != Length::Auto;
+        if whole {
+            out.push(piece(i, count, area.y, area.h, span));
+            continue;
+        }
+        let mut from = 0;
+        for to in (2..=count - 2).chain([count]) {
+            let y = match from {
+                0 => area.y,
+                _ => child.lines[from].rect.y,
+            };
+            let last = &child.lines[to - 1].rect;
+            let end = if to == count {
+                area.y + area.h
+            } else {
+                last.y + last.h
+            };
+            out.push(piece(i, to, y, end - y, false));
+            from = to;
+        }
+    }
+    out
+}
+
+fn move_line(line: &mut LineBox, dx: i32, dy: i32) {
+    line.rect.x += dx;
+    line.rect.y += dy;
+    for f in &mut line.fragments {
+        f.rect.x += dx;
+        f.rect.y += dy;
+    }
 }
 
 /// Ends the last line `line-clamp` keeps with `...`.
