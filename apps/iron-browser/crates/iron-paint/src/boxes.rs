@@ -386,10 +386,12 @@ impl Painter<'_> {
             border_color,
             gradient: None,
         };
+        // What went to the canvas is not painted again on the box: it would
+        // cover what has a negative `z-index`.
+        let propagated = self.canvas.is_some_and(|c| core::ptr::eq(c, b));
         let layers = b.style.layers.as_ref();
-        let layers = layers.filter(|_| !b.style.clip_text);
-        let layers = layers.filter(|_| !self.canvas.is_some_and(|c| core::ptr::eq(c, b)));
-        let fill = match b.style.clip_text {
+        let layers = layers.filter(|_| !b.style.clip_text && !propagated);
+        let fill = match b.style.clip_text || propagated {
             true => Color::TRANSPARENT,
             false => b.style.background,
         };

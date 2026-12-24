@@ -5,7 +5,7 @@
 //! strokes (linear and radial gradients), `viewBox`, and an
 //! anti-aliased scanline rasterizer (non-zero and even-odd rules).
 //!
-//! Not supported: text, filters, masks, clipping paths, patterns, markers.
+//! Not supported: text, filters, clipping paths, patterns, markers.
 
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -1290,6 +1290,8 @@ struct Renderer<'a> {
     depth: usize,
     /// Size of the innermost viewport, in its own units.
     view: (f64, f64),
+    /// Masks still to apply: each takes two more pictures of the size.
+    masks: u8,
 }
 
 fn find_by_id<'a>(e: &'a Element, id: &str) -> Option<&'a Element> {
@@ -1395,7 +1397,55 @@ impl Renderer<'_> {
     }
 
     /// Draws `e`; `used` is the `<use>` that asked for it.
+    /// Draws `e`, through the `<mask>` it names if any.
+    // shortcut: the mask's region (`x`, `width`...) is not cut to, and
+    // `maskContentUnits="objectBoundingBox"` draws `e` unmasked.
     fn element(&mut self, e: &Element, m: Matrix, parent: &Style, used: Option<&Element>) {
+        let mask = e
+            .attr("mask")
+            .and_then(|v| v.trim().strip_prefix("url(")?.strip_suffix(')'))
+            .and_then(|v| v.trim_matches(['"', '\'']).strip_prefix('#'))
+            .and_then(|id| find_by_id(self.root, id))
+            .filter(|m| m.name == "mask")
+            .filter(|m| m.attr("maskContentUnits") != Some("objectBoundingBox"));
+        let Some(mask) = mask.filter(|_| self.masks > 0) else {
+            return self.unmasked(e, m, parent, used);
+        };
+        self.masks -= 1;
+        let blank = Image::new(self.img.width, self.img.height);
+        let under = core::mem::replace(&mut self.img, blank.clone());
+        self.unmasked(e, m, parent, used);
+        let drawn = core::mem::replace(&mut self.img, blank);
+        let own = e
+            .attr("transform")
+            .map_or(m, |t| parse_transform(t).then(m));
+        let st = element_style(mask, parent, &self.rules, &self.servers);
+        for c in &mask.children {
+            if let Node::Element(c) = c {
+                self.element(c, own, &st, None);
+            }
+        }
+        let cover = core::mem::replace(&mut self.img, under);
+        let by_alpha = mask.attr("mask-type") == Some("alpha")
+            || mask
+                .attr("style")
+                .is_some_and(|s| s.replace(' ', "").contains("mask-type:alpha"));
+        let pixels = self.img.rgba.as_chunks_mut::<4>().0.iter_mut();
+        for ((to, from), by) in pixels
+            .zip(drawn.rgba.as_chunks::<4>().0)
+            .zip(cover.rgba.as_chunks::<4>().0)
+        {
+            let light = if by_alpha {
+                255.0
+            } else {
+                0.2125 * f64::from(by[0]) + 0.7154 * f64::from(by[1]) + 0.0721 * f64::from(by[2])
+            };
+            let a = f64::from(from[3]) / 255.0 * f64::from(by[3]) / 255.0 * light / 255.0;
+            crate::canvas::over(to, [from[0], from[1], from[2]], a as f32);
+        }
+    }
+
+    fn unmasked(&mut self, e: &Element, m: Matrix, parent: &Style, used: Option<&Element>) {
         self.depth += 1;
         if self.depth > 64 {
             self.depth -= 1;
@@ -1617,6 +1667,7 @@ fn draw(data: &[u8], size: Option<(usize, usize)>, dense: bool) -> Result<Image,
         img: Image::new(w as usize, h as usize),
         depth: 0,
         view: vb.map_or((w / k, h / k), |v| (v.2, v.3)),
+        masks: 8,
     };
     let initial = Style::initial();
     // The root's own attributes apply; its transform does not exist in SVG 1.1.
@@ -1693,6 +1744,14 @@ mod tests {
             .filter(|&(x, y)| (1..255).contains(&px(&img, x, y)[3]))
             .count();
         assert!(partial > 8, "{partial}");
+    }
+
+    #[test]
+    fn a_mask_hides_what_it_does_not_cover() {
+        let svg = r##"<svg width="2" height="1"><mask id="m"><rect width="1" height="1" fill="#fff"/></mask>
+            <rect width="2" height="1" mask="url(#m)"/></svg>"##;
+        let img = super::draw(svg.as_bytes(), None, false).unwrap();
+        assert_eq!((img.rgba[3], img.rgba[7]), (255, 0));
     }
 
     #[test]
