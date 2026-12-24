@@ -416,7 +416,7 @@ pub struct Keyboard {
     caps: bool,
     extended: bool,
     dead: Dead,
-    queue: [u8; 16],
+    queue: [u8; 64],
     head: usize,
     tail: usize,
 }
@@ -452,7 +452,7 @@ impl Keyboard {
             caps: false,
             extended: false,
             dead: Dead::None,
-            queue: [0; 16],
+            queue: [0; 64],
             head: 0,
             tail: 0,
         }
@@ -1032,7 +1032,7 @@ pub mod x86 {
     /// IRQ 1 handler body: decodes the pending scancode(s) and hands the
     /// resulting bytes to `deliver`.
     pub fn keyboard_interrupt(deliver: impl FnOnce(&[u8])) {
-        let mut bytes = [0u8; 16];
+        let mut bytes = [0u8; 64];
         let mut count = 0;
         let mut keyboard = KEYBOARD.lock();
         // SAFETY: 8042 status/data; bit 5 marks mouse data, left alone.
