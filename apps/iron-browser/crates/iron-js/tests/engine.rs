@@ -358,10 +358,11 @@ fn temporary_objects_are_reclaimed_between_scripts() {
 
 #[test]
 fn strict_evals_cost_no_more_than_sloppy_ones_and_keep_nothing() {
-    let mut limits = iron_js::Limits::default();
-    limits.max_steps = 200_000_000;
-    limits.max_memory = 600_000;
-    let mut engine = Engine::new(limits);
+    let mut engine = Engine::new(Limits {
+        max_steps: 200_000_000,
+        max_memory: 600_000,
+        ..Limits::default()
+    });
     engine.eval("1").unwrap();
     engine.collect();
     let before = engine.live_objects();
