@@ -2490,8 +2490,7 @@ impl Engine {
         if key == "prototype" {
             self.ensure_prototype(id);
         }
-        let found = self.heap.lookup(id, key);
-        match found.unwrap_or_else(|| self.heap.find(id, key)) {
+        match self.heap.find(id, key) {
             Some((_, Slot::Data(value))) => Ok(value),
             Some((_, Slot::Accessor(Some(getter)))) => {
                 if getter == Value::Object(self.typed_length)
