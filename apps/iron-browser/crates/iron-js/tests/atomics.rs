@@ -394,3 +394,44 @@ fn a_second_script_shares_the_global_declarations() {
         .unwrap();
     assert_eq!(value.to_js_string(engine.heap()), "2,3");
 }
+
+#[test]
+fn shift_unshift_and_splice_write_array_likes_in_place() {
+    let out = text(
+        "var A = Array.prototype, o = { length: 2 ** 53 - 1 };
+        o[2 ** 53 - 2] = 'z';
+        var r = [A.splice.call(o, -1, 1, 'y').join(), o[2 ** 53 - 2]];
+        var p = { length: 3, 0: 'a', 2: 'c' }; r.push(A.shift.call(p), p.length, 1 in p, 0 in p);
+        A.unshift.call(p, 'u'); r.push(p[0], p[2], p.length);
+        var q = Object.defineProperty([1, 2], 'length', { writable: false });
+        try { q.shift() } catch (e) { r.push(e.name) }
+        r.join()",
+    );
+    assert_eq!(out, "z,y,a,2,true,false,u,c,3,TypeError");
+}
+
+#[test]
+fn copy_within_fill_and_reverse_on_array_likes() {
+    let out = text(
+        "var A = Array.prototype, o = { length: 2 ** 53 - 1 };
+        o[2 ** 53 - 3] = 'a';
+        A.copyWithin.call(o, -1, -2); A.fill.call(o, 'f', -1);
+        var r = [o[2 ** 53 - 2], A.reverse.call({ length: 3, 0: 1 })[2]];
+        var b = new ArrayBuffer(4, { maxByteLength: 4 }), t = new Uint8Array(b), seen = [];
+        A.forEach.call(t, function (v, i) { seen.push(i); b.resize(2) });
+        r.push(seen.join(''));
+        r.join()",
+    );
+    assert_eq!(out, "f,1,01");
+}
+
+#[test]
+fn temporal_bags_read_strings_as_strings_and_month_days_take_any_year() {
+    let out = text(
+        "var code = { toString: function () { return 'M07' }, valueOf: function () { return 0 } };
+        [Temporal.PlainDate.from({ year: 2000, monthCode: code, day: 3 }),
+         Temporal.PlainMonthDay.from({ month: 2, day: 29 }),
+         Temporal.PlainMonthDay.from({ year: -999999, month: 2, day: 29 })].join()",
+    );
+    assert_eq!(out, "2000-07-03,02-29,02-28");
+}
