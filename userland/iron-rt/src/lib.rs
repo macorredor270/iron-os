@@ -295,3 +295,23 @@ macro_rules! eprintln {
         let _ = writeln!($crate::FdWriter(2), $($arg)*);
     }};
 }
+
+/// Returns environment entry `index` (`NAME=value`), if it is UTF-8.
+/// Indices past the terminating null pointer yield `None`.
+pub fn env(index: usize) -> Option<&'static str> {
+    let argv = ARGV.load(Ordering::Acquire);
+    if argv.is_null() {
+        return None;
+    }
+    for position in 0..=index {
+        // SAFETY: envp follows argv and its null; the walk stops at its own null.
+        let ptr = unsafe { *argv.add(argc() + 1 + position) };
+        if ptr.is_null() {
+            return None;
+        }
+        if position == index {
+            return core::str::from_utf8(unsafe { cstr_bytes(ptr) }).ok();
+        }
+    }
+    None
+}
