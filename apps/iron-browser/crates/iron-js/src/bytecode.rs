@@ -6,11 +6,13 @@
 //! counted in instructions, not bytes.
 
 use crate::units::Text;
+use crate::value::Hit;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::ops::Range;
 
 /// What [`Op::NameFunction`] puts before a name.
@@ -146,6 +148,11 @@ pub enum Op {
     // ---- fused sequences, see `Chunk::fuse`. Each replaces only the first
     // instruction of its sequence and leaves the rest in place, so jumps into
     // it still work and a value that is not a number takes the plain path.
+    /// `Const(name), GetProp`, with the cache of `Chunk::hits`.
+    GetField(u32),
+    /// `[object, value] -> [value]`: write the property a constant names; the
+    /// flag is strict mode.
+    SetField(u32, bool),
     /// `GetReg, Const(number), <operator>`
     RegConst(u16, u32),
     /// `GetReg, GetReg`
@@ -154,8 +161,6 @@ pub enum Op {
     RegOperand(u16),
     /// `Const(number), <operator>`
     ConstOperand(u32),
-    /// `Const(string), GetProp`
-    ConstProp(u32),
     /// `SetReg, Pop`
     PopReg(u16),
     /// `x++` or `--x` as a statement: the register, the step and how many
@@ -341,6 +346,8 @@ pub struct Chunk {
     pub let_slots: Vec<u16>,
     /// Slots that move to the frame's registers, as nothing captures them.
     pub registers: Vec<u16>,
+    /// Where each constant, as a property name, was last found.
+    pub(crate) hits: Vec<Cell<Hit>>,
     /// Where each string constant is.
     strings: BTreeMap<String, u32>,
     /// Where each number constant is, by its bits: `-0` is not `0`.
@@ -428,6 +435,7 @@ impl Chunk {
 
     /// Fuses the common sequences into one instruction.
     pub fn fuse(&mut self) {
+        self.hits = alloc::vec![Cell::default(); self.constants.len()];
         for at in 0..self.code.len() {
             let number = |index: u32| {
                 matches!(
@@ -465,14 +473,14 @@ impl Chunk {
                     }
                     _ => continue,
                 },
-                Op::Const(index) if number(index) && operator(rest.first()) => {
-                    Op::ConstOperand(index)
-                }
                 Op::Const(index)
                     if rest.first() == Some(&Op::GetProp)
                         && matches!(self.constants.get(index as usize), Some(Constant::Str(_))) =>
                 {
-                    Op::ConstProp(index)
+                    Op::GetField(index)
+                }
+                Op::Const(index) if number(index) && operator(rest.first()) => {
+                    Op::ConstOperand(index)
                 }
                 Op::SetReg(slot) if rest.first() == Some(&Op::Pop) => Op::PopReg(slot),
                 _ => continue,

@@ -136,6 +136,14 @@ impl Painter<'_> {
         let Some(effect) = b.style.effects.as_ref().filter(|e| e.layered()) else {
             return self.group(list, b);
         };
+        // A box nobody sees filters nothing of what is behind it.
+        if b.style.opacity == 0 || b.style.clipped_away {
+            return;
+        }
+        let mut effect = effect.clone();
+        if !b.style.visible {
+            alloc::rc::Rc::make_mut(&mut effect).backdrop.clear();
+        }
         let mut items = Vec::new();
         self.group(&mut items, b);
         let bb = b.border_box();
@@ -152,11 +160,11 @@ impl Painter<'_> {
         // Outer shadows are part of the layer.
         let source = ink(b);
         list.push(DisplayItem::Layer {
-            rect: crate::effects::bounds(source, origin, effect),
+            rect: crate::effects::bounds(source, origin, &effect),
             source,
             origin,
             area: (bb, radius),
-            effect: effect.clone(),
+            effect,
             items,
         });
     }

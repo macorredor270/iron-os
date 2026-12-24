@@ -1737,7 +1737,7 @@ fn query(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsEr
 impl Host {
     /// What the styles and boxes of the document depend on.
     fn now(&self) -> (u64, i32, i32) {
-        (self.dom.version(), self.view.width, self.view.height)
+        (self.dom.shown(), self.view.width, self.view.height)
     }
 }
 
@@ -1821,12 +1821,14 @@ fn same_boxes(old: &Geometry, dom: &Document, styles: &StyleMap) -> bool {
     };
     let same_kind = |a: &NodeKind, b: &NodeKind| match (a, b) {
         (NodeKind::Element(a), NodeKind::Element(b)) => {
-            let read = |e: &'_ iron_dom::ElementData| {
+            fn read<'a>(
+                e: &'a iron_dom::ElementData,
+                unread: &'a dyn Fn(&str) -> bool,
+            ) -> impl Iterator<Item = (&'a String, &'a String)> {
                 let all = e.attributes.iter().filter(|a| !unread(&a.name));
-                all.map(|a| (a.name.clone(), a.value.clone())).collect()
-            };
-            let (x, y): (Vec<_>, Vec<_>) = (read(a), read(b));
-            a.tag == b.tag && a.namespace == b.namespace && x == y
+                all.map(|a| (&a.name, &a.value))
+            }
+            a.tag == b.tag && a.namespace == b.namespace && read(a, &unread).eq(read(b, &unread))
         }
         (a, b) => a == b,
     };
@@ -1969,6 +1971,10 @@ fn text_rects(engine: &mut Engine, id: NodeId, (from, to): (usize, usize)) -> Ve
         return Vec::new();
     };
     let dom = &geometry.dom;
+    // A node made since, outside the page, is not in the kept document.
+    if id.0 >= dom.len() {
+        return Vec::new();
+    }
     let mut own = BTreeMap::new();
     index_boxes(root, &mut own);
     // The nearest box that holds the node: its lines have the node's text.
