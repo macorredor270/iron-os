@@ -1,12 +1,14 @@
 //! `JSON.parse` and `JSON.stringify`, with every option of the language.
 
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::{format, vec};
+use core::fmt::Write;
 
 use crate::JsError;
 use crate::stdlib::argument;
-use crate::value::{ObjId, Object, Value};
+use crate::value::{Attr, ObjId, Object, Value};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -21,8 +23,24 @@ pub const STATICS: &[(&str, NativeFn)] = &[("parse", parse), ("stringify", strin
 // ------------------------------------------------------------------ stringify
 
 pub fn write_string(text: &str, out: &mut String) {
+    out.reserve(text.len() + 2);
     out.push('"');
-    for character in text.chars() {
+    let mut done = 0;
+    for (at, byte) in text.bytes().enumerate() {
+        // Controls, quotes, and the lead byte of half a pair; the rest is
+        // copied in runs.
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' && byte != 0xf4 {
+            continue;
+        }
+        let Some(character) = text.get(at..).and_then(|rest| rest.chars().next()) else {
+            continue;
+        };
+        let code = crate::units::code_of(character);
+        if byte == 0xf4 && code == u32::from(character) {
+            continue;
+        }
+        out.push_str(&text[done..at]);
+        done = at + character.len_utf8();
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -31,15 +49,10 @@ pub fn write_string(text: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            control if (control as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", control as u32));
-            }
-            half if crate::units::code_of(half) != u32::from(half) => {
-                out.push_str(&format!("\\u{:04x}", crate::units::code_of(half)));
-            }
-            other => out.push(other),
+            _ => out.push_str(&format!("\\u{code:04x}")),
         }
     }
+    out.push_str(&text[done..]);
     out.push('"');
 }
 
@@ -93,6 +106,11 @@ impl Writer {
             }
             Value::Number(number) if !number.is_finite() => {
                 self.out.push_str("null");
+                return Ok(true);
+            }
+            // A whole number needs no text of its own.
+            Value::Number(number) if *number == (*number as i64) as f64 && number.abs() < 1e15 => {
+                let _ = write!(self.out, "{}", *number as i64);
                 return Ok(true);
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => {
@@ -151,7 +169,15 @@ impl Writer {
                 first = false;
                 self.new_line();
                 let key = format!("{index}");
-                let element = engine.read(&value, &key)?;
+                // A plain element is read without looking it up by name.
+                let stored = match engine.heap().get(id) {
+                    Some(Object::Array(elements)) => elements.get(index),
+                    _ => None,
+                };
+                let element = match stored {
+                    Some(element) if *element != Value::Tdz => element.clone(),
+                    _ => engine.read(&value, &key)?,
+                };
                 if !self.write(engine, &value, &key, element)? {
                     self.out.push_str("null");
                 }
@@ -237,7 +263,7 @@ struct Parser<'a> {
     depth: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.text.as_bytes().get(self.at).copied()
     }
@@ -293,10 +319,16 @@ impl Parser<'_> {
             let _ = self.take(b'+') || self.take(b'-');
             self.digits()?;
         }
-        self.text[start..self.at]
-            .parse()
-            .map(Value::Number)
-            .map_err(|_| self.error())
+        let digits = &self.text[start..self.at];
+        // Up to fifteen digits are exact as an integer.
+        if digits.len() <= 15
+            && !digits.contains(['.', 'e', 'E'])
+            && digits != "-0"
+            && let Ok(number) = digits.parse::<i64>()
+        {
+            return Ok(Value::Number(number as f64));
+        }
+        digits.parse().map(Value::Number).map_err(|_| self.error())
     }
 
     fn unit(&mut self) -> Result<u32, JsError> {
@@ -310,20 +342,27 @@ impl Parser<'_> {
         Ok(code)
     }
 
-    fn string(&mut self) -> Result<String, JsError> {
+    fn string(&mut self) -> Result<Cow<'a, str>, JsError> {
         if !self.take(b'"') {
             return Err(self.error());
         }
+        let text: &'a str = self.text;
         let mut out = String::new();
         loop {
             let start = self.at;
             while !matches!(self.peek(), None | Some(b'"' | b'\\' | 0..0x20)) {
                 self.at += 1;
             }
-            out.push_str(&self.text[start..self.at]);
+            let run = &text[start..self.at];
             if self.take(b'"') {
-                return Ok(out);
+                // Without escapes the text is used where it is.
+                if out.is_empty() {
+                    return Ok(Cow::Borrowed(run));
+                }
+                out.push_str(run);
+                return Ok(Cow::Owned(out));
             }
+            out.push_str(run);
             if !self.take(b'\\') {
                 return Err(self.error());
             }
@@ -372,7 +411,10 @@ impl Parser<'_> {
     fn value(&mut self, engine: &mut Engine) -> Res {
         self.skip_spaces();
         let value = match self.peek() {
-            Some(b'"') => Value::str(&self.string()?),
+            Some(b'"') => match self.string()? {
+                Cow::Borrowed(text) => Value::str(text),
+                Cow::Owned(text) => Value::Str(text.into()),
+            },
             Some(b'-' | b'0'..=b'9') => self.number()?,
             Some(b't') => self.word("true", Value::Bool(true))?,
             Some(b'f') => self.word("false", Value::Bool(false))?,
@@ -426,7 +468,7 @@ impl Parser<'_> {
                     return Err(self.error());
                 }
                 let value = self.value(engine)?;
-                engine.heap_mut().set_property(id, &key, value);
+                engine.heap_mut().define(id, &key, value, Attr::data());
                 if self.take(b'}') {
                     break;
                 }
