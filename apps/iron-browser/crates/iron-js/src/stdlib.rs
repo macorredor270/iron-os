@@ -343,6 +343,11 @@ fn resolvers(engine: &mut Engine, id: ObjId) -> [Value; 2] {
     [resolve as NativeFn, reject].map(|function| {
         let heap = engine.heap_mut();
         let resolver = heap.alloc_native("", function);
+        let attr = crate::value::Attr {
+            writable: false,
+            ..crate::value::Attr::hidden()
+        };
+        heap.define(resolver, "length", Value::Number(1.0), attr);
         heap.set_hidden_property(resolver, "$target", Value::Object(id));
         heap.set_hidden_property(resolver, "$once", Value::Object(once));
         Value::Object(resolver)
