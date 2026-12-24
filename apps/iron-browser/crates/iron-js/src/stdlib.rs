@@ -894,6 +894,19 @@ pub fn install_stdlib(engine: &mut Engine) {
         date::METHODS,
         date::STATICS,
     );
+    let heap = engine.heap_mut();
+    let method = heap.alloc_native("[Symbol.toPrimitive]", date::date_to_primitive);
+    let attr = Attr {
+        writable: false,
+        ..Attr::hidden()
+    };
+    heap.define(method, "length", Value::Number(1.0), attr);
+    heap.define(
+        Proto::Date.id(),
+        "@@toPrimitive",
+        Value::Object(method),
+        attr,
+    );
     constructor(
         engine,
         "Promise",

@@ -139,7 +139,9 @@
   }
   function amount(value) {
     value = Math.trunc(Number(value));
-    if (!(value >= 0)) throw new RangeError(value + ' must be positive');
+    if (!(value >= 0 && (value <= 9007199254740991 || value === Infinity))) {
+      throw new RangeError(value + ' must be a positive safe integer');
+    }
     return value;
   }
   function object(value) {

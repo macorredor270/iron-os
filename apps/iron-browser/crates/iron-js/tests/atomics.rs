@@ -283,3 +283,17 @@ fn array_iterators_need_an_object() {
     );
     assert_eq!(out, "TypeError,TypeError,TypeError");
 }
+
+#[test]
+fn date_to_primitive_sloppy_this_and_typed_has() {
+    let out = text(
+        "var p = Date.prototype[Symbol.toPrimitive];
+        var o = { toString: function () { return 's' }, valueOf: function () { return 1 } };
+        var t = new Int8Array(1); Object.getPrototypeOf(t)['-1'] = 0;
+        [p.name, p.call(o, 'default'), p.call(o, 'number'), new Date(0) - 1,
+         typeof (function () { return this }).apply(1),
+         typeof (function () { 'use strict'; return this }).apply(1),
+         '-1' in t, '0' in t].join()",
+    );
+    assert_eq!(out, "[Symbol.toPrimitive],s,1,-1,object,number,false,true");
+}

@@ -358,6 +358,9 @@ impl Engine {
     pub(crate) fn has(&mut self, id: ObjId, key: &str) -> Res<bool> {
         let Some((target, handler, trap)) = self.trap(id, "has")? else {
             self.ensure_own_prototype(id, key);
+            if let Some(found) = crate::typed::has_element(self, id, key)? {
+                return Ok(found);
+            }
             if self.heap().find(id, key).is_some() {
                 return Ok(true);
             }
