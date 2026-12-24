@@ -408,6 +408,10 @@ pub(crate) fn thenable_job(engine: &mut Engine, then: Value) -> Value {
         };
         let then = engine.heap().get_property(job, "$then");
         let id = make_promise(engine);
+        // Never seen by the page: its outcome is taken as it is.
+        engine
+            .heap_mut()
+            .set_hidden_property(id, "$plain", Value::Bool(true));
         run_executor(engine, id, then, argument(args, 0));
         Ok(Value::Object(id))
     }

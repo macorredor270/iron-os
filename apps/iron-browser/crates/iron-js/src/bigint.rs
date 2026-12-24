@@ -588,7 +588,7 @@ pub(crate) fn to_big(heap: &crate::value::Heap, input: &Value) -> Result<Big, Js
 /// `ToBigInt`: unlike `BigInt()`, it refuses a Number.
 pub(crate) fn to_bigint(engine: &mut Engine, input: &Value) -> Result<Big, JsError> {
     let primitive = engine.primitive_of(input)?;
-    if let Value::Number(_) = primitive {
+    if let Value::Number(_) | Value::Object(_) = primitive {
         return Err(JsError::new("TypeError: a BigInt is required", 0, 0));
     }
     to_big(engine.heap(), &primitive)

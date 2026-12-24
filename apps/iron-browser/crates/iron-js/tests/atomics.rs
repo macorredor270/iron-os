@@ -317,3 +317,16 @@ fn then_follows_species_and_replaced_then() {
     );
     assert_eq!(out, "TypeError,own,true,2,2");
 }
+
+#[test]
+fn zone_annotations_are_names_and_symbols_are_no_big_ints() {
+    let out = text(
+        "['1976-11[?]', '1976-11[Bad/IANA/00]', '1976-11[America/Sao_Paulo]', '1976-11[Etc/GMT+5]']
+        .map(function (s) {
+            try { return String(Temporal.PlainYearMonth.from(s)) } catch (e) { return e.name }
+        }).join() + ',' + (function () {
+            try { BigInt.asIntN(8, Symbol()) } catch (e) { return e.name }
+        })()",
+    );
+    assert_eq!(out, "RangeError,RangeError,1976-11,1976-11,TypeError");
+}
