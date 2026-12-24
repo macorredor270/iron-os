@@ -379,7 +379,80 @@ fn pop(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
     Ok(resize(engine, &this, Vec::pop)?.map_or(Value::Undefined, |value| value.filled()))
 }
 
+fn delete_or_throw(engine: &mut Engine, object: &Value, index: usize) -> Result<(), JsError> {
+    let Value::Object(id) = object else {
+        return Ok(());
+    };
+    let done = engine.delete(*id, &format!("{index}"));
+    if !done.map_err(|unwind| engine.js_error(unwind))? {
+        return fail(format!("TypeError: cannot delete element {index}"));
+    }
+    Ok(())
+}
+
+/// The moving part of `shift`, `unshift` and `splice`, element by element:
+/// `count` elements at `start` give way to `new`.
+fn replace_each(
+    engine: &mut Engine,
+    object: &Value,
+    length: usize,
+    start: usize,
+    count: usize,
+    new: &[Value],
+) -> Result<usize, JsError> {
+    let Value::Object(id) = *object else {
+        return Ok(length);
+    };
+    let Some(total) = (length - count)
+        .checked_add(new.len())
+        .filter(|total| *total <= LONGEST)
+    else {
+        return fail("TypeError: the array would be too long");
+    };
+    let tail = length - start - count;
+    let down = new.len() < count;
+    if new.len() != count {
+        for moved in 0..tail {
+            let moved = if down { moved } else { tail - 1 - moved };
+            let (from, to) = (start + count + moved, start + new.len() + moved);
+            step(engine)?;
+            let has = engine.has(id, &format!("{from}"));
+            if has.map_err(|unwind| engine.js_error(unwind))? {
+                let value = engine.read(object, &format!("{from}"))?;
+                write(engine, object, &format!("{to}"), value)?;
+            } else {
+                delete_or_throw(engine, object, to)?;
+            }
+        }
+    }
+    for index in (total..length).rev() {
+        step(engine)?;
+        delete_or_throw(engine, object, index)?;
+    }
+    for (offset, value) in new.iter().enumerate() {
+        write(
+            engine,
+            object,
+            &format!("{}", start + offset),
+            value.clone(),
+        )?;
+    }
+    write(engine, object, "length", Value::Number(total as f64))?;
+    Ok(total)
+}
+
 fn shift(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
+    if !is_plain(engine, &this) {
+        let length = long_length(engine, &this)?;
+        if length == 0 {
+            write(engine, &this, "length", Value::Number(0.0))?;
+            return Ok(Value::Undefined);
+        }
+        let first = engine.read(&this, "0")?;
+        replace_each(engine, &this, length, 0, 1, &[])?;
+        return Ok(first);
+    }
     resize(engine, &this, |items| {
         if items.is_empty() {
             Value::Undefined
@@ -390,6 +463,12 @@ fn shift(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
 }
 
 fn unshift(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
+    if !is_plain(engine, &this) {
+        let length = long_length(engine, &this)?;
+        let total = replace_each(engine, &this, length, 0, 0, args)?;
+        return Ok(Value::Number(total as f64));
+    }
     let length = resize(engine, &this, |items| {
         items.splice(0..0, args.iter().cloned());
         items.len()
@@ -413,9 +492,36 @@ fn cut<'a>(
 }
 
 fn splice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let length = length_of(engine, &this)?;
+    let this = boxed(engine, &this)?;
+    let length = long_length(engine, &this)?;
     let (range, new) = cut(engine, args, length)?;
     let species = species(engine, &this)?;
+    if !is_plain(engine, &this) {
+        let count = range.len();
+        let made = match species {
+            Some(species) => engine
+                .construct(species, vec![Value::Number(count as f64)])
+                .map_err(|unwind| engine.js_error(unwind))?,
+            None if count > MAX_LENGTH => return fail("RangeError: Invalid array length"),
+            None => make_array(engine, vec![Value::Tdz; count]),
+        };
+        let (Value::Object(from), Value::Object(into)) = (&this, &made) else {
+            return fail("TypeError: the species did not build an object");
+        };
+        let (from, into) = (*from, *into);
+        for offset in 0..count {
+            step(engine)?;
+            let key = format!("{}", range.start + offset);
+            let has = engine.has(from, &key);
+            if has.map_err(|unwind| engine.js_error(unwind))? {
+                let value = engine.read(&this, &key)?;
+                create_data(engine, into, &format!("{offset}"), value)?;
+            }
+        }
+        write(engine, &made, "length", Value::Number(count as f64))?;
+        replace_each(engine, &this, length, range.start, count, new)?;
+        return Ok(made);
+    }
     let removed: Vec<Value> = resize(engine, &this, |items| {
         // Converting the arguments may have run page code that shrank it.
         let range = range.start.min(items.len())..range.end.min(items.len());

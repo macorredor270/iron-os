@@ -394,3 +394,18 @@ fn a_second_script_shares_the_global_declarations() {
         .unwrap();
     assert_eq!(value.to_js_string(engine.heap()), "2,3");
 }
+
+#[test]
+fn shift_unshift_and_splice_write_array_likes_in_place() {
+    let out = text(
+        "var A = Array.prototype, o = { length: 2 ** 53 - 1 };
+        o[2 ** 53 - 2] = 'z';
+        var r = [A.splice.call(o, -1, 1, 'y').join(), o[2 ** 53 - 2]];
+        var p = { length: 3, 0: 'a', 2: 'c' }; r.push(A.shift.call(p), p.length, 1 in p, 0 in p);
+        A.unshift.call(p, 'u'); r.push(p[0], p[2], p.length);
+        var q = Object.defineProperty([1, 2], 'length', { writable: false });
+        try { q.shift() } catch (e) { r.push(e.name) }
+        r.join()",
+    );
+    assert_eq!(out, "z,y,a,2,true,false,u,c,3,TypeError");
+}
