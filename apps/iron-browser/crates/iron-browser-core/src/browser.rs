@@ -1142,6 +1142,8 @@ pub struct Browser {
     pub places: SharedPlaces,
     /// Links with `target=_blank` ask for a tab instead of being followed.
     pub tabbed: bool,
+    /// The [`Loader::scope`] of this tab's requests.
+    pub(crate) tab: u32,
     /// The address such a link asked for; the front end takes it.
     pub new_tab: Option<String>,
     /// The address being waited for.
@@ -1193,6 +1195,7 @@ impl Browser {
         let mut b = Browser {
             places,
             tabbed: false,
+            tab: 0,
             new_tab: None,
             pending: None,
             icon: None,
@@ -2462,6 +2465,7 @@ impl Browser {
     /// Ends the page's scripts, and with them its fetches and sockets: before
     /// another page, or when its window closes.
     pub fn leave(&mut self, loader: &mut dyn Loader) {
+        loader.scope(self.tab);
         self.stop(loader);
         if self.icon.take().is_some() {
             loader.cancel(ICON_ID);
@@ -2475,6 +2479,8 @@ impl Browser {
     /// WebSocket messages and due timers. Sleep at most `Tick::next`
     /// milliseconds (and until a socket is readable) before the next call.
     pub fn tick(&mut self, loader: &mut dyn Loader) -> Tick {
+        // Front ends with several windows share one loader.
+        loader.scope(self.tab);
         let done = Tick {
             redrawn: true,
             next: Some(0),

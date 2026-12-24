@@ -9,6 +9,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use iron_dom::NodeId;
 use iron_layout::{Color, Layout, Rect};
 use iron_paint::{Canvas, DisplayItem};
@@ -101,6 +102,8 @@ enum Drag {
 
 const MENU_WIDTH: i32 = 304;
 const ZOOMS: [i32; 10] = [50, 67, 80, 90, 100, 110, 125, 150, 175, 200];
+/// Tab ids are unique across windows, which may share a loader.
+static TABS: AtomicU32 = AtomicU32::new(0);
 /// The tab strip and the bar.
 const TOP: i32 = TABS_HEIGHT + CHROME_HEIGHT;
 
@@ -109,7 +112,6 @@ pub struct Gui {
     pub browser: Browser,
     tabs: Vec<Tab>,
     active: usize,
-    last_id: u32,
     /// Page zoom of the active tab, per cent.
     zoom: i32,
     menu: Option<Popup>,
@@ -189,17 +191,18 @@ impl Gui {
         };
         let mut browser = Browser::with_places((cols, rows), view, start, loader, true, places);
         browser.tabbed = true;
+        browser.tab = TABS.fetch_add(1, Ordering::Relaxed);
+        let id = browser.tab;
         let first = Tab {
             browser: None,
             scroll: 0,
             zoom,
-            id: 0,
+            id,
         };
         let mut gui = Gui {
             browser,
             tabs: Vec::from([first]),
             active: 0,
-            last_id: 0,
             zoom,
             menu: None,
             find: None,
@@ -597,8 +600,8 @@ impl Gui {
     fn open_tab(&mut self, address: &str, front: bool, loader: &mut dyn Loader) {
         let from = self.active;
         self.park(loader);
-        self.last_id += 1;
-        loader.scope(self.last_id);
+        let id = TABS.fetch_add(1, Ordering::Relaxed);
+        loader.scope(id);
         let view = View {
             width: self.width,
             height: view_height(self.height),
@@ -609,11 +612,12 @@ impl Gui {
         let zoom = places.borrow().settings.zoom;
         let mut browser = Browser::with_places(size, view, address, loader, true, places);
         browser.tabbed = true;
+        browser.tab = id;
         let tab = Tab {
             browser: Some(Box::new(browser)),
             scroll: 0,
             zoom,
-            id: self.last_id,
+            id,
         };
         self.tabs.insert(from + 1, tab);
         self.swap(from + 1);
