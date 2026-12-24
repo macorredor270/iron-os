@@ -3081,9 +3081,13 @@ impl Engine {
                     };
                 }
             }
-            let params = caller.stack.drain(at + 1..).take(chunk.n_params as usize);
-            for (slot, value) in values.iter_mut().skip(first).zip(params) {
-                *slot = value;
+            // Popped one by one: a `drain` costs more than the moves it makes.
+            let params = usize::from(count).min(chunk.n_params as usize);
+            caller.stack.truncate(at + 1 + params);
+            for index in (first..first + params).rev() {
+                if let (Some(value), Some(slot)) = (caller.stack.pop(), values.get_mut(index)) {
+                    *slot = value;
+                }
             }
         }
         caller.stack.truncate(at - usize::from(method));
