@@ -2159,7 +2159,7 @@ impl Compiler {
                                 None => {
                                     self.expression(value)?;
                                     if matches!(key, PropKey::Computed(_)) && nameless(value) {
-                                        self.chunk.push(Op::NameFunction(""));
+                                        self.chunk.push(Op::NameFunction(0));
                                     }
                                 }
                             }
@@ -2585,9 +2585,9 @@ impl Compiler {
         self.closure(function)?;
         if matches!(key, PropKey::Computed(_)) {
             self.chunk.push(Op::NameFunction(match kind {
-                MethodKind::Get => "get ",
-                MethodKind::Set => "set ",
-                _ => "",
+                MethodKind::Get => 1,
+                MethodKind::Set => 2,
+                _ => 0,
             }));
         }
         self.chunk.push(match kind {

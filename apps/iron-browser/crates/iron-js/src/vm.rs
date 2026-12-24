@@ -19,13 +19,16 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::JsError;
-use crate::bytecode::{Chunk, Constant, LoopEnv, Op};
+use crate::bytecode::{Chunk, Constant, LoopEnv, Op, PREFIXES};
 use crate::math;
 use crate::units;
 use crate::value::{
     ALL, Attr, Heap, IterState, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot, Value,
     int32, loose_equals, strict_equals,
 };
+
+/// Sites whose global is known not to be a `let` or `const`.
+const NOT_LEXICAL: usize = 64;
 
 /// Steps a call costs.
 const CALL_COST: u64 = 8;
@@ -162,10 +165,14 @@ impl Frame {
         }
     }
 
-    /// Replaces the value on top, which must exist.
-    fn replace_top(&mut self, value: Value) {
-        if let Some(top) = self.stack.last_mut() {
-            *top = value;
+    /// Writes the result of an operator over the number on top, in place when
+    /// it is one too, which skips the drop.
+    #[inline(always)]
+    fn replace_number(&mut self, value: Value) {
+        match (self.stack.last_mut(), value) {
+            (Some(Value::Number(top)), Value::Number(number)) => *top = number,
+            (Some(top), value) => *top = value,
+            (None, _) => {}
         }
     }
 
@@ -350,6 +357,9 @@ pub struct Engine {
     pub(crate) heap: Heap,
     /// `let`, `const` and classes at the top level of scripts.
     lexicals: BTreeMap<String, Value>,
+    /// Names of global reads that no lexical hides, by the address of their
+    /// text; emptied whenever a lexical is declared.
+    not_lexical: [Option<Text>; NOT_LEXICAL],
     /// Every other global is a property of this object.
     global_object: ObjId,
     /// `this` at the top level of a script and in sloppy functions.
@@ -428,6 +438,7 @@ impl Engine {
         let mut engine = Engine {
             heap,
             lexicals: BTreeMap::new(),
+            not_lexical: [const { None }; NOT_LEXICAL],
             global_object,
             global_this: Value::Object(global_object),
             limits,
@@ -1173,11 +1184,12 @@ impl Engine {
 
     /// Delivers the result of a fused operator: a comparison that a branch is
     /// waiting for takes it without going through the stack.
+    #[inline(always)]
     fn fused(&mut self, chunk: &Chunk, frame: &mut Frame, value: Value) -> Result<(), Unwind> {
         if let Value::Bool(truth) = value
             && let Some(&Op::JumpIfFalse(offset)) = chunk.code.get(frame.ip)
         {
-            if truth && chunk.code.get(frame.ip + 1) == Some(&Op::Pop) {
+            if truth && matches!(chunk.code.get(frame.ip + 1), Some(Op::Pop)) {
                 frame.ip += 2;
                 return Ok(());
             }
@@ -1336,7 +1348,7 @@ impl Engine {
                         && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
                     {
                         frame.ip += 1;
-                        frame.replace_top(value);
+                        frame.replace_number(value);
                     } else {
                         let value = frame.reg(slot).clone();
                         self.check_tdz(&chunk, frame.ip, &value)?;
@@ -1351,7 +1363,7 @@ impl Engine {
                         && let Some(value) = number_op(chunk.code.get(frame.ip), a, b)
                     {
                         frame.ip += 1;
-                        frame.replace_top(value);
+                        frame.replace_number(value);
                     } else {
                         frame.push(Value::Number(b));
                     }
@@ -1378,9 +1390,16 @@ impl Engine {
                 Op::ConstAssign => return Err(type_error("Assignment to constant variable.")),
                 Op::GetGlobal(index) => {
                     let name = text(&chunk, index)?;
-                    let Some(value) = self.global(&name)? else {
-                        self.push_missing(None, name.clone());
-                        return Err(reference_error(&alloc::format!("{name} is not defined")));
+                    let value = match self.cached_global(&name) {
+                        Some(value) => value,
+                        None => {
+                            let Some(value) = self.global(&name)? else {
+                                self.push_missing(None, name.clone());
+                                let message = alloc::format!("{name} is not defined");
+                                return Err(reference_error(&message));
+                            };
+                            value
+                        }
                     };
                     self.last_global = Some(name);
                     self.last_prop = None;
@@ -1393,13 +1412,16 @@ impl Engine {
                 }
                 Op::SetGlobal(index) => {
                     let name = text(&chunk, index)?;
-                    if self.lexicals.get(&*name) == Some(&Value::Tdz) {
-                        return Err(uninitialised(&name));
+                    let value = frame.top();
+                    match self.lexicals.get(&*name) {
+                        Some(Value::Tdz) => return Err(uninitialised(&name)),
+                        None if self.heap.fast_set(self.global_object, &name, &value) => {}
+                        _ => self.set_global(&name, value)?,
                     }
-                    self.set_global(&name, frame.top())?;
                 }
                 Op::DefineGlobal(index) => self.set_global(&text(&chunk, index)?, frame.top())?,
                 Op::GlobalTdz(index) => {
+                    self.not_lexical.fill(None);
                     self.lexicals
                         .entry(String::from(&*text(&chunk, index)?))
                         .or_insert(Value::Tdz);
@@ -1434,6 +1456,15 @@ impl Engine {
                 }
 
                 // ------------------------------------------------ properties
+                Op::ConstProp(index) => {
+                    let Some(Constant::Str(name)) = chunk.constants.get(index as usize) else {
+                        return Err(broken("invalid constant"));
+                    };
+                    let object = frame.pop();
+                    let value = self.member(&object, &Value::Str(name.clone()))?;
+                    frame.push(value);
+                    frame.ip += 1;
+                }
                 Op::GetProp => {
                     let (key, object) = (frame.pop(), frame.pop());
                     let value = self.member(&object, &key)?;
@@ -1515,6 +1546,7 @@ impl Engine {
                     self.copy_properties(object, &source)?;
                 }
                 Op::NameFunction(prefix) => {
+                    let prefix = PREFIXES.get(prefix as usize).copied().unwrap_or("");
                     let (function, key) = (frame.pop(), frame.pop());
                     let key = self.to_primitive(&key, Hint::Text)?;
                     let symbol = match &key {
@@ -1607,14 +1639,14 @@ impl Engine {
                     frame.push(Value::Object(id));
                 }
                 Op::Call(count) => {
-                    let args = frame.take(count as usize);
+                    let args = self.arguments_from(frame, count);
                     let callee = frame.pop();
                     if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
                         return Ok(call);
                     }
                 }
                 Op::CallMethod(count) => {
-                    let args = frame.take(count as usize);
+                    let args = self.arguments_from(frame, count);
                     let (callee, this) = (frame.pop(), frame.pop());
                     if let Some(call) = self.enter(frame, callee, this, args)? {
                         return Ok(call);
@@ -1838,7 +1870,7 @@ impl Engine {
                 | Op::UShr => {
                     if let [.., Value::Number(a), Value::Number(b)] = frame.stack[..] {
                         frame.stack.pop();
-                        frame.replace_top(Value::Number(arithmetic(op, a, b)));
+                        frame.replace_number(Value::Number(arithmetic(op, a, b)));
                         continue;
                     }
                     let (right, left) = (frame.pop(), frame.pop());
@@ -1971,6 +2003,22 @@ impl Engine {
     }
 
     // --------------------------------------------------------------- globals
+
+    /// A data property of the global object that no `let` or `const` hides,
+    /// found through the property cache.
+    fn cached_global(&mut self, name: &Text) -> Option<Value> {
+        if !self.lexicals.is_empty() {
+            let at = (name.as_ptr() as usize >> 4) % NOT_LEXICAL;
+            let known = self.not_lexical[at].as_ref();
+            if !known.is_some_and(|known| Text::ptr_eq(known, name)) {
+                if self.lexicals.contains_key(&**name) {
+                    return None;
+                }
+                self.not_lexical[at] = Some(name.clone());
+            }
+        }
+        self.heap.fast_get(self.global_object, name)
+    }
 
     /// The value of a global; `None` when nothing declares it.
     fn global(&mut self, name: &str) -> Result<Option<Value>, Unwind> {
@@ -2325,6 +2373,21 @@ impl Engine {
 
     // ----------------------------------------------------------------- calls
 
+    /// The arguments on top of the stack, in a vector an earlier call left.
+    fn arguments_from(&mut self, frame: &mut Frame, count: u8) -> Vec<Value> {
+        let mut args = self.stacks.pop().unwrap_or_default();
+        let at = frame.stack.len().saturating_sub(count as usize);
+        args.extend(frame.stack.drain(at..));
+        args
+    }
+
+    fn recycle(&mut self, mut vector: Vec<Value>) {
+        if self.stacks.len() < SPARE_FRAMES && vector.capacity() <= 16 {
+            vector.clear();
+            self.stacks.push(vector);
+        }
+    }
+
     /// Calls from the running frame: what it returns is a frame to run first.
     fn enter(
         &mut self,
@@ -2484,7 +2547,9 @@ impl Engine {
                 _ => return Err(self.not_callable(&callee, "a function")),
             };
             let this = if stateful { Value::Object(id) } else { this };
-            return self.native(function, this, &args, None).map(Called::Done);
+            let result = self.native(function, this, &args, None).map(Called::Done);
+            self.recycle(args);
+            return result;
         }
     }
 
@@ -2565,10 +2630,11 @@ impl Engine {
             let extra = self.heap.alloc_array(extra);
             env.set(slot + rest, Value::Object(extra));
         }
-        for value in args.into_iter().take(chunk.n_params as usize) {
+        for value in args.drain(..).take(chunk.n_params as usize) {
             env.set(slot, value);
             slot += 1;
         }
+        self.recycle(args);
         if let Some(itself) = proto.itself {
             env.set(itself, Value::Object(id));
         }
@@ -3932,7 +3998,7 @@ fn jump_target(ip: usize, offset: i32) -> Result<usize, Unwind> {
 }
 
 /// What the binary operator `op` makes of two numbers.
-#[inline]
+#[inline(always)]
 fn number_op(op: Option<&Op>, a: f64, b: f64) -> Option<Value> {
     let op = *op?;
     Some(match op {
@@ -3958,6 +4024,7 @@ fn number_op(op: Option<&Op>, a: f64, b: f64) -> Option<Value> {
     })
 }
 
+#[inline(always)]
 fn arithmetic(op: Op, a: f64, b: f64) -> f64 {
     let shift = || int32(b) as u32 & 31;
     match op {
