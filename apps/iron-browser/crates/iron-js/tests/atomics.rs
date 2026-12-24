@@ -184,3 +184,12 @@ fn typed_fields_are_prototype_getters() {
     );
     assert_eq!(out, "9,4,8,6,2,false,0560");
 }
+
+#[test]
+fn time_strings_carry_no_date() {
+    let out = text(
+        "var t = new Temporal.PlainTime(12, 34);
+         [t.equals('1976-11-18T12:34'), t.since('12:34[u-ca=iso8601]').toString()].join()",
+    );
+    assert_eq!(out, "true,PT0S");
+}
