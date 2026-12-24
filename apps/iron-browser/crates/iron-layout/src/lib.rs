@@ -989,7 +989,10 @@ fn push_pseudo(ctx: &Ctx<'_>, node: NodeId, after: bool, at: Option<(i32, i32)>)
 fn measuring<T>(ctx: &Ctx<'_>, f: impl FnOnce() -> T) -> T {
     let mark = ctx.pending.borrow().len();
     ctx.measuring.set(ctx.measuring.get() + 1);
+    // What is measured neither wraps around the page's floats nor leaves any.
+    let outside = core::mem::take(&mut *ctx.floats.borrow_mut());
     let r = f();
+    *ctx.floats.borrow_mut() = outside;
     ctx.measuring.set(ctx.measuring.get() - 1);
     ctx.pending.borrow_mut().truncate(mark);
     r
@@ -1381,7 +1384,7 @@ fn layout_block(
     cb: i32,
     depth: usize,
 ) -> LayoutBox {
-    if ctx.measuring.get() == 0 && !contains_floats(ctx, node, &style) {
+    if !contains_floats(ctx, node, &style) {
         return layout_cached(ctx, node, style, content, x, y, cb, depth);
     }
     let outside = core::mem::take(&mut *ctx.floats.borrow_mut());
