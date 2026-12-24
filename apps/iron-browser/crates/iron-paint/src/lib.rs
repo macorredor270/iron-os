@@ -1890,6 +1890,76 @@ mod corner_tests {
     }
 
     #[test]
+    fn stacking_contexts_paint_in_the_standard_order() {
+        // Each box has a colour whose blue is its place in the painting order.
+        let css = "body{margin:0}div{width:9px;height:9px}\
+            .a{position:absolute}.r{position:relative}";
+        let order = |html: &str| {
+            let doc = iron_html::parse(html).unwrap();
+            let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
+            let styles = iron_css::cascade(&doc, &ua, &[iron_css::parse_stylesheet(css)]);
+            let list = build_display_list(&iron_layout::layout(&doc, &styles, 100, 50));
+            fn blues(list: &[DisplayItem], out: &mut alloc::vec::Vec<u8>) {
+                for item in list {
+                    match item {
+                        DisplayItem::Rect { color, .. } if color.r == 1 => out.push(color.b),
+                        DisplayItem::Layer { items, .. } => blues(items, out),
+                        _ => {}
+                    }
+                }
+            }
+            let mut out = alloc::vec::Vec::new();
+            blues(&list, &mut out);
+            out
+        };
+        let c = |n: u8, style: &str| {
+            alloc::format!("<div style='background:#0100{n:02x};{style}'></div>")
+        };
+        // Negative, blocks, floats, positioned in tree order, positive.
+        let html = [
+            c(6, "position:relative;z-index:2"),
+            c(4, "position:relative;z-index:0"),
+            c(5, "position:absolute"),
+            c(3, "float:left"),
+            c(2, ""),
+            c(1, "position:relative;z-index:-1"),
+        ];
+        assert_eq!(order(&html.concat()), [1, 2, 3, 4, 5, 6]);
+        // Tree order holds between an absolute box and a relative one nested
+        // deeper, whichever is written first.
+        let one = c(1, "position:absolute");
+        let two = c(2, "position:relative");
+        assert_eq!(
+            order(&alloc::format!("{one}<section>{two}</section>")),
+            [1, 2]
+        );
+        let one = c(1, "position:relative");
+        let two = c(2, "position:absolute");
+        assert_eq!(
+            order(&alloc::format!("<section>{one}</section>{two}")),
+            [1, 2]
+        );
+        // What opens a context keeps a high `z-index` inside; the rest does not.
+        for opens in [
+            "opacity:0.5",
+            "transform:translate(0px)",
+            "filter:blur(0px)",
+            "isolation:isolate",
+            "will-change:transform",
+            "position:fixed",
+            "position:relative;z-index:0",
+            "",
+        ] {
+            let inside = c(1, "position:relative;z-index:9");
+            let after = c(2, "position:relative;z-index:1");
+            let html = alloc::format!("<section style='{opens}'>{inside}</section>{after}");
+            let want = if opens.is_empty() { [2, 1] } else { [1, 2] };
+            let got = order(&html);
+            assert_eq!(got, want, "{opens}");
+        }
+    }
+
+    #[test]
     fn rgba_png_keeps_alpha() {
         let png = rgba_png(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
         let back = iron_image::decode(&png).map(|i| i.rgba);

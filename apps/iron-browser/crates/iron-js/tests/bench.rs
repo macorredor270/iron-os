@@ -26,6 +26,10 @@ const WORKLOADS: &[(&str, &str)] = &[
         "var a=[]; for(var i=0;i<200000;i++)a.push(i); var s=a.map(x=>x*2).filter(x=>x%3==0).reduce((p,x)=>p+x,0)",
     ),
     (
+        "destructuring",
+        "var s=0,p=[1,2]; for(var i=0;i<200000;i++){var [a,b]=p; [a,b]=[b,a]; s+=a-b}",
+    ),
+    (
         "json",
         "var o={list:[]}; for(var i=0;i<2000;i++)o.list.push({id:i,name:'n'+i,ok:true}); for(var k=0;k<10;k++)JSON.parse(JSON.stringify(o))",
     ),

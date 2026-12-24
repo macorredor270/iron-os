@@ -287,6 +287,8 @@ pub enum Marker {
 pub struct LayoutBox {
     /// `None` for anonymous block boxes.
     pub node: Option<NodeId>,
+    /// Where it comes in the tree, for painting positioned boxes.
+    pub order: u32,
     /// Debug label: `<tag#id.class>` or `anonymous`.
     pub label: String,
     pub style: Style,
@@ -950,6 +952,7 @@ fn classify_children(ctx: &Ctx<'_>, node: NodeId, depth: usize) -> Vec<Child> {
 // ---------------------------------------------------------------------------
 
 struct Ctx<'a> {
+    order: core::cell::OnceCell<BTreeMap<NodeId, (u32, u32)>>,
     doc: &'a Document,
     styles: &'a StyleMap,
     images: ImageSizes<'a>,
@@ -1760,6 +1763,7 @@ fn layout_fresh(
     let mark = ctx.pending.borrow().len();
     let mut lb = LayoutBox {
         node,
+        order: 0,
         label: node.map_or_else(|| String::from("anonymous"), |n| label(ctx.doc, n)),
         style: style.clone(),
         content: Rect {
@@ -2495,6 +2499,7 @@ pub fn layout_fonts(
 ) -> Layout {
     let width = width.max(1);
     let ctx = Ctx {
+        order: Default::default(),
         doc,
         styles,
         images,
@@ -2555,6 +2560,9 @@ pub fn layout_fonts(
             h.max(b.y + b.h)
         })
     });
+    if let Some(root) = root.as_mut() {
+        number(root, ctx.tree_order());
+    }
     Layout {
         viewport: (width, height),
         fills: ctx.fills.take(),
@@ -2650,3 +2658,36 @@ impl Layout {
 
 #[cfg(test)]
 mod tests;
+
+fn number(b: &mut LayoutBox, order: &BTreeMap<NodeId, (u32, u32)>) {
+    if let Some(&(start, _)) = b.node.and_then(|n| order.get(&n)) {
+        b.order = start;
+    }
+    for child in &mut b.children {
+        number(child, order);
+    }
+}
+
+impl Ctx<'_> {
+    /// Where each node starts and ends in the tree, counted only when a box
+    /// asks; the gaps are for pseudo-elements.
+    fn tree_order(&self) -> &BTreeMap<NodeId, (u32, u32)> {
+        self.order.get_or_init(|| {
+            let (mut order, mut next) = (BTreeMap::new(), 0);
+            let mut todo = alloc::vec![(Document::ROOT, false)];
+            while let Some((node, done)) = todo.pop() {
+                next += 4;
+                if done {
+                    order
+                        .entry(node)
+                        .and_modify(|o: &mut (u32, u32)| o.1 = next);
+                    continue;
+                }
+                order.insert(node, (next, next));
+                todo.push((node, true));
+                todo.extend(self.doc.children(node).iter().rev().map(|&c| (c, false)));
+            }
+            order
+        })
+    }
+}

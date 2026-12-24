@@ -244,8 +244,9 @@ const ROUNDS: usize = 16;
 const LOAD_WAIT_MS: u64 = 30_000;
 /// ... and how long with no answer at all.
 const LOAD_QUIET_MS: u64 = 10_000;
-/// How long a load keeps running timers before the page is shown: an animation
-/// would otherwise play out, frame by frame, before anybody sees it.
+/// How long a load spends running timers before it leaves animation frames for
+/// later: an animation would otherwise play out before anybody sees it. Other
+/// timers still run, as a slow machine needs the content they bring.
 const LOAD_BUSY_MS: u64 = 10_000;
 
 /// Brings what scripts wait for until none is left; whether any did.
@@ -292,6 +293,7 @@ fn settle(
     let began = time(loader);
     // When an answer last came in, and when a timer last ran.
     let (mut heard, mut mark) = (began.unwrap_or(0), began.unwrap_or(0));
+    let mut busy = 0;
     while rounds < ROUNDS {
         let pumped = pump(engine, page_url, loader, errors);
         let mut ran = pumped;
@@ -313,15 +315,14 @@ fn settle(
         // Time only jumps to a later timer with nothing in the air: a
         // timeout must not beat the answer it guards.
         let limit = waiting.then(|| clock.saturating_sub(mark));
-        let mut late = false;
         let timers;
+        let start = time(loader).unwrap_or(0);
+        let mut spent = 0;
         (timers, next) = run_timers(engine, now, limit, errors, &mut || {
-            late = now.is_none()
-                && began.is_some_and(|began| {
-                    time(loader).unwrap_or(0).saturating_sub(began) >= LOAD_BUSY_MS
-                });
-            late
+            spent = time(loader).unwrap_or(0).saturating_sub(start);
+            now.is_none() && busy + spent >= LOAD_BUSY_MS
         });
+        busy += spent;
         if timers {
             mark = clock;
         }
@@ -334,7 +335,7 @@ fn settle(
             {
                 loader.wait_fetch();
             }
-        } else if late || !(ran || timers || unsent) {
+        } else if !(ran || timers || unsent) {
             break;
         }
         // Without a clock the rounds are the only bound.
@@ -980,7 +981,7 @@ fn socket_event(
 }
 
 /// Runs the timers that are due: whether any was, and the milliseconds until
-/// the next.
+/// the next. Animation frames wait once it is `late`.
 fn run_timers(
     engine: &mut Engine,
     now: Option<u64>,
@@ -994,7 +995,12 @@ fn run_timers(
     // what it dropped can be collected.
     for first in core::iter::once(true).chain(core::iter::repeat(false)) {
         engine.collect_if_due();
-        let args = vec![value(now), value(limit), Value::Bool(first)];
+        let args = vec![
+            value(now),
+            value(limit),
+            Value::Bool(first),
+            Value::Bool(late()),
+        ];
         let Value::Object(result) = call(engine, "$iron_timers", args, errors) else {
             // Look again soon: the wait is unknown after a failure.
             return (ran, Some(4));
@@ -1009,9 +1015,6 @@ fn run_timers(
             return (ran, next);
         }
         ran = true;
-        if late() {
-            return (ran, next);
-        }
     }
     unreachable!("the chain never ends")
 }
@@ -2130,11 +2133,13 @@ mod tests {
 
     #[test]
     fn a_load_does_not_wait_for_an_animation_to_end() {
-        /// Each look at the clock is three seconds after the one before.
+        /// Each look at the clock is three seconds after the one before, and
+        /// a script takes a minute to arrive.
         struct Slow(u64);
         impl Loader for Slow {
             fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
-                Err(String::new())
+                self.0 += 60_000;
+                Ok(b"".to_vec())
             }
             fn now_ms(&mut self) -> Option<u64> {
                 self.0 += 3000;
@@ -2142,8 +2147,9 @@ mod tests {
             }
         }
         let mut dom = iron_html::parse(
-            "<p id='a'>0</p><script>var n=0;(function frame(){\
-             document.getElementById('a').textContent=++n;requestAnimationFrame(frame)})();</script>",
+            "<p id='a'>0</p><script src='/slow.js'></script><script>var n=0;(function frame(){\
+             document.getElementById('a').textContent=++n;requestAnimationFrame(frame)})();\
+             setTimeout(function(){document.title='late'},200);</script>",
         )
         .unwrap();
         run_live(
@@ -2156,7 +2162,9 @@ mod tests {
             .text_content(element_with_id(&dom, "a"))
             .parse()
             .unwrap();
-        assert!((2..8).contains(&frames), "{frames}");
+        assert!((3..8).contains(&frames), "{frames}");
+        // The timer behind twelve frames was not lost with them.
+        assert!(dom.text_content(Document::ROOT).contains("late"));
     }
 
     #[test]
