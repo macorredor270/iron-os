@@ -11,46 +11,9 @@ fn run(html: &str, width: i32) -> Layout {
     layout(&doc, &styles, width, 100)
 }
 
-/// Tiny builder so the layout tests do not depend on the HTML crate:
-/// `tag[.class]{children}` is overkill; we construct trees directly.
+/// The page's own HTML parser: the tests are written as pages are.
 fn iron_html_like(html: &str) -> Document {
-    // Accepts a restricted syntax: `<tag style="...">text</tag>` sequences
-    // nested properly, enough for unit tests.
-    let mut doc = Document::new();
-    let mut stack = alloc::vec![Document::ROOT];
-    let mut rest = html;
-    while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix("</") {
-            let end = r.find('>').unwrap();
-            stack.pop();
-            rest = &r[end + 1..];
-        } else if let Some(r) = rest.strip_prefix('<') {
-            let end = r.find('>').unwrap();
-            let inner = &r[..end];
-            let (tag, attrs) = inner.split_once(' ').unwrap_or((inner, ""));
-            // Attributes: `name="value"` pairs separated by spaces.
-            let mut attributes = Vec::new();
-            let mut a = attrs.trim();
-            while let Some((name, r)) = a.split_once("=\"") {
-                let (value, r) = r.split_once('"').unwrap();
-                attributes.push(iron_dom::Attribute {
-                    name: name.trim().into(),
-                    value: value.into(),
-                });
-                a = r.trim();
-            }
-            let id = doc.append_element(*stack.last().unwrap(), tag, attributes);
-            if tag != "br" {
-                stack.push(id);
-            }
-            rest = &r[end + 1..];
-        } else {
-            let end = rest.find('<').unwrap_or(rest.len());
-            doc.append_text(*stack.last().unwrap(), &rest[..end]);
-            rest = &rest[end..];
-        }
-    }
-    doc
+    iron_html::parse(html).unwrap()
 }
 
 fn table_of(l: &Layout) -> &LayoutBox {
@@ -95,9 +58,9 @@ fn images_are_sized_and_sit_on_the_baseline() {
     // Bottoms on the same baseline; the line is as tall as the image
     // plus the text descent.
     assert_eq!(rects[0].y + 50, rects[1].y + 20);
-    // Too wide for the line: shrinks to fit.
+    // A width that is too wide stays; `max-width` is what shrinks it.
     let l = run_images(
-        "<html><body><p><img width=\"2000\"></img></p></body></html>",
+        "<html><body><p><img width=\"2000\" style=\"max-width: 100%\"></img></p></body></html>",
         600,
     );
     let mut rects = Vec::new();
@@ -304,7 +267,11 @@ fn floats_sit_side_by_side_and_shrink_to_fit() {
         (300 - text_width("menu", 2), text_width("menu", 2))
     );
     assert_eq!((bb(&b.children[2]).0, bb(&b.children[2]).1), (100, 0));
-    assert_eq!(bb(&b.children[3]).1, 30);
+    // Floats move a block's lines, not the block (CSS 2 9.5).
+    assert_eq!(bb(&b.children[3]).1, 0);
+    // No room beside the menu: the line drops below the short float.
+    let word = b.children[3].lines[0].fragments[0].rect;
+    assert_eq!((word.x, word.y), (100, 10));
 }
 
 #[test]
@@ -463,7 +430,7 @@ fn a_measured_box_holds_the_floats_of_its_children() {
 
 #[test]
 fn a_line_holding_an_empty_box_has_the_height_of_its_text() {
-    let l = run(
+    let l = run_sans(
         "<body style=margin:0><div><i style=display:inline-block></i></div></body>",
         100,
     );
@@ -482,7 +449,7 @@ fn a_float_is_measured_once_for_each_trial_width() {
 
 #[test]
 fn a_box_aligned_to_the_middle_straddles_the_baseline() {
-    let l = run(
+    let l = run_sans(
         "<body style=margin:0><div><i style=display:inline-block;width:10px;height:40px;\
          vertical-align:middle></i></div></body>",
         100,
@@ -494,14 +461,14 @@ fn a_box_aligned_to_the_middle_straddles_the_baseline() {
 fn absolute_before_and_after_both_get_a_box() {
     let html = "<style>.b{position:relative}\
         .b:before,.b:after{content:'';position:absolute;inset:0}</style><div class=b>x</div>";
-    assert_eq!(body(&run(html, 100)).children[0].children.len(), 3);
+    assert_eq!(body(&run(html, 100)).children[0].children.len(), 2);
 }
 
 #[test]
 fn an_icon_font_name_is_not_shown_as_words() {
     let width = |family| {
         let html = format!("<span style=\"font-family:'{family}'\">arrow_drop_down</span>");
-        body(&run(&html, 400)).children[0].children[0].content.w
+        body(&run_sans(&html, 400)).lines[0].fragments[0].rect.w
     };
     assert!(width("Material Icons") < width("serif"));
 }
@@ -512,9 +479,8 @@ fn a_space_has_the_width_of_its_own_font() {
     // not depend on the code's font.
     let start = |family| {
         let html = format!("<p>aaa <span style=\"font-family:{family}\">go</span></p>");
-        body(&run(&html, 400)).children[0].children[0].children[1]
-            .content
-            .x
+        let page = run_sans(&html, 400);
+        body(&page).children[0].lines[0].fragments[1].rect.x
     };
     assert_eq!(start("monospace"), start("serif"));
 }
@@ -567,13 +533,14 @@ fn block_box_model_and_auto_margins() {
         400,
     );
     let b = body(&l);
+    // The div's margin goes through the body's smaller one (CSS 2 8.3.1).
     assert_eq!(
         b.content,
         Rect {
             x: 8,
-            y: 8,
+            y: 10,
             w: 384,
-            h: 54
+            h: 34
         }
     );
     let div = &b.children[0];
@@ -584,7 +551,7 @@ fn block_box_model_and_auto_margins() {
         div.border_box(),
         Rect {
             x: 143,
-            y: 18,
+            y: 10,
             w: 114,
             h: 34
         }
@@ -593,7 +560,7 @@ fn block_box_model_and_auto_margins() {
         div.lines[0].fragments[0].rect,
         Rect {
             x: 150,
-            y: 25,
+            y: 17,
             w: 12,
             h: 20
         }
@@ -610,7 +577,8 @@ fn sibling_margins_collapse() {
     assert_eq!(b.children[0].border_box().y, 16);
     // 16 + 20 (line) + max(16, 16) = 52.
     assert_eq!(b.children[1].border_box().y, 52);
-    assert_eq!(b.content.h, 88);
+    // The first and last margins go through the body (CSS 2 8.3.1).
+    assert_eq!((b.content.y, b.content.h), (16, 56));
 }
 
 #[test]
@@ -798,7 +766,9 @@ fn inline_blocks_sit_in_the_line_with_their_margins() {
     let mono = run(html, 400);
     let p = &body(&mono).children[0];
     assert!(p.children.is_empty());
-    assert_eq!(p.lines[0].fragments[0].text, "uno");
+    // Its padding is a blank run before the word.
+    let word = p.lines[0].fragments.iter().find(|f| !f.text.is_empty());
+    assert_eq!(word.map(|f| f.text.as_str()), Some("uno"));
 }
 
 #[test]
@@ -812,15 +782,15 @@ fn grid_explicit_column_and_auto_placement_share_the_row() {
     );
     let grid = &body(&l).children[0];
     assert_eq!(grid.children.len(), 2);
-    // The explicit item sits in the second track; the automatic one takes
-    // the free cell of the first row instead of overlapping it.
+    // The explicit item sits in the second track; the automatic one goes to
+    // the next row: sparse placement does not go back (CSS Grid 8.5).
     assert_eq!(grid.children[0].border_box().x, grid.content.x + 110);
     assert_eq!(grid.children[1].border_box().x, grid.content.x);
     assert_eq!(
         grid.children[1].border_box().y,
-        grid.children[0].border_box().y
+        grid.children[0].border_box().y + 20
     );
-    assert_eq!(grid.content.h, 10);
+    assert_eq!(grid.content.h, 30);
 }
 
 #[test]
@@ -904,18 +874,18 @@ fn grid_auto_flow_column_fills_one_column_before_the_next() {
     );
     let grid = &body(&l).children[0];
     assert_eq!(grid.children.len(), 3);
-    // No row tracks: one row per column, so the items run across the two
-    // columns and wrap into a second row.
+    // No row tracks: one row, so each item takes the next column, and the
+    // third gets one of its own (CSS Grid 8.5).
     assert_eq!(grid.children[0].border_box().x, grid.content.x);
     assert_eq!(grid.children[1].border_box().x, grid.content.x + 110);
     assert_eq!(
         grid.children[1].border_box().y,
         grid.children[0].border_box().y
     );
-    assert_eq!(grid.children[2].border_box().x, grid.content.x);
+    assert_eq!(grid.children[2].border_box().x, grid.content.x + 220);
     assert_eq!(
         grid.children[2].border_box().y,
-        grid.children[0].border_box().y + 20
+        grid.children[0].border_box().y
     );
 }
 
@@ -1145,7 +1115,7 @@ fn inline_block_pseudo_has_a_box() {
          .a::before { content: ''; display: inline-block; width: 43px; height: 29px }",
     );
     let styles = cascade(&doc, &sheet, &[]);
-    let dump = layout(&doc, &styles, 800, 600).dump();
+    let dump = layout_with(&doc, &styles, 800, 600, &no_images, Face::Sans).dump();
     assert!(dump.contains("43") && dump.contains("29"), "{dump}");
 }
 
@@ -1221,7 +1191,7 @@ fn text_wraps_beside_a_float_and_clear_goes_below() {
 /// The widths and left edges of the boxes of `class`, in tree order.
 fn areas(html: &str, css: &str, class: &str) -> Vec<Rect> {
     fn walk(b: &LayoutBox, class: &str, out: &mut Vec<Rect>) {
-        if b.label.ends_with(class) {
+        if b.label.trim_end_matches('>').ends_with(class) {
             out.push(b.content);
         }
         b.children.iter().for_each(|c| walk(c, class, out));

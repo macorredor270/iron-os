@@ -86,6 +86,7 @@ dependencies = [
  "iron-css",
  "iron-dom",
  "iron-font",
+ "iron-html",
 ]
 
 [[package]]
