@@ -1158,6 +1158,8 @@ fn content_widths(
     let v = measuring(ctx, || {
         let run = |cb: i32| {
             let lb = layout_block(ctx, node, style.clone(), content, 0, 0, cb, depth);
+            // The floats of one trial are not there for the next.
+            ctx.floats.borrow_mut().clear();
             extent(&lb) + eh
         };
         let min = run(1);
