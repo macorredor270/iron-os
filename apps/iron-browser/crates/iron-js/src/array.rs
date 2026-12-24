@@ -62,7 +62,20 @@ fn resize<T>(
     Ok(result)
 }
 
+/// The longest array-like there is: 2^53 - 1.
+const LONGEST: usize = 9_007_199_254_740_991;
+
+/// [`long_length`] for those that build something of that size.
 pub(crate) fn length_of(engine: &mut Engine, this: &Value) -> Result<usize, JsError> {
+    let length = long_length(engine, this)?;
+    if length > MAX_LENGTH {
+        return fail("RangeError: Invalid array length");
+    }
+    Ok(length)
+}
+
+/// `LengthOfArrayLike`, for those that only visit indices one by one.
+fn long_length(engine: &mut Engine, this: &Value) -> Result<usize, JsError> {
     if let Some(own) = engine.typed_this.take()
         && *this == Value::Object(own)
         && let Some(Object::Typed(view)) = engine.heap().get(own)
@@ -76,10 +89,13 @@ pub(crate) fn length_of(engine: &mut Engine, this: &Value) -> Result<usize, JsEr
     }
     let length = engine.read(this, "length")?;
     let length = engine.number_of(&length)?;
-    if length > MAX_LENGTH as f64 {
-        return fail("RangeError: Invalid array length");
-    }
-    Ok(length as usize)
+    // NaN and negative numbers cast to 0.
+    Ok((length as usize).min(LONGEST))
+}
+
+/// A loop over a long array-like has to end at the step limit.
+fn step(engine: &mut Engine) -> Result<(), JsError> {
+    engine.count().map_err(|unwind| engine.js_error(unwind))
 }
 
 /// Reads one element now: a callback may have changed the array.
@@ -92,6 +108,7 @@ fn item(engine: &mut Engine, this: &Value, index: usize) -> Res {
     {
         return Ok(value.clone());
     }
+    step(engine)?;
     engine.read(this, &format!("{index}"))
 }
 
@@ -123,6 +140,7 @@ fn is_hole(
     {
         return Ok(true);
     }
+    step(engine)?;
     match engine.has(*id, &format!("{index}")) {
         Ok(found) => Ok(!found),
         Err(unwind) => Err(engine.js_error(unwind)),
@@ -276,10 +294,14 @@ fn walk(
     args: &[Value],
     backwards: bool,
     holes: bool,
+    most: usize,
     mut step: impl FnMut(&Engine, usize, &Value, Value) -> bool,
 ) -> Result<(), JsError> {
     let this = &boxed(engine, this)?;
-    let length = length_of(engine, this)?;
+    let length = long_length(engine, this)?;
+    if length > most {
+        return fail("RangeError: Invalid array length");
+    }
     let function = callback(engine, args)?;
     let receiver = argument(args, 1);
     let mut bare = None;
@@ -305,7 +327,30 @@ fn walk(
 
 // ------------------------------------------------------------------- resizing
 
+/// A plain array, which `push` and `pop` may change in place.
+fn is_plain(engine: &mut Engine, this: &Value) -> bool {
+    matches!(this, Value::Object(id)
+        if engine.heap_mut().dense(*id).is_some() && engine.heap().bare_prototypes(*id))
+}
+
 fn push(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
+    if !is_plain(engine, &this) {
+        let length = long_length(engine, &this)?;
+        let Some(total) = length.checked_add(args.len()).filter(|n| *n <= LONGEST) else {
+            return fail("TypeError: the array would be too long");
+        };
+        for (offset, value) in args.iter().enumerate() {
+            write(
+                engine,
+                &this,
+                &format!("{}", length + offset),
+                value.clone(),
+            )?;
+        }
+        write(engine, &this, "length", Value::Number(total as f64))?;
+        return Ok(Value::Number(total as f64));
+    }
     let length = resize(engine, &this, |items| {
         items.extend_from_slice(args);
         items.len()
@@ -314,6 +359,23 @@ fn push(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn pop(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
+    if let Value::Object(id) = this
+        && !is_plain(engine, &this)
+    {
+        let Some(last) = long_length(engine, &this)?.checked_sub(1) else {
+            write(engine, &this, "length", Value::Number(0.0))?;
+            return Ok(Value::Undefined);
+        };
+        let key = format!("{last}");
+        let value = engine.read(&this, &key)?;
+        let done = engine.delete(id, &key);
+        if !done.map_err(|unwind| engine.js_error(unwind))? {
+            return fail(format!("TypeError: cannot delete element {key}"));
+        }
+        write(engine, &this, "length", Value::Number(last as f64))?;
+        return Ok(value);
+    }
     Ok(resize(engine, &this, Vec::pop)?.map_or(Value::Undefined, |value| value.filled()))
 }
 
@@ -618,10 +680,18 @@ fn flat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 fn flat_map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let species = species(engine, &this)?;
     let mut mapped = Vec::new();
-    walk(engine, &this, args, false, false, |_, _, _, result| {
-        mapped.push(result);
-        true
-    })?;
+    walk(
+        engine,
+        &this,
+        args,
+        false,
+        false,
+        MAX_LENGTH,
+        |_, _, _, result| {
+            mapped.push(result);
+            true
+        },
+    )?;
     let mut out = Vec::new();
     for value in mapped {
         flatten(engine, &value, 1.0, &mut out)?;
@@ -633,49 +703,83 @@ fn map(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let length = length_of(engine, &this)?;
     let species = species(engine, &this)?;
     let mut out = vec![Value::Tdz; length];
-    walk(engine, &this, args, false, false, |_, index, _, result| {
-        if let Some(slot) = out.get_mut(index) {
-            *slot = result;
-        }
-        true
-    })?;
+    walk(
+        engine,
+        &this,
+        args,
+        false,
+        false,
+        MAX_LENGTH,
+        |_, index, _, result| {
+            if let Some(slot) = out.get_mut(index) {
+                *slot = result;
+            }
+            true
+        },
+    )?;
     built(engine, species, length, out, false)
 }
 
 fn filter(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let species = species(engine, &this)?;
     let mut out = Vec::new();
-    walk(engine, &this, args, false, false, |_, _, value, result| {
-        if result.truthy() {
-            out.push(value.clone());
-        }
-        true
-    })?;
+    walk(
+        engine,
+        &this,
+        args,
+        false,
+        false,
+        MAX_LENGTH,
+        |_, _, value, result| {
+            if result.truthy() {
+                out.push(value.clone());
+            }
+            true
+        },
+    )?;
     built(engine, species, 0, out, false)
 }
 
 // -------------------------------------------------------------------- reading
 
 fn for_each(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    walk(engine, &this, args, false, false, |_, _, _, _| true)?;
+    walk(engine, &this, args, false, false, LONGEST, |_, _, _, _| {
+        true
+    })?;
     Ok(Value::Undefined)
 }
 
 fn some(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let mut found = false;
-    walk(engine, &this, args, false, false, |_, _, _, result| {
-        found = result.truthy();
-        !found
-    })?;
+    walk(
+        engine,
+        &this,
+        args,
+        false,
+        false,
+        LONGEST,
+        |_, _, _, result| {
+            found = result.truthy();
+            !found
+        },
+    )?;
     Ok(Value::Bool(found))
 }
 
 fn every(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let mut all = true;
-    walk(engine, &this, args, false, false, |_, _, _, result| {
-        all = result.truthy();
-        all
-    })?;
+    walk(
+        engine,
+        &this,
+        args,
+        false,
+        false,
+        LONGEST,
+        |_, _, _, result| {
+            all = result.truthy();
+            all
+        },
+    )?;
     Ok(Value::Bool(all))
 }
 
@@ -692,6 +796,7 @@ fn search(
         args,
         backwards,
         true,
+        LONGEST,
         |_, index, value, result| {
             if result.truthy() {
                 found = Some((index, value.clone()));
@@ -718,7 +823,7 @@ fn find<const LAST: bool, const INDEX: bool>(
 
 fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let this = boxed(engine, &this)?;
-    let length = length_of(engine, &this)?;
+    let length = long_length(engine, &this)?;
     let function = callback(engine, args)?;
     let mut bare = None;
     let place = |count: usize| if RIGHT { length - 1 - count } else { count };
@@ -750,7 +855,7 @@ fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -
 }
 
 fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let length = length_of(engine, &this)?;
+    let length = long_length(engine, &this)?;
     let start = position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
     let mut bare = None;
@@ -765,7 +870,7 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let length = length_of(engine, &this)?;
+    let length = long_length(engine, &this)?;
     let last = match args.len() {
         0 | 1 => length as f64 - 1.0,
         _ => integer(engine, args, 1, 0.0)?,
@@ -789,7 +894,7 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let length = length_of(engine, &this)?;
+    let length = long_length(engine, &this)?;
     let start = position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
     for index in start..length {
@@ -802,7 +907,7 @@ fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn at(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let index = integer(engine, args, 0, 0.0)?;
-    let length = length_of(engine, &this)? as f64;
+    let length = long_length(engine, &this)? as f64;
     let index = if index < 0.0 { index + length } else { index };
     if (0.0..length).contains(&index) {
         item(engine, &this, index as usize)

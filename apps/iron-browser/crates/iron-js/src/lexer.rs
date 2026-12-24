@@ -649,6 +649,17 @@ impl<'a> Lexer<'a> {
     // ------------------------------------------------------------- identifiers
 
     fn read_ident(&mut self) -> Result<String, JsError> {
+        // Most names are plain ASCII: taken in one piece, allocated once.
+        let rest = &self.src.as_bytes()[self.pos..];
+        let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
+        let len = rest.iter().position(|b| !plain(b)).unwrap_or(rest.len());
+        let goes_on = rest.get(len).is_some_and(|&b| b == b'\\' || !b.is_ascii());
+        if len > 0 && !goes_on && !rest[0].is_ascii_digit() {
+            let out = String::from(&self.src[self.pos..self.pos + len]);
+            self.pos += len;
+            self.column += len as u32;
+            return Ok(out);
+        }
         let mut out = String::new();
         loop {
             match self.peek() {
@@ -806,7 +817,15 @@ impl<'a> Lexer<'a> {
         {
             return Err(self.error("identifier starts immediately after numeric literal"));
         }
-        let text: String = self.src[start..end].chars().filter(|c| *c != '_').collect();
+        // `0_1` and `08_0`: no separators after a leading zero.
+        let written = &self.src[start..end];
+        if written.starts_with('0')
+            && written.contains('_')
+            && written[1..].starts_with(|c: char| c.is_ascii_digit() || c == '_')
+        {
+            return Err(self.error("invalid numeric separator"));
+        }
+        let text: String = written.chars().filter(|c| *c != '_').collect();
         text.parse()
             .map_err(|_| self.error("invalid numeric literal"))
     }

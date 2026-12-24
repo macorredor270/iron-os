@@ -537,6 +537,9 @@ impl Parser {
             TokenKind::Keyword(Keyword::Try) => self.parse_try(),
             TokenKind::Keyword(Keyword::Switch) => self.parse_switch(),
             TokenKind::Keyword(Keyword::With) => {
+                if self.strict {
+                    return Err(self.error("strict code has no `with`"));
+                }
                 self.bump();
                 self.expect_punct(Punct::LParen)?;
                 let object = self.parse_expression()?;
@@ -589,11 +592,14 @@ impl Parser {
                         self.at(at).kind,
                         TokenKind::Keyword(Keyword::For | Keyword::While | Keyword::Do)
                     );
+                    self.refuse_declaration()?;
                     self.targets.push((Some(name.clone()), looping));
                     let body = self.parse_statement();
                     self.targets.pop();
                     let body = body?;
-                    if self.strict && matches!(body, Stmt::Function(_)) {
+                    if matches!(&body, Stmt::Function(f)
+                        if self.strict || f.is_async || f.is_generator)
+                    {
                         return Err(self.error("a label cannot name a function in strict mode"));
                     }
                     return Ok(Stmt::Labeled {
@@ -848,6 +854,20 @@ impl Parser {
     }
 
     /// An `else if` chain is read and built in loops, so its length costs no stack.
+    /// A function as the whole clause of an `if` is in a block of its own
+    /// (annex B.3.4).
+    fn parse_if_clause(&mut self) -> Result<Stmt, JsError> {
+        self.refuse_declaration()?;
+        Ok(match self.parse_statement()? {
+            // Only a plain function, and only in sloppy code.
+            Stmt::Function(f) if self.strict || f.is_async || f.is_generator => {
+                return Err(self.error("a function declaration cannot be here"));
+            }
+            function @ Stmt::Function(_) => Stmt::Block(alloc::vec![function]),
+            other => other,
+        })
+    }
+
     fn parse_if(&mut self) -> Result<Stmt, JsError> {
         let mut arms = Vec::new();
         let mut last = None;
@@ -856,7 +876,7 @@ impl Parser {
             self.expect_punct(Punct::LParen)?;
             let test = self.parse_expression()?;
             self.expect_punct(Punct::RParen)?;
-            arms.push((test, self.parse_statement()?));
+            arms.push((test, self.parse_if_clause()?));
             if !crate::chain_fits(arms.len(), self.stack) {
                 return Err(self.error(crate::TOO_DEEP));
             }
@@ -864,7 +884,7 @@ impl Parser {
                 break;
             }
             if !self.at_kw(Keyword::If) {
-                last = Some(self.parse_statement()?);
+                last = Some(self.parse_if_clause()?);
                 break;
             }
         }
@@ -986,10 +1006,10 @@ impl Parser {
         body
     }
 
-    /// The body of a loop or of `with`.
-    fn parse_repeated_body(&mut self) -> Result<Stmt, JsError> {
-        // `let` alone, or before a line break, is an expression.
-        let declaration = match self.current_kind() {
+    /// Where only a statement may be, no `const`, `class` or `let` binding.
+    /// `let` alone, or before a line break, is an expression.
+    fn refuse_declaration(&self) -> Result<(), JsError> {
+        let declaration = match &self.peek().kind {
             TokenKind::Keyword(Keyword::Const | Keyword::Class) => true,
             TokenKind::Keyword(Keyword::Let) => match &self.at(1).kind {
                 TokenKind::Punct(Punct::LBracket) => true,
@@ -999,12 +1019,21 @@ impl Parser {
             _ => false,
         };
         if declaration {
-            return Err(self.error("a loop body cannot be a declaration"));
+            return Err(self.error("a declaration cannot be here"));
         }
+        Ok(())
+    }
+
+    /// The body of a loop or of `with`.
+    fn parse_repeated_body(&mut self) -> Result<Stmt, JsError> {
+        self.refuse_declaration()?;
         self.loops += 1;
         let body = self.parse_statement();
         self.loops -= 1;
         let body = body?;
+        if matches!(body, Stmt::Function(_)) {
+            return Err(self.error("a loop body cannot be a function"));
+        }
         let mut inner = &body;
         while let Stmt::Labeled { body, .. } = inner {
             inner = body;
@@ -2460,6 +2489,20 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, JsError> {
+        if self.strict {
+            let token = self.peek();
+            let text = &self.source[token.span.start as usize..token.span.end as usize];
+            let bytes = text.as_bytes();
+            if match token.kind {
+                TokenKind::Number(_) => {
+                    bytes.first() == Some(&b'0') && bytes.get(1).is_some_and(u8::is_ascii_digit)
+                }
+                TokenKind::Str(_) => bad_escape(text),
+                _ => false,
+            } {
+                return Err(self.error("strict code has no octal literals or escapes"));
+            }
+        }
         let kind = self.current_kind();
         match kind {
             TokenKind::Number(value) => {
@@ -2482,7 +2525,14 @@ impl Parser {
                 }
                 Ok(Expr::Regex { pattern, flags })
             }
-            TokenKind::Template { .. } => Ok(Expr::Template(Box::new(self.parse_template()?))),
+            TokenKind::Template { .. } => {
+                let template = self.parse_template()?;
+                // Only a tag may be given what has no value.
+                if template.raws.iter().any(|raw| bad_escape(raw)) {
+                    return Err(self.error("invalid escape in a template"));
+                }
+                Ok(Expr::Template(Box::new(template)))
+            }
             TokenKind::Ident(name) => {
                 self.check_name(&name, false)?;
                 if self.field_value && name == "arguments" {
@@ -2721,6 +2771,9 @@ impl Parser {
                 }
                 let is_generator = is_generator || (is_async && self.eat_punct(Punct::Star));
                 let key = self.parse_property_key()?;
+                if matches!(&key, PropKey::Ident(name) if name.starts_with("@@#")) {
+                    return Err(self.error("a private name is not allowed here"));
+                }
                 if self.at_punct(Punct::LParen) {
                     let function = self.parse_method_function(is_async, is_generator)?;
                     props.push(ObjectProp::Method {
@@ -2786,6 +2839,40 @@ impl Parser {
             expressions,
         })
     }
+}
+
+/// An octal escape, or `\x` and `\u` without their digits.
+fn bad_escape(text: &str) -> bool {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            continue;
+        }
+        let escaped = chars.next();
+        let digits = chars.clone();
+        let hex = |n: usize| {
+            digits
+                .clone()
+                .take(n)
+                .filter(char::is_ascii_hexdigit)
+                .count()
+                == n
+        };
+        let bad = match escaped {
+            Some('1'..='9') => true,
+            Some('0') => chars.clone().next().is_some_and(|c| c.is_ascii_digit()),
+            Some('x') => !hex(2),
+            Some('u') => match chars.clone().next() {
+                Some('{') => false,
+                _ => !hex(4),
+            },
+            _ => false,
+        };
+        if bad {
+            return true;
+        }
+    }
+    false
 }
 
 /// A block of a loop that contains functions.
