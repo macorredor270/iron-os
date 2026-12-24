@@ -866,12 +866,14 @@ fn to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
 }
 
 fn keys(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    boxed(engine, &this)?; // null and undefined have no elements
     let keys = 0..length_of(engine, &this)?;
     let keys = keys.map(|index| Value::Number(index as f64)).collect();
     Ok(engine.iterator_over(keys))
 }
 
 fn values(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    boxed(engine, &this)?; // null and undefined have no elements
     // Live, as the standard's: each step reads `length` and the element anew.
     if let Value::Object(id) = this {
         let state = Object::Iterator(IterState::Array(id, 0));
@@ -882,6 +884,7 @@ fn values(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
 }
 
 fn entries(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
+    boxed(engine, &this)?; // null and undefined have no elements
     let mut pairs = Vec::new();
     for (index, value) in list_of(engine, &this)?.into_iter().enumerate() {
         pairs.push(make_array(engine, vec![Value::Number(index as f64), value]));

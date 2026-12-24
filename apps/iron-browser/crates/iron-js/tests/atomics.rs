@@ -258,3 +258,28 @@ fn typed_array_methods_refuse_a_data_view() {
     );
     assert_eq!(out, "TypeError,TypeError,TypeError,TypeError,0");
 }
+
+#[test]
+fn define_property_follows_the_array_length_rules() {
+    let out = text(
+        "var a = [0, 1]; Object.defineProperty(a, 1, { configurable: false });
+        var r = [Reflect.defineProperty(a, 'length', { value: 0 }), a.length];
+        var b = []; Object.defineProperty(b, 'length', { value: true, writable: false });
+        r.push(b.length, Reflect.defineProperty(b, 3, { value: 1 }),
+            Reflect.defineProperty(b, 'length', { value: '1' }));
+        function g() {} var o = Object.defineProperty({}, 'x', { get: g });
+        r.push(Reflect.defineProperty(o, 'x', { get: g }), Reflect.defineProperty(o, 'x', { get: function () {} }));
+        r.join()",
+    );
+    assert_eq!(out, "false,2,1,false,true,true,false");
+}
+
+#[test]
+fn array_iterators_need_an_object() {
+    let out = text(
+        "[].keys, ['keys', 'values', 'entries'].map(function (n) {
+            try { Array.prototype[n].call(null); return 'ran'; } catch (e) { return e.name; }
+        }).join()",
+    );
+    assert_eq!(out, "TypeError,TypeError,TypeError");
+}

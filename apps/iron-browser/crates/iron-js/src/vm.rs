@@ -2924,8 +2924,10 @@ impl Engine {
                     // A native with state of its own receives itself; one
                     // without must see `toString.call(null)` as it is.
                     let own = &props.props;
-                    let stateful =
-                        own.get("$target").is_some() || (this.is_nullish() && !own.is_empty());
+                    // Its state is in `$` names; a redefined `length` is none.
+                    let stateful = own.get("$target").is_some()
+                        || (this.is_nullish()
+                            && own.iter().any(|(name, ..)| name.starts_with('$')));
                     (*function, stateful)
                 }
                 Some(Object::Proxy { .. }) => {
