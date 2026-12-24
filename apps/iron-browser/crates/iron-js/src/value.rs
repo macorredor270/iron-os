@@ -500,8 +500,8 @@ fn native_length(name: &str) -> usize {
         "setHours" | "setUTCHours" | "compareExchange" => 4,
         "setFullYear" | "setUTCFullYear" | "setMinutes" | "setUTCMinutes" | "defineProperty"
         | "stringify" | "Uint8Array" | "Int8Array" | "Uint8ClampedArray" | "Uint16Array"
-        | "Int16Array" | "Uint32Array" | "Int32Array" | "Float32Array" | "Float64Array"
-        | "BigInt64Array" | "BigUint64Array" => 3,
+        | "Int16Array" | "Uint32Array" | "Int32Array" | "Float16Array" | "Float32Array"
+        | "Float64Array" | "BigInt64Array" | "BigUint64Array" => 3,
         "apply"
         | "assign"
         | "atan2"
@@ -526,6 +526,7 @@ fn native_length(name: &str) -> usize {
         | "setUint16"
         | "setInt32"
         | "setUint32"
+        | "setFloat16"
         | "setFloat32"
         | "setFloat64"
         | "setBigInt64"
@@ -611,6 +612,7 @@ fn native_length(name: &str) -> usize {
         | "fromCodePoint"
         | "fromEntries"
         | "get"
+        | "getFloat16"
         | "getFloat32"
         | "getFloat64"
         | "getInt16"

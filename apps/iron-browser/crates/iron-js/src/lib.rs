@@ -15,6 +15,7 @@ extern crate std;
 
 mod array;
 pub mod ast;
+mod atomics;
 pub mod bigint;
 mod builtin;
 pub mod bytecode;

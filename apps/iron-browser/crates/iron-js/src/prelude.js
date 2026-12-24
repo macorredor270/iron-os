@@ -586,7 +586,6 @@
   // for those who look at the prototypes.
   [[RegExp, 'source', 'flags', 'global', 'ignoreCase', 'multiline', 'sticky', 'unicode',
     'dotAll', 'hasIndices', 'unicodeSets'],
-  [Symbol, 'description'],
   [ArrayBuffer, 'byteLength'],
   [DataView, 'buffer', 'byteLength', 'byteOffset'],
   [Object.getPrototypeOf(Uint8Array), 'buffer', 'byteLength', 'byteOffset', 'length'],
@@ -598,6 +597,12 @@
         get() { return this === kind.prototype ? undefined : this[name] },
       });
     });
+  });
+
+  // Through `valueOf`, so that `Object(symbol)` has a description too.
+  Object.defineProperty(Symbol.prototype, 'description', {
+    configurable: true,
+    get() { return this.valueOf().description },
   });
 
   add(global, {

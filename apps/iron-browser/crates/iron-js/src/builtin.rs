@@ -22,7 +22,26 @@ pub(crate) type Method = (&'static str, u8, NativeFn);
 pub(crate) fn lazy_global(engine: &mut Engine, name: &str, get: NativeFn, set: NativeFn) {
     let global = Value::Object(engine.global_object());
     engine.define_getter(&global, name, get);
+    if let Value::Object(id) = global
+        && let Some(Value::Object(getter)) = engine.heap().getter(id, name)
+    {
+        remember(engine, "$lazy", getter);
+    }
     engine.define_setter(&global, name, set);
+}
+
+/// Makes a lazy global that is about to be described or redefined, so that it
+/// is seen as the data property it stands for.
+pub(crate) fn materialize(engine: &mut Engine, id: ObjId, key: &str) -> Result<(), JsError> {
+    let Some(Value::Object(getter)) = engine.heap().getter(id, key) else {
+        return Ok(());
+    };
+    let known = &engine.heap().intrinsics;
+    if known.contains(&("$lazy", getter)) {
+        let global = Value::Object(id);
+        engine.call_function(Value::Object(getter), global, Vec::new())?;
+    }
+    Ok(())
 }
 
 /// Puts `value` where the lazy accessor `name` was.

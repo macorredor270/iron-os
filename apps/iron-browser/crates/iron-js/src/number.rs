@@ -445,7 +445,7 @@ fn sign(x: f64) -> f64 {
 }
 
 /// Rounded to a half-precision float, ties to even.
-fn f16round(x: f64) -> f64 {
+pub(crate) fn f16round(x: f64) -> f64 {
     let size = math::abs(x);
     if size.is_nan() || size.is_infinite() || size == 0.0 {
         return x;
