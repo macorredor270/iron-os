@@ -504,8 +504,8 @@
       this._changed();
     }
     forEach(f, self) {
-      var params = this;
-      this._list.forEach(function (e) { f.call(self, e[1], e[0], params); });
+      // Live: what the callback deletes is not visited.
+      for (var i = 0; i < this._list.length; i += 1) f.call(self, this._list[i][1], this._list[i][0], this);
     }
     entries() { return iterate(this._list.map(function (e) { return [e[0], e[1]]; })); }
     keys() { return iterate(this._list.map(function (e) { return e[0]; })); }
@@ -516,6 +516,44 @@
   }
   URLSearchParams.prototype[iterator] = URLSearchParams.prototype.entries;
 
+  // An internationalized label as `xn--` (RFC 3492).
+  // shortcut: no IDNA mapping or normalization beyond lower case.
+  function punycode(label) {
+    if (!/[^\x00-\x7f]/.test(label)) return label;
+    var points = Array.from(label).map(function (c) { return c.codePointAt(0); });
+    // A DNS label cannot be longer; this also bounds the work.
+    if (points.length > 63) return '%';
+    var out = points.filter(function (c) { return c < 128; }).map(function (c) { return String.fromCharCode(c); }).join('');
+    var basic = out.length, done = basic, n = 128, delta = 0, bias = 72;
+    if (basic) out += '-';
+    function digit(d) { return String.fromCharCode(d < 26 ? 97 + d : 22 + d); }
+    while (done < points.length) {
+      var m = Math.min.apply(null, points.filter(function (c) { return c >= n; }));
+      delta += (m - n) * (done + 1);
+      n = m;
+      for (var i = 0; i < points.length; i += 1) {
+        if (points[i] < n) delta += 1;
+        if (points[i] !== n) continue;
+        var q = delta, k = 36;
+        for (;; k += 36) {
+          var t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias;
+          if (q < t) break;
+          out += digit(t + (q - t) % (36 - t));
+          q = Math.floor((q - t) / (36 - t));
+        }
+        out += digit(q);
+        delta = Math.floor(delta / (done === basic ? 700 : 2));
+        delta += Math.floor(delta / (done + 1));
+        for (k = 0; delta > 455; k += 36) delta = Math.floor(delta / 35);
+        bias = k + Math.floor(36 * delta / (delta + 38));
+        delta = 0;
+        done += 1;
+      }
+      delta += 1;
+      n += 1;
+    }
+    return 'xn--' + out;
+  }
   var special = { 'http:': '80', 'https:': '443', 'ws:': '80', 'wss:': '443', 'ftp:': '21', 'file:': '' };
   function escapeUrl(text, set) {
     return text.replace(set, function (c) { return encodeURIComponent(c); });
@@ -568,6 +606,9 @@
         url.port = port[1] === '' || String(Number(port[1])) === special[protocol] ? '' : String(Number(port[1]));
       }
       url.hostname = authority.toLowerCase();
+      if (isSpecial && /[^\x00-\x7f]/.test(url.hostname)) {
+        url.hostname = url.hostname.split(/[.\u3002\uff0e\uff61]/).map(punycode).join('.');
+      }
       if (isSpecial && protocol !== 'file:' && !url.hostname) return null;
       if (/[\x00-\x20#%\/<>?@\\^|]/.test(url.hostname)) return null;
     } else if (relative) {
@@ -614,6 +655,9 @@
       this._protocol = p.protocol; this._username = p.username; this._password = p.password;
       this._hostname = p.hostname; this._port = p.port; this._path = p.path;
       this._query = p.query; this._hash = p.hash; this._opaque = p.opaque;
+    }
+    static parse(text, base) {
+      try { return new URL(text, base); } catch (e) { return null; }
     }
     static canParse(text, base) {
       try { new URL(text, base); return true; } catch (e) { return false; }
@@ -1392,6 +1436,7 @@
       var at = options && options.startTime !== undefined ? options.startTime : this.now();
       var mark = new PerformanceEntry(String(name), 'mark', at, 0, (options && options.detail) || null);
       marks.push(mark);
+      notify(mark);
       return mark;
     }
     measure(name, from, to) {
@@ -1407,6 +1452,7 @@
       if (options.duration !== undefined) end = start + options.duration;
       var measure = new PerformanceEntry(String(name), 'measure', start, end - start, options.detail || null);
       marks.push(measure);
+      notify(measure);
       return measure;
     }
     getEntries() { return marks.slice(); }
@@ -1431,11 +1477,39 @@
     performance.timing[name] = origin;
   });
   performance.navigation = { type: 0, redirectCount: 0 };
+  // Only marks and measures are recorded, so only they are observed.
+  var observers = new Set();
+  function notify(entry) {
+    observers.forEach(function (o) { if (o.$types.indexOf(entry.entryType) >= 0) o.$queue(entry); });
+  }
   class PerformanceObserver {
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
-    static get supportedEntryTypes() { return []; }
+    constructor(callback) {
+      if (typeof callback !== 'function') throw new TypeError('the callback is not a function');
+      this.$callback = callback; this.$types = []; this.$records = [];
+    }
+    observe(options) {
+      var types = (options && (options.entryTypes || [options.type])) || [];
+      var self = this;
+      this.$types = Array.from(types).filter(function (t) { return t === 'mark' || t === 'measure'; });
+      if (!this.$types.length) return;
+      observers.add(this);
+      if (options.buffered) marks.forEach(function (m) { if (self.$types.indexOf(m.entryType) >= 0) self.$queue(m); });
+    }
+    $queue(entry) {
+      var self = this;
+      if (this.$records.push(entry) > 1) return;
+      w.setTimeout(function () {
+        var entries = self.takeRecords();
+        if (!entries.length) return;
+        var list = { getEntries: function () { return entries.slice(); },
+          getEntriesByType: function (t) { return entries.filter(function (e) { return e.entryType === t; }); },
+          getEntriesByName: function (n) { return entries.filter(function (e) { return e.name === n; }); } };
+        self.$callback.call(self, list, self);
+      }, 0);
+    }
+    disconnect() { observers.delete(this); this.$records = []; }
+    takeRecords() { return this.$records.splice(0); }
+    static get supportedEntryTypes() { return ['mark', 'measure']; }
   }
 
   // ---- WebSocket ----

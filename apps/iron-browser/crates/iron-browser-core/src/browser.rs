@@ -2306,7 +2306,10 @@ impl Browser {
                     page
                 } else if ct.is_empty() || ct.contains("html") || ct.contains("xml") {
                     String::from_utf8_lossy(&f.body).into_owned()
-                } else if ct.starts_with("text/") {
+                } else if ct.starts_with("text/")
+                    || ct.contains("javascript")
+                    || ct.contains("json")
+                {
                     plain_text_page(&f.url, &f.body)
                 } else {
                     error_page(
