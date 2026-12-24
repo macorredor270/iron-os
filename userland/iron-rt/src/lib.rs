@@ -52,7 +52,7 @@ pub fn panic_abort(info: &core::panic::PanicInfo) -> ! {
 macro_rules! entry {
     ($main:path) => {
         #[global_allocator]
-        static __IRON_RT_ALLOC: $crate::iron_alloc::SizeClasses<$crate::alloc::GlobalBrk> =
+        static __IRON_RT_ALLOC: $crate::iron_alloc::SizeClasses<$crate::alloc::GlobalBrk, { 16 << 10 }> =
             $crate::iron_alloc::SizeClasses::new($crate::alloc::GlobalBrk::new());
 
         #[unsafe(no_mangle)]

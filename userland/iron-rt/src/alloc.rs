@@ -102,7 +102,14 @@ impl BrkAllocator {
             }
         }
 
-        let start = (self.heap_end + size_of::<BlockHeader>()).next_multiple_of(align);
+        // Blocks with a larger alignment are never freed (see `dealloc_inner`),
+        // so they need no header: whole pages take whole pages.
+        let header = if align > MIN_ALIGN {
+            0
+        } else {
+            size_of::<BlockHeader>()
+        };
+        let start = (self.heap_end + header).next_multiple_of(align);
         let total_end = start
             .saturating_add(layout.size())
             .next_multiple_of(MIN_ALIGN);
@@ -122,8 +129,10 @@ impl BrkAllocator {
                 (*free).size = leftover;
                 self.dealloc_inner(free.add(1).cast(), Layout::new::<u8>());
             }
-            let hdr = (start as *mut BlockHeader).sub(1);
-            (*hdr).size = total_end - hdr as usize;
+            if header != 0 {
+                let hdr = (start as *mut BlockHeader).sub(1);
+                (*hdr).size = total_end - hdr as usize;
+            }
         }
         start as *mut u8
     }
