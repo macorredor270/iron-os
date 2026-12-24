@@ -51,6 +51,9 @@ The project is organized around explicit milestones and three active architectur
 - `siginfo`, alternate signal stacks and thread-directed signals
 - Pipes, pseudo-terminals, `poll`, `epoll`, `eventfd`, `timerfd` and futexes
 - UTF-8 terminal input/output and shell job control
+- 96 own commands, each with a Spanish and a Linux name (`ayuda` lists them)
+- Own `curl` (`traer`), SSH client (`conectar`) and signed package installer (`instalar`)
+- Unmodified Linux `bash`, `zsh`, `fish`, `curl` and OpenSSH on x86-64
 - Virtual filesystem, initramfs and live ext2/ext4 volumes
 - VirtIO, AHCI and NVMe block drivers
 - TCP, UDP, loopback, DHCP, DNS and a growing socket implementation
@@ -151,6 +154,7 @@ iron-os/
 ├── userland/
 │   ├── iron-rt/          Minimal Rust user runtime
 │   ├── iron-box/         Shell and /bin utilities
+│   ├── iron-nettools/    curl, SSH client and package installer
 │   ├── asm-tests/
 │   └── rootfs/
 ├── apps/iron-browser/    Browser engine, JS engine and platform backends

@@ -34,6 +34,8 @@ Hacia los programas ofrece una **interfaz compatible con Linux**: implementa una
 - Cargador BIOS propio → kernel; en x86 también arranca con GRUB/Multiboot2, en ARM con Device Tree.
 - Gestión de memoria con paginación, planificador expropiativo y un espacio de direcciones por proceso. Un programa que falla solo se mata a sí mismo.
 - Procesos: `fork`, `vfork`, `execve`, `wait4` (con uso de CPU, memoria y page faults), grupos de procesos, sesiones, señales con `siginfo`/`ucontext` y stacks alternativos, tuberías, `poll`/`epoll`, `eventfd`, `timerfd` y futex privados.
+- 96 comandos propios con nombre en español y de Linux (`ayuda` los lista), `curl` (`traer`), cliente SSH (`conectar`) e instalador de paquetes firmados (`instalar`) propios.
+- En x86-64 ejecuta sin modificar `bash`, `zsh`, `fish`, `curl` y OpenSSH de Linux.
 - Terminal: edición de línea UTF-8 con las opciones extendidas de `termios` (transformaciones de entrada/salida, control de eco, `VLNEXT` e `IXON`), control de trabajos (`Ctrl-Z`, `bg`, `fg`, `Ctrl-C`) y pseudoterminales (`/dev/ptmx`). La shell ejecuta scripts con `if`/`elif`/`else`, `while`/`until`, `for`, `case`, `break` y `continue`.
 - Archivos: sistema de archivos virtual, initramfs y montajes vivos de ext2/ext4 sobre VirtIO, AHCI o NVMe que sobreviven a reinicios (descriptores de 64 bits, checksums de metadatos, directorios indexados y replay jbd2 en ext4).
 - Red: driver VirtIO y pila IPv4 propios con interrupciones (PIC/GIC), TCP cliente y servidor (`bind`/`listen`/`accept4`), UDP, loopback 127.0.0.1 e IPv6 (loopback y global con NDP/SLAAC), DHCP, DNS, `sendmsg`/`recvmsg`, generador aleatorio ChaCha20 y reloj de tiempo real.
@@ -90,6 +92,7 @@ iron-os/
 ├── userland/        Todo lo que corre en espacio de usuario
 │   ├── iron-rt/     runtime mínimo de Rust para programas (sin libc)
 │   ├── iron-box/    IRON Shell y las utilidades de /bin
+│   ├── iron-nettools/ curl, cliente SSH e instalador de paquetes propios
 │   ├── asm-tests/   programas de prueba en ensamblador por arquitectura
 │   └── rootfs/      archivos que se copian al initramfs (/etc, /usr/share)
 ├── apps/
