@@ -163,6 +163,14 @@ impl Frame {
         }
     }
 
+    /// Writes over the value on top, which must exist.
+    #[inline(always)]
+    fn replace_top(&mut self, value: Value) {
+        if let Some(top) = self.stack.last_mut() {
+            *top = value;
+        }
+    }
+
     fn top(&self) -> Value {
         self.stack.last().cloned().unwrap_or(Value::Undefined)
     }
@@ -1491,10 +1499,71 @@ impl Engine {
                         frame.push(Value::Bool(value));
                     }
                 }
-                Op::GetGlobal(index) => self.get_global(&chunk, frame, index)?,
-                Op::SetGlobal(index) => self.put_global(&chunk, frame, index)?,
-                Op::GetField(index) => self.get_field(&chunk, frame, index)?,
-                Op::SetField(index, strict) => self.put_field(&chunk, frame, index, strict)?,
+                Op::GetGlobal(index) => {
+                    if let Some(site) = chunk.hits.get(index as usize)
+                        && let Some(value) =
+                            self.heap
+                                .cached_global(self.global_object, site, self.lexical_stamp)
+                        && let Some(Constant::Str(name)) = chunk.constants.get(index as usize)
+                    {
+                        frame.push(value.clone());
+                        self.last_global = Some(name.clone());
+                        self.last_prop = None;
+                    } else {
+                        self.get_global(&chunk, frame, index)?;
+                    }
+                }
+                Op::SetGlobal(index) => {
+                    if !matches!(
+                        (chunk.hits.get(index as usize), frame.stack.last()),
+                        (Some(site), Some(value))
+                            if self.heap.write_global(
+                                self.global_object,
+                                site,
+                                self.lexical_stamp,
+                                value,
+                            )
+                    ) {
+                        self.put_global(&chunk, frame, index)?;
+                    }
+                }
+                Op::GetField(index) => {
+                    frame.ip += 1;
+                    if let Some(&Value::Object(id)) = frame.stack.last()
+                        && let (Some(Constant::Str(name)), Some(site)) = (
+                            chunk.constants.get(index as usize),
+                            chunk.hits.get(index as usize),
+                        )
+                        && let Some(value) = self.heap.field(id, name, site)
+                    {
+                        // Only what cannot be called, or looks it, is told by name.
+                        match value {
+                            Value::Object(_) => self.last_prop = None,
+                            Value::Undefined => {
+                                self.push_missing(Some(Value::Object(id)), name.clone());
+                                self.last_prop = Some(name.clone());
+                            }
+                            _ => self.last_prop = Some(name.clone()),
+                        }
+                        frame.replace_top(value);
+                    } else {
+                        self.get_field(&chunk, frame, index)?;
+                    }
+                }
+                Op::SetField(index, strict) => {
+                    if let [.., Value::Object(id), value] = &frame.stack[..]
+                        && let (Some(Constant::Str(name)), Some(site)) = (
+                            chunk.constants.get(index as usize),
+                            chunk.hits.get(index as usize),
+                        )
+                        && self.heap.set_field(*id, name, site, value)
+                    {
+                        let value = frame.pop();
+                        frame.replace_top(value);
+                    } else {
+                        self.put_field(&chunk, frame, index, strict)?;
+                    }
+                }
                 Op::GetProp => self.get_prop(frame)?,
                 Op::SetProp | Op::SetPropStrict => {
                     self.put_prop(frame, matches!(*at, Op::SetPropStrict))?
@@ -1527,7 +1596,8 @@ impl Engine {
                 }
                 Op::Return => return Ok(Exit::Return(frame.pop())),
                 _ => match self.rare(&chunk, frame, at)? {
-                    Exit::Next => {}
+                    // Forgetting a unit variant skips the call that would drop it.
+                    next @ Exit::Next => core::mem::forget(next),
                     exit => return Ok(exit),
                 },
             }
@@ -1536,16 +1606,6 @@ impl Engine {
 
     #[inline(never)]
     fn get_global(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
-        if let Some(site) = chunk.hits.get(index as usize)
-            && let Some(value) =
-                self.heap
-                    .cached_global(self.global_object, site, self.lexical_stamp)
-        {
-            frame.push(value.clone());
-            self.last_global = Some(text(chunk, index)?);
-            self.last_prop = None;
-            return Ok(());
-        }
         let name = text(chunk, index)?;
         let Some(value) = self.global(&name)? else {
             self.push_missing(None, name.clone());
@@ -1561,13 +1621,6 @@ impl Engine {
 
     #[inline(never)]
     fn put_global(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
-        if let (Some(site), Some(value)) = (chunk.hits.get(index as usize), frame.stack.last())
-            && self
-                .heap
-                .write_global(self.global_object, site, self.lexical_stamp, value)
-        {
-            return Ok(());
-        }
         let name = text(chunk, index)?;
         let value = frame.top();
         match self.lexicals.get(&*name) {
@@ -1581,27 +1634,7 @@ impl Engine {
 
     #[inline(never)]
     fn get_field(&mut self, chunk: &Chunk, frame: &mut Frame, index: u32) -> Result<(), Unwind> {
-        frame.ip += 1;
         let object = frame.pop();
-        if let Value::Object(id) = object
-            && let (Some(Constant::Str(name)), Some(site)) = (
-                chunk.constants.get(index as usize),
-                chunk.hits.get(index as usize),
-            )
-            && let Some(value) = self.heap.field(id, name, site)
-        {
-            // Only what cannot be called, or looks it, is told by name.
-            match value {
-                Value::Object(_) => self.last_prop = None,
-                Value::Undefined => {
-                    self.push_missing(Some(object), name.clone());
-                    self.last_prop = Some(name.clone());
-                }
-                _ => self.last_prop = Some(name.clone()),
-            }
-            frame.push(value);
-            return Ok(());
-        }
         let key = Value::Str(text(chunk, index)?);
         let value = self.member(&object, &key)?;
         frame.push(value);
@@ -1617,16 +1650,6 @@ impl Engine {
         strict: bool,
     ) -> Result<(), Unwind> {
         let (value, object) = (frame.pop(), frame.pop());
-        if let Value::Object(id) = object
-            && let (Some(Constant::Str(name)), Some(site)) = (
-                chunk.constants.get(index as usize),
-                chunk.hits.get(index as usize),
-            )
-            && self.heap.set_field(id, name, site, &value)
-        {
-            frame.push(value);
-            return Ok(());
-        }
         let name = text(chunk, index)?;
         if !self.set_property(&object, &name, value.clone())? && strict {
             return Err(type_error(&alloc::format!(
@@ -1638,7 +1661,7 @@ impl Engine {
         Ok(())
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn get_prop(&mut self, frame: &mut Frame) -> Result<(), Unwind> {
         let (key, object) = (frame.pop(), frame.pop());
         let value = self.member(&object, &key)?;
@@ -1646,7 +1669,7 @@ impl Engine {
         Ok(())
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn put_prop(&mut self, frame: &mut Frame, strict: bool) -> Result<(), Unwind> {
         let (value, key, object) = (frame.pop(), frame.pop(), frame.pop());
         let done = self.set_member(&object, &key, value.clone())?;
