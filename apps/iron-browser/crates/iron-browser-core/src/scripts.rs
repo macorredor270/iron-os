@@ -1916,6 +1916,14 @@ fn resolve_source(page_url: &str, src: &str) -> Option<Resolved> {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Some(Resolved::Network(String::from(src)));
     }
+    // `new URL` in a local page makes these absolute. A remote page never
+    // names a local file.
+    if lower.starts_with("file:") && origin_of(page_url).is_some() {
+        return None;
+    }
+    if let Some(path) = src.strip_prefix("file://") {
+        return Some(Resolved::File(String::from(path)));
+    }
     if src.starts_with("//") {
         let scheme = if page_url.starts_with("https:") {
             "https:"
@@ -2027,6 +2035,13 @@ mod tests {
             dom.text_content(element_with_id(&dom, "a")),
             "\u{e9},x.txt,a/b,1,10px,running,1,1"
         );
+    }
+
+    #[test]
+    fn only_a_local_page_resolves_a_file_address() {
+        let file = |page| resolve_source(page, "file:///tmp/a");
+        assert!(matches!(file("file:///tmp/p.html"), Some(Resolved::File(p)) if p == "/tmp/a"));
+        assert!(file("https://example.com/").is_none());
     }
 
     #[test]
