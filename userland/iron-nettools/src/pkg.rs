@@ -15,8 +15,28 @@ type Result<T> = core::result::Result<T, String>;
 /// Largest package file and largest content once decompressed.
 pub const MAX_PACKED: usize = 64 << 20;
 pub const MAX_UNPACKED: usize = 192 << 20;
-pub const PREFIX: &str = "/usr/local";
-const DB: &str = "/var/lib/iron/paquetes";
+/// Where packages live. `prefix` and `db` hang from `base`.
+pub struct Layout {
+    pub base: String,
+    pub prefix: &'static str,
+    pub db: &'static str,
+}
+
+impl Layout {
+    /// In memory under `/usr/local`, or on the disk mounted at `/mnt`.
+    pub fn new(root: &str, disk: bool) -> Self {
+        let (mount, prefix, db) = if disk {
+            ("/mnt", "/iron/local", "/iron/paquetes")
+        } else {
+            ("", "/usr/local", "/var/lib/iron/paquetes")
+        };
+        Layout {
+            base: format!("{root}{mount}"),
+            prefix,
+            db,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Kind {
@@ -37,6 +57,10 @@ pub trait Fs {
     /// Removes an empty directory.
     fn rmdir(&mut self, path: &str) -> Result<()>;
     fn list(&mut self, path: &str) -> Result<Vec<String>>;
+    /// Makes what is below the directory `path` durable.
+    fn sync(&mut self, _path: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +76,7 @@ pub struct Manifest {
     pub version: String,
     pub arch: String,
     pub description: String,
+    pub needs: Vec<String>,
     pub files: Vec<File>,
 }
 
@@ -80,6 +105,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
             "version" => m.version = value.to_string(),
             "arch" => m.arch = value.to_string(),
             "descripcion" => m.description = value.to_string(),
+            "necesita" => m.needs = parse_needs(value, ' ')?,
             "fichero" => {
                 let mut words = value.splitn(3, ' ');
                 let sha256 = words.next().ok_or_else(bad)?.to_string();
@@ -107,6 +133,16 @@ pub fn parse_manifest(text: &str) -> Result<Manifest> {
         return Err("PAQUETE sin nombre, versión o arquitectura válidos".to_string());
     }
     Ok(m)
+}
+
+fn parse_needs(list: &str, separator: char) -> Result<Vec<String>> {
+    list.split(separator)
+        .filter(|n| !n.is_empty())
+        .map(|n| match valid_name(n) {
+            true => Ok(n.to_string()),
+            false => Err(format!("dependencia no válida: {n:?}")),
+        })
+        .collect()
 }
 
 fn field(b: &[u8]) -> &[u8] {
@@ -209,6 +245,27 @@ pub struct Entry {
     pub size: usize,
     pub sha256: String,
     pub file: String,
+    pub needs: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct Index {
+    /// Seconds since 1970 after which the index is refused.
+    pub expires: i64,
+    pub entries: Vec<Entry>,
+}
+
+/// Before this the clock cannot be right (2026-01-01).
+const EARLIEST_NOW: i64 = 1_767_225_600;
+
+/// An old but validly signed index must not be replayed for ever.
+pub fn check_fresh(index: &Index, now: Option<i64>) -> Result<()> {
+    match now {
+        Some(now) if now < EARLIEST_NOW => Err("el reloj no está en hora: no se puede comprobar la caducidad del índice (--ignorar-caducidad)".to_string()),
+        None => Err("no hay reloj: no se puede comprobar la caducidad del índice (--ignorar-caducidad)".to_string()),
+        Some(now) if now > index.expires => Err("el índice está caducado: hay que volver a firmarlo (--ignorar-caducidad)".to_string()),
+        Some(_) => Ok(()),
+    }
 }
 
 /// The raw key of a PEM `PUBLIC KEY` holding Ed25519.
@@ -224,32 +281,90 @@ pub fn parse_public_key(pem: &str) -> Option<[u8; 32]> {
 }
 
 /// Checks the signature before reading a single line.
-pub fn parse_index(text: &[u8], signature: &[u8], keys: &[[u8; 32]]) -> Result<Vec<Entry>> {
+pub fn parse_index(text: &[u8], signature: &[u8], keys: &[[u8; 32]]) -> Result<Index> {
     if !keys.iter().any(|k| ed25519::verify(k, text, signature)) {
         return Err("índice sin firma válida de una clave de confianza".to_string());
     }
     let text = core::str::from_utf8(text).map_err(|_| "índice no válido")?;
-    text.lines()
-        .filter(|l| !l.is_empty())
-        .map(|line| {
-            let w: Vec<&str> = line.split(' ').collect();
-            match w.as_slice() {
-                ["paquete", name, version, arch, size, sha256, file]
-                    if valid_name(name) && valid_path(file) && !file.contains(['/', '?', '#']) =>
-                {
-                    Ok(Entry {
-                        name: name.to_string(),
-                        version: version.to_string(),
-                        arch: arch.to_string(),
-                        size: size.parse().map_err(|_| "tamaño no válido")?,
-                        sha256: sha256.to_string(),
-                        file: file.to_string(),
-                    })
-                }
-                _ => Err(format!("línea no válida en el índice: {line:?}")),
+    let mut expires = None;
+    let mut entries = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let bad = || format!("línea no válida en el índice: {line:?}");
+        let w: Vec<&str> = line.split(' ').collect();
+        match w.as_slice() {
+            ["caduca", when] => expires = Some(when.parse().map_err(|_| bad())?),
+            [
+                "paquete",
+                name,
+                version,
+                arch,
+                size,
+                sha256,
+                file,
+                needs @ ..,
+            ] if needs.len() <= 1
+                && valid_name(name)
+                && valid_path(file)
+                && !file.contains(['/', '?', '#']) =>
+            {
+                entries.push(Entry {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    arch: arch.to_string(),
+                    size: size.parse().map_err(|_| bad())?,
+                    sha256: sha256.to_string(),
+                    file: file.to_string(),
+                    needs: parse_needs(needs.first().copied().unwrap_or(""), ',')?,
+                });
             }
-        })
-        .collect()
+            _ => return Err(bad()),
+        }
+    }
+    let expires = expires.ok_or("el índice no tiene fecha de caducidad")?;
+    Ok(Index { expires, entries })
+}
+
+/// What to install for `name`, dependencies first. `best` picks the candidate
+/// for a name; installed dependencies are left as they are.
+pub fn resolve<'a>(
+    name: &str,
+    installed: &[Manifest],
+    best: &dyn Fn(&str) -> Option<&'a Entry>,
+) -> Result<Vec<&'a Entry>> {
+    fn visit<'a>(
+        name: &str,
+        installed: &[Manifest],
+        best: &dyn Fn(&str) -> Option<&'a Entry>,
+        path: &mut Vec<String>,
+        out: &mut Vec<&'a Entry>,
+    ) -> Result<()> {
+        if path.iter().any(|p| p == name) {
+            return Err(format!(
+                "dependencias en círculo: {} -> {name}",
+                path.join(" -> ")
+            ));
+        }
+        if path.len() > 32 {
+            return Err("demasiadas dependencias encadenadas".to_string());
+        }
+        let wanted = path.is_empty();
+        if out.iter().any(|e| e.name == name)
+            || (!wanted && installed.iter().any(|m| m.name == name))
+        {
+            return Ok(());
+        }
+        let entry = best(name).ok_or_else(|| format!("{name}: no está en los repositorios"))?;
+        path.push(name.to_string());
+        for need in &entry.needs {
+            visit(need, installed, best, path, out)?;
+        }
+        path.pop();
+        out.push(entry);
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(name, installed, best, &mut Vec::new(), &mut out)?;
+    Ok(out)
 }
 
 pub fn check_download(e: &Entry, data: &[u8]) -> Result<()> {
@@ -273,8 +388,8 @@ pub fn newer(a: &str, b: &str) -> bool {
     parts(a).gt(parts(b))
 }
 
-pub fn installed(fs: &mut dyn Fs, root: &str) -> Result<Vec<Manifest>> {
-    let db = format!("{root}{DB}");
+pub fn installed(fs: &mut dyn Fs, at: &Layout) -> Result<Vec<Manifest>> {
+    let db = format!("{}{}", at.base, at.db);
     if fs.kind(&db)?.is_none() {
         return Ok(Vec::new());
     }
@@ -317,17 +432,45 @@ fn text_of(m: &Manifest) -> String {
         "nombre {}\nversion {}\narch {}\ndescripcion {}\n",
         m.name, m.version, m.arch, m.description
     );
+    if !m.needs.is_empty() {
+        s.push_str(&format!("necesita {}\n", m.needs.join(" ")));
+    }
     for f in &m.files {
         s.push_str(&format!("fichero {} {:o} {}\n", f.sha256, f.mode, f.path));
     }
     s
 }
 
-/// Installs or replaces a package; on any failure the system is left as it was.
-pub fn install(fs: &mut dyn Fs, root: &str, m: &Manifest, data: &[&[u8]]) -> Result<()> {
-    let prefix = format!("{root}{PREFIX}");
-    let all = installed(fs, root)?;
+/// Replaces `path` with `data` through a synced temporary file.
+fn write_atomic(fs: &mut dyn Fs, path: &str, data: &[u8]) -> Result<()> {
+    let temp = format!("{path}.tmp");
+    if fs.kind(&temp)?.is_some() {
+        fs.unlink(&temp)?;
+    }
+    fs.create(&temp, data, 0o644)?;
+    fs.rename(&temp, path)?;
+    fs.sync(parent(path))
+}
+
+fn clear_stage(fs: &mut dyn Fs, stage: &str) -> Result<()> {
+    if fs.kind(stage)?.is_some() {
+        for name in fs.list(stage)? {
+            fs.unlink(&format!("{stage}/{name}"))?;
+        }
+        fs.rmdir(stage)?;
+    }
+    Ok(())
+}
+
+/// Installs or replaces a package; on any failure the system is left as it
+/// was. `db/.pendiente` marks an install that `recover` must finish.
+pub fn install(fs: &mut dyn Fs, at: &Layout, m: &Manifest, data: &[&[u8]]) -> Result<()> {
+    let prefix = format!("{}{}", at.base, at.prefix);
+    let all = installed(fs, at)?;
     let old = all.iter().find(|p| p.name == m.name);
+    if let Some(need) = m.needs.iter().find(|n| !all.iter().any(|p| &p.name == *n)) {
+        return Err(format!("{} necesita {need}, que no está instalado", m.name));
+    }
     for f in &m.files {
         if let Some(other) = all
             .iter()
@@ -338,30 +481,26 @@ pub fn install(fs: &mut dyn Fs, root: &str, m: &Manifest, data: &[&[u8]]) -> Res
         let ours = old.is_some_and(|p| p.files.iter().any(|o| o.path == f.path));
         let kind = fs.kind(&format!("{prefix}/{}", f.path))?;
         if kind.is_some() && (!ours || kind == Some(Kind::Dir)) {
-            return Err(format!("{PREFIX}/{} ya existe", f.path));
+            return Err(format!("{}/{} ya existe", at.prefix, f.path));
         }
     }
 
     let stage = format!("{prefix}/.instalar-tmp");
-    let db = format!("{root}{DB}");
+    let db = format!("{}{}", at.base, at.db);
+    let pending = format!("{db}/.pendiente");
     let mut dirs = Vec::new();
-    // Files put in the staging directory, and (target, backup) pairs moved.
-    let mut temps = Vec::new();
+    // (target, backup) pairs moved.
     let mut moved: Vec<(String, Option<String>)> = Vec::new();
     let result = (|| {
-        make_dirs(fs, root, PREFIX, &mut dirs)?;
-        // Leftovers of an interrupted run would block `create`.
-        if fs.kind(&stage)?.is_some() {
-            for name in fs.list(&stage)? {
-                fs.unlink(&format!("{stage}/{name}"))?;
-            }
-        }
+        make_dirs(fs, &at.base, at.prefix, &mut dirs)?;
+        clear_stage(fs, &stage)?;
         make_dirs(fs, &prefix, ".instalar-tmp", &mut dirs)?;
         for (i, (f, bytes)) in m.files.iter().zip(data).enumerate() {
-            let temp = format!("{stage}/{i}");
-            temps.push(temp.clone());
-            fs.create(&temp, bytes, f.mode)?;
+            fs.create(&format!("{stage}/{i}"), bytes, f.mode)?;
         }
+        fs.sync(&stage)?;
+        make_dirs(fs, &at.base, at.db, &mut Vec::new())?;
+        write_atomic(fs, &pending, text_of(m).as_bytes())?;
         for (i, f) in m.files.iter().enumerate() {
             make_dirs(fs, &prefix, parent(&f.path), &mut dirs)?;
             let target = format!("{prefix}/{}", f.path);
@@ -374,15 +513,11 @@ pub fn install(fs: &mut dyn Fs, root: &str, m: &Manifest, data: &[&[u8]]) -> Res
                 None => None,
             };
             moved.push((target.clone(), backup));
-            fs.rename(&temps[i], &target)?;
+            fs.rename(&format!("{stage}/{i}"), &target)?;
         }
-        make_dirs(fs, root, DB, &mut Vec::new())?;
-        let new = format!("{db}/.nuevo");
-        if fs.kind(&new)?.is_some() {
-            fs.unlink(&new)?;
-        }
-        fs.create(&new, text_of(m).as_bytes(), 0o644)?;
-        fs.rename(&new, &format!("{db}/{}", m.name))
+        fs.sync(&prefix)?;
+        fs.rename(&pending, &format!("{db}/{}", m.name))?;
+        fs.sync(&db)
     })();
 
     if result.is_err() {
@@ -392,30 +527,80 @@ pub fn install(fs: &mut dyn Fs, root: &str, m: &Manifest, data: &[&[u8]]) -> Res
                 let _ = fs.rename(backup, target);
             }
         }
-    } else {
-        for (_, backup) in &moved {
-            if let Some(backup) = backup {
-                let _ = fs.unlink(backup);
-            }
-        }
-        if let Some(old) = old {
-            for f in &old.files {
-                if !m.files.iter().any(|n| n.path == f.path) {
-                    delete(fs, &prefix, &f.path);
-                }
+        let _ = fs.unlink(&pending);
+    } else if let Some(old) = old {
+        for f in &old.files {
+            if !m.files.iter().any(|n| n.path == f.path) {
+                delete(fs, &prefix, &f.path);
             }
         }
     }
-    for temp in &temps {
-        let _ = fs.unlink(temp);
-    }
-    let _ = fs.rmdir(&stage);
+    let _ = clear_stage(fs, &stage);
     if result.is_err() {
         for dir in dirs.iter().rev() {
             let _ = fs.rmdir(dir);
         }
     }
+    let _ = fs.sync(&prefix);
     result
+}
+
+/// Finishes or undoes an install that a crash or power cut interrupted.
+pub fn recover(fs: &mut dyn Fs, at: &Layout) -> Result<()> {
+    let prefix = format!("{}{}", at.base, at.prefix);
+    let db = format!("{}{}", at.base, at.db);
+    let pending = format!("{db}/.pendiente");
+    let stage = format!("{prefix}/.instalar-tmp");
+    if fs.kind(&pending)?.is_none() {
+        return Ok(());
+    }
+    // A damaged record cannot say what it was doing: drop it.
+    let Ok(m) = parse_manifest(&String::from_utf8_lossy(&fs.read(&pending)?)) else {
+        fs.unlink(&pending)?;
+        return clear_stage(fs, &stage);
+    };
+    let old = installed(fs, at)?.into_iter().find(|p| p.name == m.name);
+    let mut whole = true;
+    for (i, f) in m.files.iter().enumerate() {
+        make_dirs(fs, &prefix, parent(&f.path), &mut Vec::new())?;
+        let target = format!("{prefix}/{}", f.path);
+        let temp = format!("{stage}/{i}");
+        if fs.kind(&temp)?.is_some() {
+            if fs.kind(&target)?.is_some() {
+                fs.unlink(&target)?;
+            }
+            fs.rename(&temp, &target)?;
+        }
+        whole &= fs.kind(&target)? == Some(Kind::File)
+            && hex(&Sha256::digest(&fs.read(&target)?)) == f.sha256;
+    }
+    let record = format!("{db}/{}", m.name);
+    let stale = old.iter().flat_map(|o| &o.files);
+    if whole {
+        fs.sync(&prefix)?;
+        fs.rename(&pending, &record)?;
+        for f in stale.filter(|f| !m.files.iter().any(|n| n.path == f.path)) {
+            delete(fs, &prefix, &f.path);
+        }
+    } else {
+        for f in m.files.iter().chain(stale) {
+            delete(fs, &prefix, &f.path);
+        }
+        if fs.kind(&record)?.is_some() {
+            fs.unlink(&record)?;
+        }
+        fs.unlink(&pending)?;
+    }
+    clear_stage(fs, &stage)?;
+    fs.sync(&db)?;
+    if whole {
+        Ok(())
+    } else {
+        Err(format!(
+            "la instalación de {} quedó a medias: se ha borrado, instálalo otra vez",
+            m.name
+        ))
+    }
 }
 
 /// Removes a file and the directories it leaves empty, keeping the prefix.
@@ -427,16 +612,26 @@ fn delete(fs: &mut dyn Fs, prefix: &str, path: &str) {
     }
 }
 
-pub fn remove(fs: &mut dyn Fs, root: &str, name: &str) -> Result<()> {
-    let all = installed(fs, root)?;
+pub fn remove(fs: &mut dyn Fs, at: &Layout, name: &str) -> Result<()> {
+    let all = installed(fs, at)?;
     let m = all
         .iter()
         .find(|p| p.name == name)
         .ok_or_else(|| format!("{name} no está instalado"))?;
-    for f in &m.files {
-        delete(fs, &format!("{root}{PREFIX}"), &f.path);
+    if let Some(user) = all.iter().find(|p| p.needs.iter().any(|n| n == name)) {
+        return Err(format!(
+            "no se puede quitar {name}: lo necesita {}",
+            user.name
+        ));
     }
-    fs.unlink(&format!("{root}{DB}/{name}"))
+    let db = format!("{}{}", at.base, at.db);
+    // The record goes first: a cut leaves stray files, never a broken package.
+    fs.unlink(&format!("{db}/{name}"))?;
+    fs.sync(&db)?;
+    for f in &m.files {
+        delete(fs, &format!("{}{}", at.base, at.prefix), &f.path);
+    }
+    fs.sync(&at.base)
 }
 
 #[cfg(test)]

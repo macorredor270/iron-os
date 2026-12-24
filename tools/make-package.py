@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--description", default="")
     parser.add_argument("--output", default="/tmp")
+    parser.add_argument("--needs", action="append", default=[], help="package needed first")
     args = parser.parse_args()
     program = os.path.realpath(args.program)
     command = args.command or os.path.basename(args.program)
@@ -61,16 +62,18 @@ def main():
     if loader is None:
         files.append((f"bin/{command}", 0o755, read(program)))
     else:
-        private = f"/usr/local/lib/{name}"
         files.append((f"lib/{name}/ld.so", 0o755, read(loader)))
         files.append((f"lib/{name}/{command}.bin", 0o755, read(program)))
         files += [(f"lib/{name}/{n}", 0o644, read(p)) for n, p in sorted(libraries.items())]
-        launcher = (f"#!/bin/sh\n{private}/ld.so --library-path {private} "
-                    f'{private}/{command}.bin "$@"\n')
+        # Relative to the launcher: the prefix is on the disk or in memory.
+        launcher = (f"#!/bin/sh\nd=${{0%/*}}/../lib/{name}\n"
+                    f'$d/ld.so --library-path $d $d/{command}.bin "$@"\n')
         files.append((f"bin/{command}", 0o755, launcher.encode()))
 
     description = " ".join(args.description.split())
     manifest = f"nombre {name}\nversion {args.version}\narch {arch}\ndescripcion {description}\n"
+    if args.needs:
+        manifest += f"necesita {' '.join(args.needs)}\n"
     for path, mode, data in files:
         manifest += f"fichero {hashlib.sha256(data).hexdigest()} {mode:o} {path}\n"
     output = os.path.join(args.output, f"{name}-{args.version}-{arch}.tar.gz")
