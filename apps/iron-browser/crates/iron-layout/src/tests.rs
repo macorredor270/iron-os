@@ -1484,3 +1484,23 @@ fn baselines_line_up_in_grid_rows_and_for_one_flex_item() {
         assert!(text[1].1 > text[0].1, "{css}: {text:?}");
     }
 }
+
+#[test]
+fn small_caps_are_smaller_capitals() {
+    let html = "<div style=\"font-variant: small-caps\">Ab cd</div>";
+    let text = pieces(html, 400);
+    let shown: Vec<_> = text.iter().map(|p| p.2.as_str()).collect();
+    assert_eq!(shown, ["A", "B CD"]);
+}
+
+#[test]
+fn a_spanning_child_takes_all_columns() {
+    let html = "<style>.c { column-count: 2 } h1 { column-span: all }</style><div class=\"c\">\
+                <p>a</p><p>b</p><h1>title that is long</h1><p>c</p><p>d</p></div>";
+    let text = pieces(html, 300);
+    let at = |t: &str| text.iter().find(|p| p.2.starts_with(t)).unwrap().clone();
+    assert_eq!(at("a").1, at("b").1, "{text:?}");
+    assert!(at("title").1 > at("a").1, "{text:?}");
+    assert_eq!(at("c").1, at("d").1, "{text:?}");
+    assert!(at("c").1 > at("title").1, "{text:?}");
+}

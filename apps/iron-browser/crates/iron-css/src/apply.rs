@@ -616,6 +616,8 @@ pub(crate) const KNOWN: &[&str] = &[
     "color-scheme",
     "column-count",
     "column-gap",
+    "column-rule",
+    "column-span",
     "column-width",
     "columns",
     "container",
@@ -640,6 +642,8 @@ pub(crate) const KNOWN: &[&str] = &[
     "font-family",
     "font-size",
     "font-style",
+    "font-variant",
+    "font-variant-caps",
     "font-weight",
     "gap",
     "grid",
@@ -1053,6 +1057,9 @@ fn set(
                 _ => return None,
             }
         }
+        "font-variant" | "font-variant-caps" => {
+            style.text_extras.small_caps = list.contains(&"small-caps")
+        }
         "text-wrap" | "text-wrap-style" => style.text_extras.balance = list.contains(&"balance"),
         "column-count" | "column-width" | "columns" => {
             let mut found = if name == "columns" {
@@ -1074,6 +1081,30 @@ fn set(
                 }
             }
             style.columns = found;
+        }
+        "column-span" => style.column_span = first == "all",
+        "column-rule" => {
+            let mut rule = BorderSide {
+                visible: false,
+                width: 3,
+                color: None,
+                dash: 0,
+            };
+            for &word in &list {
+                if let Some(kind) = line_style(word) {
+                    rule.visible = true;
+                    rule.dash = match kind {
+                        LineStyle::Dashed => 1,
+                        LineStyle::Dotted => 2,
+                        _ => 0,
+                    };
+                } else if let Some(color) = parse_color(word) {
+                    rule.color = Some(color);
+                } else if let Some(px) = parse_length(word, em, false).and_then(|l| l.resolve(0)) {
+                    rule.width = px.clamp(0, 100);
+                }
+            }
+            style.column_rule = rule;
         }
         "line-clamp" | "-webkit-line-clamp" => {
             style.line_clamp = match first {
@@ -1416,10 +1447,15 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         | "text-shadow"
         | "text-wrap"
         | "text-wrap-style" => style.text_extras = source.text_extras.clone(),
+        "font-variant" | "font-variant-caps" => {
+            style.text_extras.small_caps = source.text_extras.small_caps
+        }
         "overflow-wrap" | "word-wrap" => style.text_extras.wrap = source.text_extras.wrap,
         "word-break" => style.text_extras.word_break = source.text_extras.word_break,
         "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
         "column-count" | "column-width" | "columns" => copy!(columns),
+        "column-span" => copy!(column_span),
+        "column-rule" => copy!(column_rule),
         "text-transform" => copy!(text_transform),
         "fill" => copy!(fill),
         "stroke" => copy!(stroke),

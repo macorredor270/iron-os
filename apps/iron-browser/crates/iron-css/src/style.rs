@@ -203,6 +203,8 @@ pub struct TextExtras {
     pub wrap: u8,
     /// `word-break`, on the same scale (`break-all` is 2).
     pub word_break: u8,
+    /// `font-variant: small-caps`.
+    pub small_caps: bool,
     /// `text-wrap: balance`.
     pub balance: bool,
     /// `text-decoration-color`; `None` is the text's.
@@ -220,6 +222,7 @@ impl TextExtras {
     pub const NONE: Self = Self {
         wrap: 0,
         word_break: 0,
+        small_caps: false,
         balance: false,
         line_color: None,
         line_style: LineStyle::Solid,
@@ -392,6 +395,9 @@ pub struct ComputedStyle {
     pub line_clamp: u8,
     /// `column-count` and `column-width` in pixels; 0 is `auto`.
     pub columns: (u8, i32),
+    /// `column-span: all`.
+    pub column_span: bool,
+    pub column_rule: BorderSide,
     /// top, right, bottom, left.
     pub margin: [Length; 4],
     pub padding: [Length; 4],
@@ -583,6 +589,8 @@ impl ComputedStyle {
         text_extras: TextExtras::NONE,
         line_clamp: 0,
         columns: (0, 0),
+        column_span: false,
+        column_rule: BORDER_NONE,
         margin: [Length::Px(0); 4],
         padding: [Length::Px(0); 4],
         border: [BORDER_NONE; 4],

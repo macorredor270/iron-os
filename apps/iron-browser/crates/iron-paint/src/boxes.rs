@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use iron_layout::{
     BackgroundImage, BackgroundLayer, BackgroundSize, BoxShadow, Color, Display, Face, Layers,
     Layout, LayoutBox, Length, LineStyle, ListStyle, Marker, ObjectFit, Position, Rect,
-    TextFragment,
+    TextFragment, column_boxes,
 };
 
 use crate::{Backgrounds, DisplayItem, Images, no_images};
@@ -228,6 +228,7 @@ impl Painter<'_> {
         }
         if b.style.visible {
             self.content(list, b);
+            column_rules(list, b);
         }
         let clip = push_clip(list, b);
         if floats_within(b) {
@@ -809,6 +810,28 @@ fn push_ring(
             });
             list.push(DisplayItem::ClipEnd);
         }
+    }
+}
+
+/// The `column-rule` in the middle of each gap between columns.
+fn column_rules(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
+    let rule = b.style.column_rule;
+    let wide = rule.used_width();
+    if wide == 0 {
+        return;
+    }
+    let area = b.content;
+    let Some((count, column, gap)) = column_boxes(&b.style, area.w) else {
+        return;
+    };
+    let color = rule.color.unwrap_or(b.style.color);
+    for i in 1..count.min(64) {
+        let side = Rect {
+            x: area.x + i * (column + gap) - (gap + wide) / 2,
+            w: wide,
+            ..area
+        };
+        push_side(list, side, color, rule.dash, false);
     }
 }
 

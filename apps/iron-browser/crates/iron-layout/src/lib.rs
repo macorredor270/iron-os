@@ -1289,7 +1289,7 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
 }
 
 /// The number, width and gap of the columns `width` holds, when there are some.
-fn column_boxes(style: &ComputedStyle, width: i32) -> Option<(i32, i32, i32)> {
+pub fn column_boxes(style: &ComputedStyle, width: i32) -> Option<(i32, i32, i32)> {
     let (count, ideal) = style.columns;
     if count == 0 && ideal == 0 {
         return None;
@@ -1313,62 +1313,104 @@ fn column_boxes(style: &ComputedStyle, width: i32) -> Option<(i32, i32, i32)> {
 }
 
 /// Moves what `b` holds, laid out as one column, into `count` columns `step`
-/// apart, and returns the height they take.
+/// apart, and returns the height they take. A child with `column-span: all`
+/// is laid out again `full` wide, and what is around it balanced apart.
 // shortcut: whole lines, or whole child blocks, move; a lone wrapper is
-// looked into. No `column-span` or rules between columns.
-fn flow_columns(b: &mut LayoutBox, count: i32, step: i32) -> i32 {
+// looked into, and only direct children of it may span.
+fn flow_columns(
+    ctx: &Ctx<'_>,
+    b: &mut LayoutBox,
+    count: i32,
+    step: i32,
+    full: i32,
+    depth: usize,
+) -> i32 {
     let top_of_content = b.content.y;
     if b.lines.is_empty()
         && let [only] = b.children.as_mut_slice()
     {
-        only.content.h = flow_columns(only, count, step);
+        only.content.h = flow_columns(ctx, only, count, step, full, depth);
         let area = only.margin_box();
         return area.y + area.h - top_of_content;
     }
-    let spans: Vec<(i32, i32)> = match b.children.is_empty() {
-        true => b.lines.iter().map(|l| (l.rect.y, l.rect.h)).collect(),
+    let spans: Vec<(i32, i32, bool)> = match b.children.is_empty() {
+        true => b
+            .lines
+            .iter()
+            .map(|l| (l.rect.y, l.rect.h, false))
+            .collect(),
         false => b
             .children
             .iter()
-            .map(|c| (c.margin_box().y, c.margin_box().h))
+            .map(|c| {
+                let area = c.margin_box();
+                (area.y, area.h, c.style.column_span && c.node.is_some())
+            })
             .collect(),
     };
-    let Some(&(top, _)) = spans.first() else {
+    let Some(&(top, ..)) = spans.first() else {
         return b.content.h;
     };
-    // The column and upward shift of each piece when columns are `tall`.
-    let places = |tall: i32| {
-        let (mut column, mut start) = (0, top);
-        spans
-            .iter()
-            .map(|&(y, h)| {
-                if y + h - start > tall && y > start {
-                    (column, start) = (column + 1, y);
-                }
-                (column, top - start)
-            })
-            .collect::<Vec<(i32, i32)>>()
-    };
-    let total = spans.iter().map(|&(y, h)| y + h - top).max().unwrap_or(0);
-    let mut tall = (total / count).max(1);
-    while places(tall).last().is_some_and(|p| p.0 >= count) {
-        tall += (tall / 16).max(1);
-    }
     let mut bottom = top;
-    for (i, (column, dy)) in places(tall).into_iter().enumerate() {
-        let dx = column * step;
-        bottom = bottom.max(spans[i].0 + dy + spans[i].1);
-        if let Some(child) = b.children.get_mut(i) {
-            translate(child, dx, dy);
-        } else {
-            let line = &mut b.lines[i];
-            line.rect.x += dx;
-            line.rect.y += dy;
-            for f in &mut line.fragments {
-                f.rect.x += dx;
-                f.rect.y += dy;
+    let mut at = 0;
+    while at < spans.len() {
+        if spans[at].2 {
+            let child = &mut b.children[at];
+            if let Some(node) = child.node {
+                let (area, style) = (child.margin_box(), Rc::clone(&child.style));
+                let content = BlockContent::Element(node);
+                let x = b.content.x;
+                *child = layout_block(ctx, Some(node), style, content, x, area.y, full, depth + 1);
+                translate(child, 0, bottom - area.y);
+                bottom += child.margin_box().h;
+            }
+            at += 1;
+            continue;
+        }
+        let end = spans[at..]
+            .iter()
+            .position(|s| s.2)
+            .map_or(spans.len(), |n| at + n);
+        let part = &spans[at..end];
+        let first = part[0].0;
+        // The column and upward shift of each piece when columns are `tall`.
+        let places = |tall: i32| {
+            let (mut column, mut start) = (0, first);
+            part.iter()
+                .map(|&(y, h, _)| {
+                    if y + h - start > tall && y > start {
+                        (column, start) = (column + 1, y);
+                    }
+                    (column, first - start)
+                })
+                .collect::<Vec<(i32, i32)>>()
+        };
+        let total = part
+            .iter()
+            .map(|&(y, h, _)| y + h - first)
+            .max()
+            .unwrap_or(0);
+        let mut tall = (total / count).max(1);
+        while places(tall).last().is_some_and(|p| p.0 >= count) {
+            tall += (tall / 16).max(1);
+        }
+        let shift = bottom - first;
+        for (i, (column, dy)) in places(tall).into_iter().enumerate() {
+            let (dx, dy) = (column * step, dy + shift);
+            bottom = bottom.max(part[i].0 + dy + part[i].1);
+            if let Some(child) = b.children.get_mut(at + i) {
+                translate(child, dx, dy);
+            } else {
+                let line = &mut b.lines[at + i];
+                line.rect.x += dx;
+                line.rect.y += dy;
+                for f in &mut line.fragments {
+                    f.rect.x += dx;
+                    f.rect.y += dy;
+                }
             }
         }
+        at = end;
     }
     bottom - top_of_content
 }
@@ -1701,6 +1743,7 @@ fn layout_fresh(
         return lb;
     }
     let columns = column_boxes(&style, width);
+    let width_of_all = width;
     let width = columns.map_or(width, |(_, column, _)| column);
     let grid_root = match content {
         BlockContent::Element(el) if style.grid_container && depth < MAX_BLOCK_DEPTH => Some(el),
@@ -1950,7 +1993,7 @@ fn layout_fresh(
     };
     let auto_height = match columns {
         Some((count, column, gap)) if grid_root.is_none() && flex_root.is_none() => {
-            flow_columns(&mut lb, count, column + gap)
+            flow_columns(ctx, &mut lb, count, column + gap, width_of_all, depth)
         }
         _ => auto_height,
     };
