@@ -830,6 +830,7 @@ fn column_rules(list: &mut Vec<DisplayItem>, b: &LayoutBox) {
     while holder.lines.is_empty()
         && let [only] = holder.children.as_slice()
         && !only.style.column_span
+        && !only.children.is_empty()
     {
         holder = only;
     }

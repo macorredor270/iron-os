@@ -1549,3 +1549,19 @@ fn the_column_rule_has_longhands() {
     let rule = first(layout.root.as_ref().unwrap()).unwrap();
     assert_eq!((rule.width, rule.visible, rule.dash), (2, true, 3));
 }
+
+#[test]
+fn split_paragraphs_add_no_height_to_the_columns() {
+    let html = "<style>.c { column-count: 3 } p { margin: 15px 0 }</style><div class=\"c\">\
+                <p>aaaa bbbb cccc dddd</p></div><div>after</div>";
+    let text = pieces(html, 240);
+    let lowest = text
+        .iter()
+        .filter(|p| p.2 != "after")
+        .map(|p| p.1)
+        .max()
+        .unwrap();
+    let after = text.iter().find(|p| p.2 == "after").unwrap();
+    // One line, about 20px, and no margin of the paragraph below the lowest.
+    assert!(after.1 - lowest < 30, "{text:?}");
+}

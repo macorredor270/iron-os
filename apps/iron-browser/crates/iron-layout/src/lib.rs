@@ -1322,6 +1322,7 @@ fn flow_columns(b: &mut LayoutBox, count: i32, step: i32, spanning: bool) -> i32
     if b.lines.is_empty()
         && let [only] = b.children.as_mut_slice()
         && !(spanning && only.style.column_span || only.style.avoid_break)
+        && !only.children.is_empty()
     {
         only.content.h = flow_columns(only, count, step, false);
         let area = only.margin_box();
@@ -1392,8 +1393,13 @@ fn flow_columns(b: &mut LayoutBox, count: i32, step: i32, spanning: bool) -> i32
             let to = mine[piece + run - 1].lines;
             let mut part = child.clone();
             part.lines = lines[from..to].to_vec();
+            // The margins stay at the ends of the whole.
             if from > 0 {
                 part.marker = None;
+                part.margin.top = 0;
+            }
+            if to < lines.len() {
+                part.margin.bottom = 0;
             }
             let last = &part.lines[part.lines.len() - 1].rect;
             (part.content.y, part.content.h) =
@@ -2126,6 +2132,7 @@ fn open_box(ctx: &Ctx<'_>, node: NodeId, style: &ComputedStyle) -> bool {
         && !style.grid_container
         && !style.clips
         && !style.clips_x
+        && style.columns == (0, 0)
         && style.float.is_none()
         && matches!(style.position, Position::Static | Position::Relative)
         && ctx.doc.element(node).is_some_and(|e| {
