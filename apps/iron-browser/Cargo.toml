@@ -12,6 +12,7 @@ members = [
     "crates/iron-font",
     "crates/iron-paint",
     "crates/iron-image",
+    "crates/iron-gl",
     "crates/iron-js",
     "crates/iron-wasm",
     "crates/iron-net",
@@ -28,6 +29,7 @@ default-members = [
     "crates/iron-font",
     "crates/iron-paint",
     "crates/iron-image",
+    "crates/iron-gl",
     "crates/iron-net",
     "crates/iron-browser-core",
     "crates/iron-desktop",
@@ -51,4 +53,8 @@ opt-level = 3
 
 # Interpreter speed matters as much as for JavaScript.
 [profile.release.package.iron-wasm]
+opt-level = 3
+
+# Every pixel of a WebGL frame goes through this crate.
+[profile.release.package.iron-gl]
 opt-level = 3
