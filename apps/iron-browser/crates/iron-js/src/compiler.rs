@@ -1840,7 +1840,10 @@ impl Compiler {
                 self.chunk.push(Op::StrictEq);
                 let skip = self.chunk.emit_jump(Op::JumpIfFalse(0));
                 self.chunk.push(Op::Pop);
-                self.expression(value)?;
+                match &**target {
+                    Expr::Ident(name) => self.named(value, name)?,
+                    _ => self.expression(value)?,
+                }
                 self.chunk.push(Op::SetLocal(chosen));
                 self.chunk.push(Op::Pop);
                 self.assign_expression(target, chosen)?;
