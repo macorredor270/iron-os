@@ -66,3 +66,12 @@ fn words() {
         "few|yesterday|hace 3 días|a, b y c|aáz|0|2|3|España|es-Latn-ES|en-US|object"
     );
 }
+
+#[test]
+fn spanish_sorts_enye_as_its_own_letter() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval("['oso','ñu','nube','nz'].sort((a,b)=>a.localeCompare(b,'es')).join()")
+        .unwrap();
+    assert_eq!(out.to_js_string(engine.heap()), "nube,nz,ñu,oso");
+}

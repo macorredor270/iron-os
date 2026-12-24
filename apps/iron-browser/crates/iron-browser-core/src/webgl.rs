@@ -117,6 +117,10 @@ pub(crate) fn call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
     if op == "source" {
         return Value::str(include_str!("webgl.js"));
     }
+    // The other library that is only read when a page asks for it.
+    if op == "xpath" {
+        return Value::str(include_str!("xpath.js"));
+    }
     let Some(node) = node_of(e, this) else {
         return Value::Null;
     };

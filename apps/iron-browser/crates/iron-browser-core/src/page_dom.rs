@@ -285,12 +285,35 @@ fn paint_at(p: &[f64], source: Option<&Image>, alpha: f64, x: f64, y: f64) -> [u
     let mut c = [0.0; 4];
     match n(0) as u8 {
         0 => c = [n(1), n(2), n(3), n(4)],
+        // A pattern: the picture, over and over.
+        3 => {
+            if let Some(img) = source {
+                let (u, v) = back(x, y);
+                let tile = |v: f64, size: usize, repeats: bool| {
+                    let v = iron_font::math::floor(v as f32) as i64;
+                    match repeats {
+                        true => Some(v.rem_euclid(size as i64) as usize),
+                        false => usize::try_from(v).ok().filter(|&v| v < size),
+                    }
+                };
+                let u = tile(u * n(9), img.width, n(7) != 0.0);
+                let v = tile(v * n(10), img.height, n(8) != 0.0);
+                if let (Some(u), Some(v)) = (u, v) {
+                    c = img.get(u, v).map(f64::from);
+                }
+            }
+        }
         1 => {
             let (px, py) = back(x, y);
             let (x0, y0, r0, x1, y1, r1) = (n(8), n(9), n(10), n(11), n(12), n(13));
             let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
             let (qx, qy) = (px - x0, py - y0);
-            let t = if n(7) == 0.0 {
+            let t = if n(7) == 2.0 {
+                // Conic: the turns from the start angle, which is `r0` here.
+                let turns = (atan2(qy, qx) - r0) / core::f64::consts::TAU;
+                let part = turns - turns as i64 as f64;
+                Some(if part < 0.0 { part + 1.0 } else { part })
+            } else if n(7) == 0.0 {
                 let len = dx * dx + dy * dy;
                 (len > 0.0).then(|| (qx * dx + qy * dy) / len)
             } else {
@@ -348,6 +371,79 @@ fn paint_at(p: &[f64], source: Option<&Image>, alpha: f64, x: f64, y: f64) -> [u
     c.map(|v| v.clamp(0.0, 255.0) as u8)
 }
 
+/// Within 0.005 radians, enough for a colour.
+fn atan2(y: f64, x: f64) -> f64 {
+    use core::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let abs = |v: f64| if v < 0.0 { -v } else { v };
+    if x == 0.0 && y == 0.0 {
+        return 0.0;
+    }
+    let steep = abs(y) > abs(x);
+    let z = if steep { abs(x / y) } else { abs(y / x) };
+    let mut a = FRAC_PI_4 * z + 0.273 * z * (1.0 - z);
+    if steep {
+        a = FRAC_PI_2 - a;
+    }
+    if x < 0.0 {
+        a = PI - a;
+    }
+    if y < 0.0 { -a } else { a }
+}
+
+/// A fill that filters, a shadow or a composite operation shape: drawn on a
+/// layer of its own, then put on the canvas.
+fn layered(
+    img: &mut Image,
+    shape: &iron_image::canvas::Polys,
+    even_odd: bool,
+    clips: &[(iron_image::canvas::Polys, bool)],
+    mode: &str,
+    filters: &[iron_css::Filter],
+    paint: &dyn Fn(f64, f64) -> [u8; 4],
+) {
+    let reach = filters.iter().fold(0, |sum, f| {
+        sum + match *f {
+            iron_css::Filter::Blur(r) => r * 3,
+            iron_css::Filter::DropShadow { dx, dy, blur, .. } => dx.abs().max(dy.abs()) + blur * 3,
+            _ => 0,
+        }
+    });
+    let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for &(x, y) in shape.iter().flatten() {
+        bounds = [
+            bounds[0].min(x),
+            bounds[1].min(y),
+            bounds[2].max(x),
+            bounds[3].max(y),
+        ];
+    }
+    let reach = f64::from(reach.min(1000));
+    let (w, h) = (img.width as f64, img.height as f64);
+    let left = (bounds[0] - reach).clamp(-reach, w + reach) as i32;
+    let top = (bounds[1] - reach).clamp(-reach, h + reach) as i32;
+    let right = (bounds[2] + reach + 1.0).clamp(-reach, w + reach) as i32;
+    let bottom = (bounds[3] + reach + 1.0).clamp(-reach, h + reach) as i32;
+    let (lw, lh) = (
+        (right - left).max(0) as usize,
+        (bottom - top).max(0) as usize,
+    );
+    // shortcut: a shadow costs its whole area on every fill.
+    if lw * lh > CANVAS_PIXELS {
+        return;
+    }
+    let mut layer = Image::new(lw, lh);
+    let (ox, oy) = (f64::from(left), f64::from(top));
+    let moved = shape
+        .iter()
+        .map(|p| p.iter().map(|&(x, y)| (x - ox, y - oy)).collect())
+        .collect();
+    iron_image::canvas::fill(&mut layer, &moved, even_odd, &[], false, &|x, y| {
+        paint(x + ox, y + oy)
+    });
+    iron_paint::filter_rgba(lw, &mut layer.rgba, filters);
+    iron_image::canvas::composite(img, &layer, (left, top), clips, mode);
+}
+
 /// The `canvas` native: `this` is the element, the first argument the job.
 fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
     let op = text_arg(e, args, 0);
@@ -403,6 +499,9 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
                 .map(|l| (polys(l.get(1..).unwrap_or("")), l.starts_with('e')))
                 .collect();
             let source = args.get(7).and_then(|v| node_of(e, v));
+            let mode = arg(8);
+            let filters = iron_css::parse_filters(&arg(9), 16).unwrap_or_default();
+            let plain = erase || (filters.is_empty() && matches!(&*mode, "" | "source-over"));
             let Some(host) = e.host_mut::<Host>() else {
                 return Value::Null;
             };
@@ -415,14 +514,13 @@ fn canvas_call(e: &mut Engine, this: &Value, args: &[Value]) -> Value {
             });
             if let Some(img) = host.canvases.get_mut(&id.0) {
                 host.drawn = true;
-                iron_image::canvas::fill(
-                    Rc::make_mut(img),
-                    &shape,
-                    even_odd,
-                    &clips,
-                    erase,
-                    &|x, y| paint_at(&paint, source.as_deref(), alpha, x, y),
-                );
+                let paint = |x, y| paint_at(&paint, source.as_deref(), alpha, x, y);
+                let img = Rc::make_mut(img);
+                if plain {
+                    iron_image::canvas::fill(img, &shape, even_odd, &clips, erase, &paint);
+                } else {
+                    layered(img, &shape, even_odd, &clips, &mode, &filters, &paint);
+                }
             }
             Value::Null
         }
