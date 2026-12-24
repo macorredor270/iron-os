@@ -1355,3 +1355,13 @@ fn a_flex_row_lines_up_first_baselines() {
     let text = pieces(html, 400);
     assert!(text[1].1 > text[0].1, "{text:?}");
 }
+
+#[test]
+fn columns_put_lines_side_by_side() {
+    let html = "<style>div { column-count: 2; column-gap: 20px }</style>\
+                <div>one two three four five six seven eight nine ten</div>";
+    let lines = pieces(html, 200);
+    let right: Vec<_> = lines.iter().filter(|p| p.0 >= 110).collect();
+    assert!(!right.is_empty(), "{lines:?}");
+    assert_eq!(right[0].1, lines[0].1, "{lines:?}");
+}

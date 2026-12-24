@@ -1279,6 +1279,90 @@ fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
     }
 }
 
+/// The number, width and gap of the columns `width` holds, when there are some.
+fn column_boxes(style: &ComputedStyle, width: i32) -> Option<(i32, i32, i32)> {
+    let (count, ideal) = style.columns;
+    if count == 0 && ideal == 0 {
+        return None;
+    }
+    // shortcut: a zero `column-gap` is taken as `normal`, one em.
+    let gap = match style.flex.gap[1] {
+        Length::Px(0) => style.font_size,
+        gap => gap.resolve(width).unwrap_or(0),
+    };
+    let fit = match ideal {
+        0 => i32::from(count),
+        _ => (width.saturating_add(gap) / ideal.saturating_add(gap).max(1)).max(1),
+    };
+    let n = if count == 0 {
+        fit
+    } else {
+        fit.min(count.into())
+    };
+    Some((n, ((width - gap * (n - 1)) / n).max(1), gap))
+}
+
+/// Moves what `b` holds, laid out as one column, into `count` columns `step`
+/// apart, and returns the height they take.
+// shortcut: whole lines, or whole child blocks, move; a lone wrapper is
+// looked into. No `column-span` or rules between columns.
+fn flow_columns(b: &mut LayoutBox, count: i32, step: i32) -> i32 {
+    let top_of_content = b.content.y;
+    if b.lines.is_empty()
+        && let [only] = b.children.as_mut_slice()
+    {
+        only.content.h = flow_columns(only, count, step);
+        let area = only.margin_box();
+        return area.y + area.h - top_of_content;
+    }
+    let spans: Vec<(i32, i32)> = match b.children.is_empty() {
+        true => b.lines.iter().map(|l| (l.rect.y, l.rect.h)).collect(),
+        false => b
+            .children
+            .iter()
+            .map(|c| (c.margin_box().y, c.margin_box().h))
+            .collect(),
+    };
+    let Some(&(top, _)) = spans.first() else {
+        return b.content.h;
+    };
+    // The column and upward shift of each piece when columns are `tall`.
+    let places = |tall: i32| {
+        let (mut column, mut start) = (0, top);
+        spans
+            .iter()
+            .map(|&(y, h)| {
+                if y + h - start > tall && y > start {
+                    (column, start) = (column + 1, y);
+                }
+                (column, top - start)
+            })
+            .collect::<Vec<(i32, i32)>>()
+    };
+    let total = spans.iter().map(|&(y, h)| y + h - top).max().unwrap_or(0);
+    let mut tall = (total / count).max(1);
+    while places(tall).last().is_some_and(|p| p.0 >= count) {
+        tall += (tall / 16).max(1);
+    }
+    let mut bottom = top;
+    for (i, (column, dy)) in places(tall).into_iter().enumerate() {
+        let dx = column * step;
+        bottom = bottom.max(spans[i].0 + dy + spans[i].1);
+        if let Some(child) = b.children.get_mut(i) {
+            translate(child, dx, dy);
+        } else {
+            let line = &mut b.lines[i];
+            line.rect.x += dx;
+            line.rect.y += dy;
+            for f in &mut line.fragments {
+                f.rect.x += dx;
+                f.rect.y += dy;
+            }
+        }
+    }
+    bottom - top_of_content
+}
+
 /// Ends the last line `line-clamp` keeps with `...`.
 fn clamp_mark(line: &mut LineBox, width: i32) {
     let Some(f) = line.fragments.iter_mut().rfind(|f| f.image.is_none()) else {
@@ -1606,6 +1690,8 @@ fn layout_fresh(
         };
         return lb;
     }
+    let columns = column_boxes(&style, width);
+    let width = columns.map_or(width, |(_, column, _)| column);
     let grid_root = match content {
         BlockContent::Element(el) if style.grid_container && depth < MAX_BLOCK_DEPTH => Some(el),
         _ => None,
@@ -1848,6 +1934,12 @@ fn layout_fresh(
         } else {
             cursor + prev_margin - cy
         }
+    };
+    let auto_height = match columns {
+        Some((count, column, gap)) if grid_root.is_none() && flex_root.is_none() => {
+            flow_columns(&mut lb, count, column + gap)
+        }
+        _ => auto_height,
     };
     let auto_height = match floats_bottom(&ctx.floats.borrow(), 3) {
         Some(bottom) if contains_floats(ctx, node, &style) => auto_height.max(bottom - cy),

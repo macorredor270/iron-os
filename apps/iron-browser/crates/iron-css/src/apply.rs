@@ -599,7 +599,10 @@ pub(crate) const KNOWN: &[&str] = &[
     "clip-path",
     "color",
     "color-scheme",
+    "column-count",
     "column-gap",
+    "column-width",
+    "columns",
     "container",
     "container-name",
     "container-type",
@@ -1036,6 +1039,27 @@ fn set(
             }
         }
         "text-wrap" | "text-wrap-style" => style.text_extras.balance = list.contains(&"balance"),
+        "column-count" | "column-width" | "columns" => {
+            let mut found = if name == "columns" {
+                (0, 0)
+            } else {
+                style.columns
+            };
+            for &word in &list {
+                if word == "auto" {
+                    match name {
+                        "column-count" => found.0 = 0,
+                        "column-width" => found.1 = 0,
+                        _ => {}
+                    }
+                } else if let (Ok(count), false) = (word.parse(), name == "column-width") {
+                    found.0 = count;
+                } else {
+                    found.1 = parse_length(word, em, false)?.resolve(0)?.max(1);
+                }
+            }
+            style.columns = found;
+        }
         "line-clamp" | "-webkit-line-clamp" => {
             style.line_clamp = match first {
                 "none" => 0,
@@ -1373,6 +1397,7 @@ pub(crate) fn copy_property(style: &mut ComputedStyle, source: &ComputedStyle, n
         | "text-wrap"
         | "text-wrap-style" => copy!(text_extras),
         "line-clamp" | "-webkit-line-clamp" => copy!(line_clamp),
+        "column-count" | "column-width" | "columns" => copy!(columns),
         "text-transform" => copy!(text_transform),
         "fill" => copy!(fill),
         "stroke" => copy!(stroke),

@@ -378,6 +378,8 @@ pub struct ComputedStyle {
     pub text_extras: TextExtras,
     /// `line-clamp`: lines a block keeps; 0 keeps all.
     pub line_clamp: u8,
+    /// `column-count` and `column-width` in pixels; 0 is `auto`.
+    pub columns: (u8, i32),
     /// top, right, bottom, left.
     pub margin: [Length; 4],
     pub padding: [Length; 4],
@@ -564,6 +566,7 @@ impl ComputedStyle {
         white_space: WhiteSpace::Normal,
         text_extras: TextExtras::NONE,
         line_clamp: 0,
+        columns: (0, 0),
         margin: [Length::Px(0); 4],
         padding: [Length::Px(0); 4],
         border: [BORDER_NONE; 4],
