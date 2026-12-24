@@ -47,13 +47,36 @@ impl Desktop {
         entries
     }
 
+    /// The quick settings: leaving first, then what changes in place.
     pub(crate) fn open_power(&mut self) {
-        self.show_popup(Popup::new(Vec::new(), self.power_entries()));
+        let mut entries = self.power_entries();
+        entries.push((String::from("Tema claro"), Choice::Theme));
+        entries.push((String::from("Escritorios"), Choice::Overview));
+        self.show_popup(Popup::new(Vec::new(), entries));
+    }
+
+    pub(crate) fn open_overview(&mut self) {
+        let cards = (0..WORKSPACES)
+            .map(|n| (format!("Escritorio {}", n + 1), Choice::Workspace(n)))
+            .collect();
+        self.show_popup(Popup::new(Vec::new(), cards));
+    }
+
+    /// The size of an overview card: the screen, scaled.
+    fn card_size(&self) -> (i32, i32) {
+        let w = ((self.width - 6 * GAP_L) / WORKSPACES as i32).min(280);
+        (w, w * self.height / self.width.max(1))
     }
 
     pub(crate) fn popup_rect(&self) -> Rect {
         let tall = |rows: i32| rows * APP_H + APPS_TOP + 72;
         let (w, h, most) = match &self.popup {
+            Some(p) if p.is_overview() => {
+                let (cw, ch) = self.card_size();
+                let w = WORKSPACES as i32 * (cw + GAP_L) + GAP_L;
+                let h = ch + POPUP_ROW + 2 * GAP_L;
+                (w, h, h)
+            }
             Some(p) if !p.is_grid() => {
                 let h = (p.power().len() as i32 + 1) * POPUP_ROW + GAP_L;
                 (300, h, h)
@@ -65,13 +88,31 @@ impl Desktop {
             }
             None => (0, 0, 0),
         };
-        Rect {
+        let mut r = Rect {
             x: (self.width - w) / 2,
             // The top stays put while a search changes the height.
             y: (self.height - most) / 2,
             w,
             h,
+        };
+        // The quick settings hang from the status area, over the taskbar.
+        if let Some(p) = &self.popup
+            && !p.is_grid()
+            && !p.is_overview()
+        {
+            let area = self.area();
+            r.x = self.width - w - FLOAT;
+            r.y = area.y + area.h - h - GAP_S;
         }
+        // Opening: rises into place, easing out.
+        if let Some(start) = self.anim {
+            let left = match start {
+                0 => ANIM_MS,
+                s => ANIM_MS.saturating_sub(self.now.saturating_sub(s)),
+            };
+            r.y += (16 * left * left / (ANIM_MS * ANIM_MS)) as i32;
+        }
+        r
     }
 
     /// Where each entry on screen is, by its index: what a click and the
@@ -81,6 +122,20 @@ impl Desktop {
         let Some(popup) = &self.popup else {
             return Vec::new();
         };
+        if popup.is_overview() {
+            let (cw, ch) = self.card_size();
+            return (0..WORKSPACES)
+                .map(|i| {
+                    let cell = Rect {
+                        x: r.x + GAP_L + i as i32 * (cw + GAP_L),
+                        y: r.y + GAP_L,
+                        w: cw,
+                        h: ch,
+                    };
+                    (i, cell)
+                })
+                .collect();
+        }
         if !popup.is_grid() {
             return (0..popup.power().len())
                 .map(|i| {
@@ -122,6 +177,7 @@ impl Desktop {
     pub(crate) fn show_popup(&mut self, popup: Popup) {
         self.close_popup();
         self.popup = Some(popup);
+        self.anim = Some(0);
         self.damage(shadow::reach(self.popup_rect()));
     }
 
@@ -129,6 +185,7 @@ impl Desktop {
         if self.popup.is_some() {
             self.damage(shadow::reach(self.popup_rect()));
             self.popup = None;
+            self.anim = None;
             self.hover = None;
         }
     }
@@ -153,6 +210,14 @@ impl Desktop {
             Choice::Exit => self.actions.push(Action::Exit),
             Choice::Reboot => self.actions.push(Action::Reboot),
             Choice::PowerOff => self.actions.push(Action::PowerOff),
+            Choice::Theme => {
+                let next = if self.config.light { "dark" } else { "light" };
+                let text = crate::config::set_value(&self.config_text, "tema", "theme", next);
+                self.save_config(Some(text));
+                self.invalidate();
+            }
+            Choice::Overview => self.open_overview(),
+            Choice::Workspace(n) => self.switch(n),
         }
     }
 
@@ -162,6 +227,7 @@ impl Desktop {
             return;
         }
         let cells = self.popup_cells();
+        let card = self.card_size();
         let Some(popup) = &self.popup else {
             return;
         };
@@ -170,6 +236,55 @@ impl Desktop {
         let c = &mut self.frame;
         self.shadow.draw(c, clip, r, &[]);
         ui::card(c, r, radius + 8, theme);
+        if popup.is_overview() {
+            let ch = card.1;
+            let (sw, sh) = (self.width.max(1), self.height.max(1));
+            for (n, cell) in cells {
+                let on = n == popup.selected();
+                let line = if on || self.hover == Some(cell) {
+                    theme.accent
+                } else {
+                    ui::edge(theme)
+                };
+                let fill = ui::blend(theme.background, theme.text, 1);
+                ui::round(c, cell, radius, fill, line);
+                for w in &self.windows {
+                    if w.workspace != n || w.minimized {
+                        continue;
+                    }
+                    let small = Rect {
+                        x: cell.x + w.rect.x * cell.w / sw,
+                        y: cell.y + w.rect.y * ch / sh,
+                        w: w.rect.w * cell.w / sw,
+                        h: w.rect.h * ch / sh,
+                    };
+                    ui::round(c, small, 6, theme.surface, ui::edge(theme));
+                    let size = 32.min(small.h - 4).min(small.w - 4);
+                    if size > 8 {
+                        let x = small.x + (small.w - size) / 2;
+                        let y = small.y + (small.h - size) / 2;
+                        self.icons.draw(c, x, y, size, w.app());
+                    }
+                }
+                let label = &popup.power()[n].0;
+                let color = if n == self.workspace {
+                    theme.accent
+                } else {
+                    theme.text
+                };
+                let x = cell.x + (cell.w - ui::width(label, false)) / 2;
+                ui::text(
+                    c,
+                    x,
+                    cell.y + cell.h + GAP_S,
+                    POPUP_ROW,
+                    label,
+                    color,
+                    false,
+                );
+            }
+            return;
+        }
         let grid = popup.is_grid();
         let ask = "¿Seguro? Intro otra vez";
         if grid {
@@ -202,7 +317,11 @@ impl Desktop {
                 damage::fill(c, clip, caret, theme.accent);
             }
         } else {
-            let title = if popup.asking() { ask } else { "Salir" };
+            let title = if popup.asking() {
+                ask
+            } else {
+                "Ajustes rápidos"
+            };
             ui::text(
                 c,
                 r.x + GAP_L,
@@ -255,7 +374,7 @@ impl Desktop {
                 ui::text_px(c, x, cell.y + 80, 22, &label, theme.text, ui::TEXT_S);
                 continue;
             }
-            let Some((label, _)) = popup.power().get(i - popup.apps_len()) else {
+            let Some((label, choice)) = popup.power().get(i - popup.apps_len()) else {
                 continue;
             };
             if grid && state == State::Rest {
@@ -263,6 +382,18 @@ impl Desktop {
             }
             ui::row(c, cell, radius, theme, state);
             let x = cell.x + (cell.w - ui::width(label, false)) / 2;
+            if *choice == Choice::Theme {
+                ui::text(c, cell.x + GAP_M, cell.y, cell.h, label, theme.text, false);
+                let at = cell.x + cell.w - GAP_M - ui::SWITCH_W;
+                ui::switch(
+                    c,
+                    at,
+                    cell.y + (cell.h - ui::SWITCH_H) / 2,
+                    self.config.light,
+                    theme,
+                );
+                continue;
+            }
             ui::text(c, x, cell.y, cell.h, label, theme.text, false);
         }
     }

@@ -55,6 +55,8 @@ pub use terminal::Terminal;
 pub const TITLE_H: i32 = 36;
 /// Margin around the floating taskbar.
 const FLOAT: i32 = 10;
+/// How long a panel takes to open.
+const ANIM_MS: u64 = 150;
 /// Terminal text size, and its character cell: the fixed-width font is 0.6 em
 /// wide.
 const MONO_PX: i32 = 15;
@@ -212,6 +214,8 @@ pub struct Desktop {
     super_tap: bool,
     /// Milliseconds from the host, and the last browser layout while dragging.
     now: u64,
+    /// The panel is opening since then; 0 until the clock is next read.
+    anim: Option<u64>,
     relaid: u64,
     hold: bool,
     /// Coverage of the large logo, shown on an empty desktop.
@@ -295,6 +299,7 @@ impl Desktop {
             super_held: false,
             super_tap: false,
             now: 0,
+            anim: None,
             relaid: 0,
             hold: false,
             mark: logo_shape::coverage(4),
@@ -311,16 +316,16 @@ impl Desktop {
     }
 
     pub fn set_config(&mut self, config: Config) {
-        self.mask = damage::corner_mask(config.radius, config.border);
+        self.config = config;
+        self.mask = damage::corner_mask(self.config.radius, self.config.border);
         self.shadow = shadow::Shadow::new(self.config.radius);
+        self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
         for w in &mut self.windows {
             if let Content::Browser(gui) = &mut w.content {
                 gui.set_light(self.config.light);
                 w.dirty = true;
             }
         }
-        self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
-        self.config = config;
         self.arrange();
     }
 
@@ -328,6 +333,15 @@ impl Desktop {
     /// notifications.
     pub fn tick(&mut self, ms: u64) {
         self.now = ms;
+        if let Some(start) = self.anim {
+            self.damage(shadow::reach(self.popup_rect()));
+            self.anim = match start {
+                0 => Some(ms.max(1)),
+                s if ms >= s + ANIM_MS => None,
+                s => Some(s),
+            };
+            self.damage(shadow::reach(self.popup_rect()));
+        }
         if self.hold && ms.saturating_sub(self.relaid) >= RELAYOUT_MS {
             (self.hold, self.relaid) = (false, ms);
             for i in self.stack() {
@@ -360,6 +374,9 @@ impl Desktop {
 
     /// Milliseconds until [`Desktop::tick`] has something to do.
     pub fn pending_ms(&self) -> Option<u64> {
+        if self.anim.is_some() {
+            return Some(16);
+        }
         let layout = self.hold.then(|| self.relaid + RELAYOUT_MS);
         let notice = self.notices.iter().map(|n| n.1).min();
         let next = layout.into_iter().chain(notice).min()?;

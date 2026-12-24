@@ -37,6 +37,13 @@ const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
         "8",
         "Radio de las esquinas",
     ),
+    (
+        "tema",
+        "theme",
+        Kind::Choice(&["dark", "light"]),
+        "dark",
+        "Tema claro",
+    ),
     ("tema", "fondo", Kind::Text, "#0F1115", "Fondo"),
     ("tema", "degradado", Kind::Text, "#1D2233", "Degradado"),
     ("tema", "superficie", Kind::Text, "#171A21", "Superficie"),
@@ -82,7 +89,12 @@ const ROWS: &[(&str, &str, Kind, &str, &str)] = &[
 pub const HEADINGS: usize = GROUPS.len();
 
 /// First row of each group.
-const GROUPS: [(usize, &str); 4] = [(0, "Barra"), (1, "Ventanas"), (3, "Colores"), (9, "Atajos")];
+const GROUPS: [(usize, &str); 4] = [
+    (0, "Barra"),
+    (1, "Ventanas"),
+    (3, "Colores"),
+    (10, "Atajos"),
+];
 
 /// What the list shows: a heading or the row with that index.
 fn layout() -> impl Iterator<Item = Result<usize, &'static str>> {
@@ -227,18 +239,32 @@ impl Settings {
             &self.message
         };
         let mut out = alloc::vec![Line::new(help, Mark::Help)];
+        let theme = config::Config::parse(text).theme;
         out.extend(layout().skip(self.first).take(visible).map(|l| match l {
             Err(heading) => Line::new(heading, Mark::Heading),
             Ok(row) => {
                 let saved = Self::value(text, row);
+                let (section, key, ..) = ROWS[row];
                 let value = match &self.typed {
                     Some(typed) if row == self.selected => format!("{typed}_"),
-                    _ if ROWS[row].0 == "atajos" => shortcut(&saved),
+                    _ if section == "atajos" => shortcut(&saved),
+                    // A colour is its swatch, not its number.
+                    _ if section == "tema" => String::new(),
                     _ => saved.clone(),
                 };
-                let mark = match ROWS[row].0 {
-                    "tema" => config::parse_color(&saved).map_or(Mark::Row(None), Mark::Swatch),
-                    _ => Mark::Row(None),
+                let color = match key {
+                    "fondo" => Some(theme.background),
+                    "degradado" => Some(theme.gradient.unwrap_or(theme.background)),
+                    "superficie" => Some(theme.surface),
+                    "acento" => Some(theme.accent),
+                    "texto" => Some(theme.text),
+                    "apagado" => Some(theme.muted),
+                    _ => None,
+                };
+                let mark = match color {
+                    _ if key == "theme" => Mark::Switch(saved == "light"),
+                    Some(color) => Mark::Swatch(color),
+                    None => Mark::Row(None),
                 };
                 Line {
                     value,

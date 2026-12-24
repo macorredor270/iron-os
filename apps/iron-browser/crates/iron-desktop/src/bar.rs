@@ -210,6 +210,7 @@ impl Desktop {
         };
         match item {
             BarItem::Menu => self.run(Command::Launcher, loader),
+            BarItem::Workspace(n) if n == self.workspace => self.open_overview(),
             BarItem::Workspace(n) => self.switch(n),
             BarItem::Window(id) => {
                 if self.focused().map(|i| self.windows[i].id) == Some(id) {

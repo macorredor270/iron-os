@@ -44,6 +44,8 @@ pub enum Mark {
     Row(Option<&'static Icon>),
     /// A row whose value is a colour.
     Swatch(Color),
+    /// A setting that is on or off.
+    Switch(bool),
 }
 
 impl Line {
@@ -175,6 +177,32 @@ pub fn back(c: &mut Canvas, rect: Rect, radius: i32, theme: &Theme, state: State
         State::Selected => blend(theme.surface, theme.accent, 3),
     };
     round(c, rect, radius, fill, fill);
+}
+
+pub const SWITCH_W: i32 = 36;
+pub const SWITCH_H: i32 = 20;
+
+/// An on/off switch.
+pub fn switch(c: &mut Canvas, x: i32, y: i32, on: bool, theme: &Theme) {
+    let track = Rect {
+        x,
+        y,
+        w: SWITCH_W,
+        h: SWITCH_H,
+    };
+    let fill = if on {
+        theme.accent
+    } else {
+        blend(theme.surface, theme.muted, 8)
+    };
+    round(c, track, SWITCH_H / 2, fill, fill);
+    let knob = Rect {
+        x: x + if on { SWITCH_W - SWITCH_H + 2 } else { 2 },
+        y: y + 2,
+        w: SWITCH_H - 4,
+        h: SWITCH_H - 4,
+    };
+    round(c, knob, knob.w / 2, theme.surface, theme.surface);
 }
 
 /// A list row: [`back`] plus an accent mark at the left of the selected one.

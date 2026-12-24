@@ -257,8 +257,23 @@ impl Window {
         let theme = &cfg.theme;
         let left = cr.x + GAP_L;
         let right = cr.x + cr.w - GAP_L;
+        let grouped = |l: &Line| matches!(l.mark, Mark::Row(_) | Mark::Swatch(_) | Mark::Switch(_));
+        let card = ui::blend(theme.surface, theme.text, 1);
         for (i, line) in self.list.iter().enumerate() {
             let (top, height) = self.line_box(i);
+            // Rows that follow each other share one rounded card.
+            if grouped(line) && (i == 0 || !grouped(&self.list[i - 1])) {
+                let rows = self.list[i..].iter().take_while(|l| grouped(l)).count() as i32;
+                let group = Rect {
+                    x: cr.x + GAP_M,
+                    y: cr.y + top,
+                    w: cr.w - GAP_L,
+                    h: rows * LIST_ROW,
+                };
+                if damage::intersect(group, inside).is_some() {
+                    ui::round(c, group, cfg.radius, card, card);
+                }
+            }
             // A heading sits at the bottom of its taller box.
             let row = Rect {
                 x: cr.x + GAP_M,
@@ -290,13 +305,16 @@ impl Window {
             let value_w = ui::width(&value, false);
             let swatch_x = right - SWATCH_X;
             let room = match line.mark {
-                _ if line.value.is_empty() => right - x,
+                _ if line.value.is_empty() && !matches!(line.mark, Mark::Switch(_)) => right - x,
                 Mark::Swatch(_) => swatch_x - GAP_M - x,
+                Mark::Switch(_) => right - ui::SWITCH_W - GAP_M - x,
                 _ => right - value_w - GAP_L - x,
             };
             let text = ui::fit(&line.text, room, bold);
             ui::text(c, x, row.y, LIST_ROW, &text, color, bold);
-            if line.value.is_empty() {
+            let switch = right - ui::SWITCH_W;
+            if let Mark::Switch(on) = line.mark {
+                ui::switch(c, switch, row.y + (LIST_ROW - ui::SWITCH_H) / 2, on, theme);
                 continue;
             }
             if let Mark::Swatch(swatch) = line.mark {
