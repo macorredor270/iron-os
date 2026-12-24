@@ -6,6 +6,7 @@
 #![no_std]
 
 pub mod alloc;
+pub use iron_alloc;
 pub mod sys;
 
 use core::fmt::{self, Write};
@@ -51,7 +52,8 @@ pub fn panic_abort(info: &core::panic::PanicInfo) -> ! {
 macro_rules! entry {
     ($main:path) => {
         #[global_allocator]
-        static __IRON_RT_ALLOC: $crate::alloc::GlobalBrk = $crate::alloc::GlobalBrk::new();
+        static __IRON_RT_ALLOC: $crate::iron_alloc::SizeClasses<$crate::alloc::GlobalBrk> =
+            $crate::iron_alloc::SizeClasses::new($crate::alloc::GlobalBrk::new());
 
         #[unsafe(no_mangle)]
         extern "Rust" fn __iron_rt_user_main() -> i32 {
@@ -85,11 +87,16 @@ macro_rules! entry {
                 val: i32,
                 count: usize,
             ) -> *mut c_void {
-                let d = dst.cast::<u8>();
-                for i in 0..count {
-                    // SAFETY: caller guarantees both pointers are valid for `count` bytes (C
-                    // mem* contract) and `index < count`.
-                    unsafe { write_volatile(d.add(i), val as u8) };
+                let word = val as u8 as u32 * 0x0101_0101;
+                // SAFETY: caller guarantees `dst` is valid for `count` bytes (C mem*
+                // contract): `count / 4` words and then the `count % 4` bytes left.
+                unsafe {
+                    core::arch::asm!(
+                        "rep stosd", "mov ecx, {rest}", "rep stosb",
+                        rest = in(reg) count % 4, inout("ecx") count / 4 => _,
+                        inout("edi") dst => _, in("eax") word,
+                        options(nostack, preserves_flags)
+                    );
                 }
                 dst
             }
@@ -100,12 +107,17 @@ macro_rules! entry {
                 src: *const c_void,
                 count: usize,
             ) -> *mut c_void {
-                let d = dst.cast::<u8>();
-                let s = src.cast::<u8>();
-                for i in 0..count {
-                    // SAFETY: caller guarantees both pointers are valid for `count` bytes (C
-                    // mem* contract) and `index < count`.
-                    unsafe { write_volatile(d.add(i), read_volatile(s.add(i))) };
+                // SAFETY: caller guarantees both pointers are valid for `count` bytes (C
+                // mem* contract); it copies upwards, which `memmove` relies on. The
+                // compiler keeps `esi` for itself, so it is swapped in and out.
+                unsafe {
+                    core::arch::asm!(
+                        "xchg esi, {src}", "rep movsd", "mov ecx, edx", "rep movsb",
+                        "xchg esi, {src}",
+                        src = inout(reg) src => _, in("edx") count % 4,
+                        inout("ecx") count / 4 => _, inout("edi") dst => _,
+                        options(nostack, preserves_flags)
+                    );
                 }
                 dst
             }

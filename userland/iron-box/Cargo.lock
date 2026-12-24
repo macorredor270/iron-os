@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "iron-alloc"
+version = "0.1.0"
+
+[[package]]
 name = "iron-box"
 version = "0.1.0"
 dependencies = [
@@ -17,3 +21,6 @@ version = "0.1.0"
 [[package]]
 name = "iron-rt"
 version = "0.1.0"
+dependencies = [
+ "iron-alloc",
+]

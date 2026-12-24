@@ -464,6 +464,9 @@ fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         _ => Value::Undefined,
     });
     let value = engine.heap().get_property(id, "$value");
+    if state == 2.0 {
+        engine.rejection_handled(id);
+    }
     if state == 0.0 {
         register(engine, id, fulfilled, child, rejected);
     } else if state == 2.0 && rejected != Value::Undefined {
@@ -893,6 +896,19 @@ pub fn install_stdlib(engine: &mut Engine) {
         Proto::Date,
         date::METHODS,
         date::STATICS,
+    );
+    let heap = engine.heap_mut();
+    let method = heap.alloc_native("[Symbol.toPrimitive]", date::date_to_primitive);
+    let attr = Attr {
+        writable: false,
+        ..Attr::hidden()
+    };
+    heap.define(method, "length", Value::Number(1.0), attr);
+    heap.define(
+        Proto::Date.id(),
+        "@@toPrimitive",
+        Value::Object(method),
+        attr,
     );
     constructor(
         engine,

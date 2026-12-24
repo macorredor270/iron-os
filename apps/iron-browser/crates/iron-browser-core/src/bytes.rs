@@ -253,7 +253,9 @@ mod tests {
 
     #[test]
     fn what_is_compressed_unpacks_to_itself() {
-        let mut data: Vec<u8> = (0..70_000u32).map(|i| (i * i % 251) as u8).collect();
+        let mut data: Vec<u8> = (0..70_000u32)
+            .map(|i| (i.wrapping_mul(i) % 251) as u8)
+            .collect();
         data.extend([7; 1000]);
         for input in [&data[..], b"", b"a", b"abcabcabcabc"] {
             assert_eq!(

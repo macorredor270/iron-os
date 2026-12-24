@@ -381,6 +381,29 @@ fn utc(engine: &mut Engine, _this: Value, args: &[Value]) -> Result<Value, JsErr
     Ok(Value::Number(from_arguments(engine, args)?))
 }
 
+/// `Date.prototype[Symbol.toPrimitive]`: no preference reads as text.
+pub(crate) fn date_to_primitive(
+    engine: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let text_first = match args.first() {
+        Some(Value::Str(hint)) if matches!(&**hint, "string" | "default") => Some(true),
+        Some(Value::Str(hint)) if &**hint == "number" => Some(false),
+        _ => None,
+    };
+    let Some(text_first) = text_first.filter(|_| engine.is_object(&this)) else {
+        return Err(JsError::new(
+            "TypeError: not an object, or an unknown hint",
+            0,
+            0,
+        ));
+    };
+    engine
+        .ordinary_to_primitive(&this, text_first)
+        .map_err(|unwind| engine.js_error(unwind))
+}
+
 pub const STATICS: &[(&str, NativeFn)] = &[("now", now), ("parse", parse_static), ("UTC", utc)];
 
 // ----------------------------------------------------------------- the methods

@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "iron-alloc"
+version = "0.1.0"
+
+[[package]]
 name = "iron-browser-core"
 version = "0.1.0"
 dependencies = [
@@ -34,6 +38,7 @@ dependencies = [
 name = "iron-browser-linux"
 version = "0.1.0"
 dependencies = [
+ "iron-alloc",
  "iron-browser-core",
  "iron-desktop",
  "iron-net",
@@ -126,6 +131,9 @@ dependencies = [
 [[package]]
 name = "iron-rt"
 version = "0.1.0"
+dependencies = [
+ "iron-alloc",
+]
 
 [[package]]
 name = "iron-video"
