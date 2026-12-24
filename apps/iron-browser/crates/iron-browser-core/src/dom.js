@@ -1231,6 +1231,21 @@
     'wheel').split(' ');
   var WINDOW_HANDLERS = ('afterprint beforeprint beforeunload hashchange languagechange message messageerror ' +
     'offline online pagehide pageshow popstate rejectionhandled storage unhandledrejection unload').split(' ');
+  // A promise rejected with nobody listening; what to write among the errors.
+  w.$iron_unhandled = function (promise, reason, handled) {
+    var event = new w.PromiseRejectionEvent(handled ? 'rejectionhandled' : 'unhandledrejection',
+      { promise: promise, reason: reason, cancelable: !handled });
+    w.dispatchEvent(event);
+    if (handled || event.defaultPrevented) return '';
+    var message = 'Uncaught (in promise) ', at = '';
+    try {
+      message += String(reason);
+      at = String(reason && reason.stack || '').split('\n').filter(function (line) { return /^\s*at /.test(line); })[0] || '';
+    } catch (error) {}
+    message += at ? ' ' + at.trim() : '';
+    w.console.error(message);
+    return message;
+  };
   function compile(element, name) {
     var code = getAttr.call(element, name);
     if (code === null) return null;

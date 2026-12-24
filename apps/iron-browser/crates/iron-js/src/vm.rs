@@ -1107,6 +1107,9 @@ impl Engine {
         self.heap_mut()
             .set_property(id, "$state", Value::Number(state));
         self.heap_mut().set_property(id, "$value", value.clone());
+        if state == 2.0 && !matches!(self.heap.get_property(id, "$cb"), Value::Object(_)) {
+            self.note_rejection(id);
+        }
         // Callbacks attached while the promise was still pending run now.
         if let Value::Object(list) = self.heap().get_property(id, "$cb") {
             let entries = self.heap().array_elements(list).unwrap_or_default();
@@ -1130,6 +1133,60 @@ impl Engine {
                 slot.clear();
             }
         }
+    }
+
+    /// Rejected with nobody listening, for [`Engine::take_unhandled`]. A
+    /// global array keeps them alive.
+    fn note_rejection(&mut self, id: ObjId) {
+        let list = match self.global_value("$iron_rejected") {
+            Value::Object(list) => list,
+            _ => {
+                let list = self.heap.alloc_array(Vec::new());
+                self.set_global_value("$iron_rejected", Value::Object(list));
+                list
+            }
+        };
+        if let Some(list) = self.heap.array_mut(list)
+            && list.len() < 256
+        {
+            list.push(Value::Object(id));
+        }
+    }
+
+    /// Somebody now listens to the rejected promise `id`.
+    pub(crate) fn rejection_handled(&mut self, id: ObjId) {
+        self.heap
+            .set_hidden_property(id, "$handled", Value::Bool(true));
+        if self.heap.get_property(id, "$reported").truthy() {
+            self.note_rejection(id);
+        }
+    }
+
+    /// The rejections to tell the host about, after the microtasks ran: each
+    /// with its reason, and `true` when one told before has been handled since.
+    pub fn take_unhandled(&mut self) -> Vec<(Value, Value, bool)> {
+        let mut out = Vec::new();
+        let Value::Object(list) = self.global_value("$iron_rejected") else {
+            return out;
+        };
+        let noted = match self.heap.array_mut(list) {
+            Some(list) if !list.is_empty() => core::mem::take(list),
+            _ => return out,
+        };
+        for promise in noted {
+            let Value::Object(id) = promise else { continue };
+            let handled = self.heap.get_property(id, "$handled").truthy();
+            if handled != self.heap.get_property(id, "$reported").truthy() {
+                continue;
+            }
+            if !handled {
+                self.heap
+                    .set_hidden_property(id, "$reported", Value::Bool(true));
+            }
+            let reason = self.heap.get_property(id, "$value");
+            out.push((promise, reason, handled));
+        }
+        out
     }
 
     /// Register a global native function, e.g. `console.log`.
@@ -2392,7 +2449,7 @@ impl Engine {
             && let Some(Object::Array(elements)) = self.heap.get(*id)
             && let Some(value) = elements.get(*number as usize)
             && *number as usize as f64 == *number
-            && *value != Value::Tdz
+            && !matches!(value, Value::Tdz)
         {
             return Ok(value.clone());
         }
@@ -2436,7 +2493,10 @@ impl Engine {
         {
             let index = *number as usize;
             // A hole may hide a setter, here or up the prototypes.
-            if let Some(slot) = elements.get_mut(index).filter(|slot| **slot != Value::Tdz) {
+            if let Some(slot) = elements
+                .get_mut(index)
+                .filter(|slot| !matches!(slot, Value::Tdz))
+            {
                 *slot = value;
                 return Ok(true);
             }
@@ -3531,6 +3591,9 @@ impl Engine {
         let waiting = Value::Object(id);
         match self.heap.get_property(promise, "$state") {
             Value::Number(state) if state != 0.0 => {
+                if state == 2.0 {
+                    self.rejection_handled(promise);
+                }
                 let value = self.heap.get_property(promise, "$value");
                 self.queue_microtask(waiting, value, None, state, state == 2.0);
             }
@@ -3696,6 +3759,9 @@ impl Engine {
         self.heap
             .set_hidden_property(id, "$state", Value::Number(state));
         self.heap.set_hidden_property(id, "$value", value);
+        if state == 2.0 {
+            self.note_rejection(id);
+        }
         id
     }
 
@@ -4271,7 +4337,7 @@ impl Engine {
         if let Some(known) = self.regexes.get(&key) {
             return Ok(known.clone());
         }
-        let regex = crate::regex::Regex::new(pattern, flags)
+        let regex = crate::regex::Regex::within(pattern, flags, self.stack_base())
             .map_err(|message| JsError::new(message, 0, 0))?;
         // shortcut: forgets everything when full; an LRU if a page needs more.
         if self.regexes.len() >= 64 {

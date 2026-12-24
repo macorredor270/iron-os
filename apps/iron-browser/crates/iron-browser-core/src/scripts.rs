@@ -129,6 +129,7 @@ fn call(engine: &mut Engine, name: &str, args: Vec<Value>, errors: &mut Vec<Stri
     let result = engine.call_function(function, Value::Undefined, args);
     // A task ends with its microtasks, also one that failed.
     let after = engine.run_microtasks();
+    report_rejections(engine, errors);
     match result.and_then(|value| after.map(|()| value)) {
         Ok(value) => value,
         Err(error) => {
@@ -139,6 +140,21 @@ fn call(engine: &mut Engine, name: &str, args: Vec<Value>, errors: &mut Vec<Stri
 }
 
 /// `error` with what helps to find its cause.
+/// The rejections nobody handled: the page hears of them, and so does whoever
+/// reads the errors.
+fn report_rejections(engine: &mut Engine, errors: &mut Vec<String>) {
+    for (promise, reason, handled) in engine.take_unhandled() {
+        let function = engine.global_value("$iron_unhandled");
+        let args = vec![promise, reason, Value::Bool(handled)];
+        if let Ok(Value::Str(message)) = engine.call_function(function, Value::Undefined, args)
+            && !message.is_empty()
+        {
+            errors.push(message.to_string());
+        }
+        let _ = engine.run_microtasks();
+    }
+}
+
 fn describe(engine: &mut Engine, error: &JsError) -> String {
     let mut message = error.to_string();
     if let Some(Value::Object(thrown)) = error.thrown
@@ -1756,7 +1772,10 @@ fn pump_imports(
         });
         let (key, error) = match loaded {
             Ok(key) => (key, String::new()),
-            Err(error) => (String::new(), error),
+            Err(error) => {
+                errors.push(format!("import(\"{spec}\") from {referrer}: {error}"));
+                (String::new(), error)
+            }
         };
         let args = vec![Value::Number(id), Value::str(&key), Value::str(&error)];
         call(engine, "$iron_import_settle", args, errors);
@@ -2027,6 +2046,30 @@ mod tests {
             dom.text_content(element_with_id(&dom, "a")),
             "0 0 0 0,255 0 0 255,0 0 255 255,0 0 0 0,0 255 0 255,255 0 0 255,0 255 255 255,\
              0 0 0 255,0 0 0 0,7,true,false"
+        );
+    }
+
+    #[test]
+    fn a_rejection_nobody_handles_is_an_error_and_an_event() {
+        let source = "<body><p id='a'></p><script>var seen=[];\
+            addEventListener('unhandledrejection',function(e){seen.push('u:'+e.reason.message);\
+              if(e.reason.message==='quiet')e.preventDefault()});\
+            addEventListener('rejectionhandled',function(e){seen.push('h');\
+              document.getElementById('a').textContent=seen.join(' ')});\
+            var late=Promise.reject(new Error('late'));\
+            Promise.reject(new Error('quiet'));\
+            (async function(){throw new Error('lost')})();\
+            Promise.reject(1).catch(function(){});\
+            (async function(){try{await Promise.reject(2)}catch(e){}})();\
+            setTimeout(function(){late.catch(function(){})},1);</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        let report = run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        assert!(report.errors[0].contains("late"), "{:?}", report.errors);
+        assert!(report.errors[1].contains("lost"), "{:?}", report.errors);
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "u:late u:quiet u:lost h"
         );
     }
 

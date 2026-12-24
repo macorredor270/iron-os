@@ -464,6 +464,9 @@ fn promise_then(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         _ => Value::Undefined,
     });
     let value = engine.heap().get_property(id, "$value");
+    if state == 2.0 {
+        engine.rejection_handled(id);
+    }
     if state == 0.0 {
         register(engine, id, fulfilled, child, rejected);
     } else if state == 2.0 && rejected != Value::Undefined {

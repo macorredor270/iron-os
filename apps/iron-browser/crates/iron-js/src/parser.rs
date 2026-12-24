@@ -32,6 +32,7 @@ pub fn parse(src: &str) -> Result<Program, JsError> {
 pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.stack = stack;
+    parser.shed = Some(usize::MAX);
     let program = parser.parse_program()?;
     if !parser.private_uses.is_empty() {
         return Err(parser.error("this private name is not declared"));
@@ -52,6 +53,7 @@ pub(crate) fn parse_lazy(
     let mut parser = Parser::over(upto, span.start)?;
     parser.stack = stack;
     parser.strict = strict;
+    parser.shed = Some(span.start);
     let is_async = parser.at_ident("async");
     if is_async {
         parser.bump();
@@ -107,6 +109,9 @@ pub struct Parser {
     pos: usize,
     /// Functions `lazy_names` has read: their tokens and the names in them.
     scanned: Vec<(usize, usize, Rc<[Rc<str>]>)>,
+    /// Set for scripts: a function that can wait loses its body once parsed,
+    /// except the one starting at this byte.
+    shed: Option<usize>,
     /// One copy of each of those names.
     interned: Interned,
     /// Where the stack was at the start, and how long a chain has grown.
@@ -188,6 +193,7 @@ impl Parser {
             tokens,
             pos: 0,
             scanned: Vec::new(),
+            shed: None,
             interned: Interned::default(),
             no_in: false,
             field_value: false,
@@ -393,7 +399,7 @@ impl Parser {
         // Spelled with escapes it is only a name, never a contextual keyword.
         let span = &self.peek().span;
         matches!(&self.peek().kind, TokenKind::Ident(n) if n == name)
-            && span.end - span.start == name.len()
+            && (span.end - span.start) as usize == name.len()
     }
 
     /// The token that ends a statement by itself: `;`, `}`, end of input, or a
@@ -1529,7 +1535,7 @@ impl Parser {
     /// The source from token `start` up to here.
     fn span_from(&self, start: usize) -> Range<usize> {
         let end = self.pos.saturating_sub(1).max(start);
-        self.tokens[start].span.start..self.tokens[end].span.end
+        self.tokens[start].span.start as usize..self.tokens[end].span.end as usize
     }
 
     /// A function that is not an arrow has its own `super` and `new.target`.
@@ -1562,6 +1568,7 @@ impl Parser {
         self.leave_function(outer);
         let (params, body) = parts?;
         let lazy = self.lazy_names(start);
+        let body = self.shed(start, lazy.is_some(), Some(&name), body);
         Ok(Function {
             span: self.span_from(start),
             name: Some(name),
@@ -1593,6 +1600,7 @@ impl Parser {
         self.leave_function(outer);
         let (params, body) = parts?;
         let lazy = self.lazy_names(start);
+        let body = self.shed(start, lazy.is_some(), name.as_ref(), body);
         Ok(Function {
             span: self.span_from(start),
             name,
@@ -1675,6 +1683,26 @@ impl Parser {
             true => Ok(()),
             false => Err(self.error("`break` or `continue` with nowhere to go")),
         }
+    }
+
+    /// Drops the statements of a function that will be parsed again on its
+    /// first call, keeping what says whether it is strict.
+    fn shed(
+        &self,
+        start: usize,
+        lazy: bool,
+        name: Option<&String>,
+        mut body: Vec<Stmt>,
+    ) -> Vec<Stmt> {
+        let start = self.span_from(start).start;
+        if lazy
+            && self.shed.is_some_and(|keep| keep != start)
+            && !matches!(name.map(String::as_str), Some("yield" | "await"))
+        {
+            body.truncate(usize::from(crate::compiler::has_use_strict(&body)));
+            body.shrink_to_fit();
+        }
+        body
     }
 
     fn parse_method_function(
@@ -2254,7 +2282,7 @@ impl Parser {
                 };
             } else if self.at_punct(Punct::LParen) {
                 if matches!(&expr, Expr::Ident(name) if name == "eval") {
-                    self.evals.push(self.peek().span.start);
+                    self.evals.push(self.peek().span.start as usize);
                 }
                 let args = self.parse_arguments()?;
                 expr = Expr::Call {
@@ -2355,16 +2383,16 @@ impl Parser {
             }
             TokenKind::BigInt(value) => {
                 self.bump();
-                Ok(Expr::BigInt(value))
+                Ok(Expr::BigInt(*value))
             }
             TokenKind::Str(value) => {
                 self.bump();
                 Ok(Expr::Str(value))
             }
             TokenKind::Regex { pattern, flags } => {
-                let (pattern, flags) = (String::from(pattern), String::from(flags));
+                let (pattern, flags) = (*pattern, *flags);
                 self.bump();
-                if let Err(why) = crate::regex::Regex::new(&pattern, &flags) {
+                if let Err(why) = crate::regex::Regex::within(&pattern, &flags, self.stack) {
                     return Err(self.error(&why));
                 }
                 Ok(Expr::Regex { pattern, flags })
@@ -2646,8 +2674,8 @@ impl Parser {
                 _ => return Err(self.error("expected a template chunk")),
             };
             self.bump();
-            quasis.push(cooked.clone().into());
-            raws.push(raw.clone().into());
+            quasis.push((*cooked).clone());
+            raws.push((*raw).clone());
             if tail {
                 break;
             }

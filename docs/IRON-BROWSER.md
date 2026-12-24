@@ -250,7 +250,7 @@ Syscalls que usa el ejecutable de IRON OS. Se ha comprobado cada una en el wrapp
 | `write` | `sys::write`, `write_all` | 1 / 4 / 64 | `files::write` | `write_and_writev_reach_the_console_and_validate_memory`; QEMU `test-user.sh` | utilizable |
 | `openat` | `sys::openat` | 257 / 295 / 56 | `files::openat` | `files_open_write_read_seek_and_stat`; QEMU `cat /etc/os-release` | utilizable |
 | `close` | `sys::close` | 3 / 6 / 57 | `files::close` | `files_open_write_read_seek_and_stat` | utilizable |
-| `brk` | `sys::brk` (allocator `GlobalBrk`) | 12 / 45 / 214 | `linux::brk` | `brk_and_mmap_manage_memory`; todos los binarios Rust de `/bin` | utilizable |
+| `brk` | `sys::brk` (allocator `GlobalBrk`, tras las listas por tamaño de `iron-alloc`) | 12 / 45 / 214 | `linux::brk` | `brk_and_mmap_manage_memory`; todos los binarios Rust de `/bin` | utilizable |
 | `exit_group` | `sys::exit_group` | 231 / 252 / 94 | `Sys::ExitGroup` | `identity_time_and_exit`; QEMU `[exit code N]` | utilizable |
 | `ioctl` (`TCGETS`, `TCSETS`, `TIOCGWINSZ`) | `sys::ioctl`, `sys::is_tty` | 16 / 54 / 29 | `Sys::Ioctl` → `tty::Termios::supported` (sólo `ICANON`/`ECHO`/`ECHOE`/`ISIG`, `VMIN=1`, `VTIME=0`); tamaño fijo 80×25 | QEMU `iron-check` (`TTY-RAW-OK`, `TTY-ISIG-FOREGROUND-OK`) | utilizable |
 | `getcwd` | `sys::getcwd` | 79 / 183 / 17 | `files::getcwd` (longitud con NUL, como Linux) | QEMU `pwd` en `test-user.sh` | utilizable |

@@ -1304,7 +1304,7 @@ impl Heap {
             }
         }
         let value = owner.props.values.get(hit.slot as usize)?;
-        (*value != Value::Tdz).then_some(value)
+        (!matches!(value, Value::Tdz)).then_some(value)
     }
 
     /// Looks `key` of a plain object up, at most two prototypes away.
@@ -1322,7 +1322,7 @@ impl Heap {
             if let Some(slot) = owner.props.position(key) {
                 hit.slot = slot as u32;
                 let value = &owner.props.values[slot];
-                return (*value != Value::Tdz).then(|| (hit, value.clone()));
+                return (!matches!(value, Value::Tdz)).then(|| (hit, value.clone()));
             }
             let next = owner.prototype?;
             let depth = usize::from(hit.depth);
@@ -2020,7 +2020,7 @@ impl Heap {
         if let Some(fields) = self.fields_mut(id) {
             match fields.props.get_mut(key) {
                 Some((slot, attr)) => {
-                    if attr.writable && *slot != Value::Tdz {
+                    if attr.writable && !matches!(slot, Value::Tdz) {
                         *slot = value;
                     }
                 }
