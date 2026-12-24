@@ -1784,6 +1784,7 @@ impl Engine {
         if count <= 1 && self.dense_call(frame, count)? {
             return Ok(None);
         }
+        let count = self.forwarded(frame, count)?;
         if let Some(next) = self.call_simple(frame, count, true)? {
             return Ok(Some(Exit::Call(next)));
         }
@@ -1792,6 +1793,53 @@ impl Engine {
         let (at, held) = (frame.ip - 1, callee.clone());
         self.enter(frame, callee, this, args)
             .map_err(|unwind| self.name_callee(unwind, &held, chunk, at))
+    }
+
+    /// Turns `f.call(t, …)` and `f.apply(t, list)` on top of `frame`'s stack
+    /// into the method call `t.f(…)` they stand for, so that it moves straight
+    /// into its frame. Returns the arguments it then has.
+    fn forwarded(&mut self, frame: &mut Frame, count: u8) -> Result<u8, Unwind> {
+        let Some(at) = frame.stack.len().checked_sub(usize::from(count) + 1) else {
+            return Ok(count);
+        };
+        let Some([Value::Object(target), Value::Object(id)]) = at
+            .checked_sub(1)
+            .and_then(|from| frame.stack.get(from..=at))
+        else {
+            return Ok(count);
+        };
+        let (target, id) = (*target, *id);
+        if (id != self.call_id && id != self.apply_id)
+            || !matches!(self.heap.get(target), Some(Object::Function { .. }))
+        {
+            return Ok(count);
+        }
+        let mut count = count;
+        if id == self.apply_id && count > 1 {
+            // Only a list that can be read without running anything.
+            let spread = match &frame.stack[at + 2] {
+                Value::Undefined | Value::Null => Vec::new(),
+                &Value::Object(list) => match self.heap.dense(list) {
+                    Some(items) if items.len() < 255 && !items.contains(&Value::Tdz) => {
+                        items.clone()
+                    }
+                    _ => return Ok(count),
+                },
+                _ => return Ok(count),
+            };
+            frame.stack.truncate(at + 2);
+            count = 1 + spread.len() as u8;
+            frame.stack.extend(spread);
+        }
+        self.count()?;
+        let this = if count == 0 {
+            Value::Undefined
+        } else {
+            count -= 1;
+            frame.stack.remove(at + 1)
+        };
+        frame.stack[at] = core::mem::replace(&mut frame.stack[at - 1], this);
+        Ok(count)
     }
 
     #[inline(never)]
@@ -3074,6 +3122,17 @@ impl Engine {
         }
         let (chunk, parent, home) = (chunk.clone(), env.clone(), *home);
         let (arrow, strict) = (proto.is_arrow, proto.strict);
+        // Sloppy code sees a primitive receiver wrapped, which `activate` does.
+        if method
+            && !arrow
+            && !strict
+            && !matches!(
+                caller.stack.get(at.wrapping_sub(1)),
+                Some(Value::Object(_) | Value::Undefined | Value::Null)
+            )
+        {
+            return Ok(None);
+        }
         self.charge(CALL_COST)?;
         let mut frame = self.frame_for(&chunk, parent, false);
         let env = &frame.env;
