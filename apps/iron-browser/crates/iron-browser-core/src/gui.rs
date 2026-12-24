@@ -334,7 +334,8 @@ impl Gui {
             let ua = String::from(iron_css::USER_AGENT_CSS) + "#iron-text-logo { display: none }";
             (iron_css::parse_stylesheet(&ua), Default::default())
         });
-        author.update(&iron_css::collect_author_css(&dom));
+        let css = iron_css::collect_author_css(&dom);
+        author.update_from(&css, self.browser.script_sheets());
         let browser = &self.browser;
         let sizes = |id| {
             browser

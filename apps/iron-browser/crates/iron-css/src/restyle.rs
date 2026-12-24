@@ -400,6 +400,12 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
                 continue;
             }
         }
+        if old.is_defined(node) != new.is_defined(node) {
+            deep[node.0] = true;
+            if let Some(parent) = new.parent(node) {
+                deep[parent.0] = true;
+            }
+        }
         if let (Some(was), Some(is)) = (old.element(node), element)
             && was != is
         {
