@@ -438,6 +438,18 @@ fn text_of_font_size_zero_takes_no_room() {
     assert!(body(&l).children[1].content.h > 0);
 }
 
+#[test]
+fn a_row_measured_for_its_height_shrinks_its_items() {
+    let l = run(
+        "<body style=margin:0><div style=display:flex;flex-direction:column;align-items:center>\
+         <div style=display:flex><div style=display:flex;flex-wrap:wrap>\
+         <i style=display:block;width:60px;height:30px></i>\
+         <i style=display:block;width:60px;height:30px></i></div></div></div></body>",
+        100,
+    );
+    assert_eq!(body(&l).children[0].content.h, 60);
+}
+
 fn body(l: &Layout) -> &LayoutBox {
     &l.root.as_ref().unwrap().children[0]
 }

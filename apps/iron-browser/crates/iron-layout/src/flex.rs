@@ -299,7 +299,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         // A measurement keeps the items' max-content sizes, except a row's
         // min-content one, where they shrink to their minimums.
         if let Some(avail) = main_avail
-            && (!sizing || (!column && width <= 1))
+            && (!sizing || (!column && width < UNBOUNDED))
         {
             resolve_flexible(&mut items[line.clone()], avail - gaps, column);
         }
