@@ -990,6 +990,19 @@ impl Parser {
 
     /// The body of a loop or of `with`.
     fn parse_repeated_body(&mut self) -> Result<Stmt, JsError> {
+        // `let` alone, or before a line break, is an expression.
+        let declaration = match self.current_kind() {
+            TokenKind::Keyword(Keyword::Const | Keyword::Class) => true,
+            TokenKind::Keyword(Keyword::Let) => match &self.at(1).kind {
+                TokenKind::Punct(Punct::LBracket) => true,
+                TokenKind::Ident(_) | TokenKind::Punct(Punct::LBrace) => !self.at(1).nl_before,
+                _ => false,
+            },
+            _ => false,
+        };
+        if declaration {
+            return Err(self.error("a loop body cannot be a declaration"));
+        }
         self.loops += 1;
         let body = self.parse_statement();
         self.loops -= 1;

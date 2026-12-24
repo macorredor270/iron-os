@@ -409,3 +409,19 @@ fn yield_is_no_operand_and_eval_needs_a_declared_private_name() {
     assert!(engine.eval(ok).is_ok());
     assert!(engine.eval("new class { b = eval('this.#x') }").is_err());
 }
+
+#[test]
+fn a_loop_body_is_no_declaration() {
+    for source in [
+        "while (0) let x = 1",
+        "do const x = 1; while (0)",
+        "for (;0;) class A {}",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+    let asi = "while (0) let\nx = 1";
+    assert!(Engine::new(Limits::default()).eval(asi).is_ok());
+}
