@@ -316,7 +316,10 @@ impl Parser {
     }
 
     fn at_ident(&self, name: &str) -> bool {
+        // Spelled with escapes it is only a name, never a contextual keyword.
+        let span = &self.peek().span;
         matches!(&self.peek().kind, TokenKind::Ident(n) if n == name)
+            && span.end - span.start == name.len()
     }
 
     /// The token that ends a statement by itself: `;`, `}`, end of input, or a
@@ -1291,6 +1294,12 @@ impl Parser {
                 } else {
                     Expr::Ident(String::from("undefined"))
                 };
+                if !self.at_punct(Punct::Semicolon)
+                    && !self.at_punct(Punct::RBrace)
+                    && !self.peek().nl_before
+                {
+                    return Err(self.error("expected `;` after a field"));
+                }
                 let property = match key.clone() {
                     // Computed, so that defining a private field is not
                     // taken for a write to one that must already be there.
@@ -1354,6 +1363,16 @@ impl Parser {
                 | TokenKind::Number(_)
                 | TokenKind::Punct(Punct::LBracket)
         )
+    }
+
+    /// `#x` names a class member, not a property of a literal or a pattern.
+    fn check_not_private(&self, key: &PropKey) -> Result<(), JsError> {
+        match key {
+            PropKey::Ident(n) if n.starts_with("@@#") => {
+                Err(self.error("a private name is not allowed here"))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn parse_property_key(&mut self) -> Result<PropKey, JsError> {
@@ -1670,6 +1689,8 @@ impl Parser {
                         }
                     } else {
                         let key = self.parse_property_key()?;
+                        self.check_not_private(&key)?;
+                        self.check_not_private(&key)?;
                         if self.eat_punct(Punct::Colon) {
                             let value = self.parse_binding_pattern()?;
                             props.push(ObjectPatternProp::Key { key, value });
@@ -2113,6 +2134,11 @@ impl Parser {
                 }
                 if !self.at_punct(Punct::LParen) && !self.super_property {
                     return Err(self.error("`super` outside a method"));
+                }
+                if self.at_punct(Punct::Dot)
+                    && matches!(&self.at(1).kind, TokenKind::Ident(n) if n.starts_with("@@#"))
+                {
+                    return Err(self.error("`super` has no private members"));
                 }
                 Ok(Expr::Super)
             }
