@@ -350,3 +350,9 @@ fn for_of_constants_cannot_be_assigned() {
         r.join()";
     assert_eq!(text(&mut engine(), code), "TypeError,TypeError,TypeError");
 }
+
+#[test]
+fn a_descriptor_is_data_or_accessor_not_both() {
+    let code = "try { Object.defineProperty({}, 'a', {get() {}, value: 1}) } catch (e) { e.name }";
+    assert_eq!(text(&mut engine(), code), "TypeError");
+}

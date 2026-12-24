@@ -159,14 +159,22 @@ impl Engine {
                 Ok(None)
             }
         };
-        Ok(Desc {
+        let desc = Desc {
             value: field(self, "value")?,
             get: field(self, "get")?,
             set: field(self, "set")?,
             writable: field(self, "writable")?.map(|v| v.truthy()),
             enumerable: field(self, "enumerable")?.map(|v| v.truthy()),
             configurable: field(self, "configurable")?.map(|v| v.truthy()),
-        })
+        };
+        if (desc.get.is_some() || desc.set.is_some())
+            && (desc.value.is_some() || desc.writable.is_some())
+        {
+            return Err(type_error(
+                "a property cannot have both accessors and a value",
+            ));
+        }
+        Ok(desc)
     }
 
     fn desc_object(&mut self, desc: Desc) -> Value {
