@@ -1237,6 +1237,14 @@ impl Heap {
         getter: bool,
         attr: Attr,
     ) {
+        // An accessor past the end still makes an array longer.
+        if let Some(index) = array_index(key)
+            && let Some(Object::Array(elements)) = self.get_mut(id)
+            && index >= elements.len()
+            && index < MAX_ARRAY
+        {
+            elements.resize(index + 1, Value::Tdz);
+        }
         let Some(fields) = self.fields_mut(id) else {
             return;
         };
