@@ -149,3 +149,19 @@ fn direct_eval_sees_its_caller_and_keeps_its_own() {
         );
     }
 }
+
+/// Locals may live in registers; these all have to reach the same variable.
+#[test]
+fn eval_with_arguments_and_closures_share_their_locals() {
+    Engine::new(Limits::default())
+        .eval(
+            "function f(a) { var x = 1, get = () => x + a; eval('x = 2; a = 3'); if (get() !== 5) throw 'eval ' + get();
+               if (arguments.length !== 1 || arguments[0] !== 0) throw 'arguments';
+               with ({ y: 1 }) { x = y + 6; } if (get() !== 10 || eval('x') !== 7) throw 'with';
+               for (let i = 0; i < 2; i++) { eval('x += i') } return x }
+             if (f(0) !== 8) throw 'loop';
+             function g() { var n = 0; function h() { n++ } h(); return eval('h(), n') }
+             if (g() !== 2) throw 'closure';",
+        )
+        .unwrap();
+}
