@@ -446,6 +446,8 @@ pub(crate) fn convert(
             let time = if kind == Kind::Date { 0 } else { time };
             // A time has no date: it gets the one the constructor gives.
             let date = match kind {
+                // Nor has a year and month a day.
+                Kind::YearMonth => Date { day: 1, ..date },
                 Kind::Time => Date {
                     year: 1970,
                     month: 1,

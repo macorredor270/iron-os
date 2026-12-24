@@ -249,6 +249,7 @@ pub(crate) fn bound(
     if number.is_nan() {
         return Ok(0);
     }
+    let number = crate::math::trunc(number);
     let number = if number < 0.0 {
         (len as f64 + number).max(0.0)
     } else {
