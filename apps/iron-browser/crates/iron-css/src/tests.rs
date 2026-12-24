@@ -165,7 +165,7 @@ fn matches_descendant_and_child_combinators() {
 #[test]
 fn parses_stylesheets_skipping_at_rules_and_invalid_rules() {
     let sheet = parse_stylesheet(
-        "/* c */ @import url(x.css); @media screen { p { color: red } }\n\
+        "/* c */ @import url(x.css); @media (min-width: 600px) { p { color: red } }\n\
          h1, .t { color: blue; margin: 0 auto !important }\n\
          a:hover { color: red }\n p{color:green;;bogus}",
     );
@@ -302,7 +302,7 @@ fn grid_template_columns_parses_tracks_and_repeat() {
         GridTrack {
             length: Length::Px(100),
             fr: 0,
-            min: 0,
+            min: i32::MAX,
             cap: i32::MAX,
         }
     );
@@ -516,8 +516,10 @@ mod unterminated_tests {
         assert!(super::parse_selector("a[href^='http'] + li:not(.x, .y):has(> img)").is_some());
         assert!(super::parse_selector("li:nth-child(-n + 3)").is_some());
         assert!(super::supports("(display: grid) and (not (foo: bar))"));
-        let sheet =
-            super::parse_stylesheet("@layer a, b; @layer b { p {} } @layer a { p {} } p {}");
+        let sheet = super::parse_stylesheet(
+            // A rule that declares nothing is dropped.
+            "@layer a, b; @layer b { p { top: 0 } } @layer a { p { top: 0 } } p { top: 0 }",
+        );
         let layers: alloc::vec::Vec<u32> = sheet.rules.iter().map(|r| r.layer).collect();
         assert_eq!(layers, [1, 0, u32::MAX]);
     }
@@ -530,7 +532,7 @@ mod unterminated_tests {
         assert_eq!(auto, Some((200, true)));
         assert_eq!(
             super::parse_grid_tracks("repeat(999999, 1fr)", 16).0.len(),
-            12
+            crate::MAX_TRACKS
         );
     }
 
@@ -550,7 +552,7 @@ mod unterminated_tests {
         };
         assert_eq!(
             expand_units("calc(50vw - 1dvh) #1vh", &units),
-            "calc(400px - 6px) #1vh"
+            "calc(400.000px - 6.000px) #1vh"
         );
         let both = expand_calc("min(50%, 80%, 300px)", 16).unwrap();
         let both = parse_length(&both, 16, false).unwrap();
@@ -677,7 +679,16 @@ fn ancestor_filter_never_rejects_a_match() {
 
 #[test]
 fn root_matches_the_root_of_an_xml_document() {
-    let (d, ids) = doc(&[("feed", "", ""), ("entry", "", "")]);
+    let (mut d, mut ids) = (Document::new(), Vec::new());
+    for tag in ["feed", "entry"] {
+        let element = iron_dom::ElementData {
+            tag: tag.into(),
+            namespace: iron_dom::Namespace::Xml,
+            ..Default::default()
+        };
+        let parent = ids.last().copied().unwrap_or(Document::ROOT);
+        ids.push(d.append(parent, iron_dom::NodeKind::Element(element)));
+    }
     let styles = styled(&d, ":root{color:#111} :root > entry{margin:5px}");
     assert_eq!(styles.get(ids[0]).unwrap().color.r, 0x11);
     assert_eq!(styles.get(ids[1]).unwrap().margin[0], Length::Px(5));

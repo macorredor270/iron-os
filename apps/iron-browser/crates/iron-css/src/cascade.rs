@@ -370,6 +370,8 @@ impl RuleIndex<'_, '_> {
         let keys = (element.id().map(|id| (0u8, id)).into_iter())
             .chain(element.classes().map(|class| (1, class)))
             .chain(core::iter::once((2u8, tag.as_str())))
+            // `:root` rules are filed under `html`, which an XML root is not.
+            .chain((element.namespace == iron_dom::Namespace::Xml).then_some((2, "html")))
             .chain(host.then_some((4, "")))
             .chain(element.attributes.iter().map(|a| (3, a.name.as_str())));
         for key in keys {
