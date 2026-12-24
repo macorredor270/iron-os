@@ -344,8 +344,8 @@ impl From<JsError> for Unwind {
 }
 
 /// Most modules one engine compiles, and their total source.
-const MAX_MODULES: usize = 64;
-const MAX_MODULE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MODULES: usize = 2048;
+const MAX_MODULE_BYTES: usize = 32 * 1024 * 1024;
 
 /// JavaScript calls inside each other.
 const MAX_FRAMES: usize = 10_000;

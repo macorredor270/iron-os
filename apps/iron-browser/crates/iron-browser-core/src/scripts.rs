@@ -2050,6 +2050,20 @@ mod tests {
     }
 
     #[test]
+    fn each_svg_tag_has_its_interface() {
+        let source = "<body><p id='a'></p><svg><a id='l'></a><clipPath id='c'></clipPath><tspan id='t'></tspan></svg><script>\
+            var g=function(i){return document.getElementById(i)};\
+            g('a').textContent=[g('l') instanceof SVGAElement,g('l') instanceof SVGGraphicsElement,\
+              g('c') instanceof SVGClipPathElement,g('t') instanceof SVGTSpanElement,SVGAElement.name].join(' ');</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "true true true true SVGAElement"
+        );
+    }
+
+    #[test]
     fn a_rejection_nobody_handles_is_an_error_and_an_event() {
         let source = "<body><p id='a'></p><script>var seen=[];\
             addEventListener('unhandledrejection',function(e){seen.push('u:'+e.reason.message);\
