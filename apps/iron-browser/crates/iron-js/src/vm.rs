@@ -1219,31 +1219,19 @@ impl Engine {
     /// It is hidden from `for…in` and `Object.keys`.
     pub fn set_host_handle(&mut self, object: &Value, handle: u64) {
         if let Value::Object(id) = object {
-            self.heap
-                .set_property(*id, "$iron", Value::Number(handle as f64));
-            // Read-only and hidden: page code must not be able to forge a
-            // host handle and make a native index the wrong object.
-            self.heap.set_attributes(
-                *id,
-                "$iron",
-                Attr {
-                    writable: false,
-                    enumerable: false,
-                    configurable: false,
-                },
-            );
+            self.heap.handles.insert(*id, handle);
         }
     }
 
-    /// The handle stored by [`Engine::set_host_handle`], if any.
+    /// The handle stored by [`Engine::set_host_handle`], if any: the object's
+    /// own, or else that of the nearest prototype.
     pub fn host_handle(&self, object: &Value) -> Option<u64> {
-        match object {
-            Value::Object(id) => match self.heap.get_property(*id, "$iron") {
-                Value::Number(handle) => Some(handle as u64),
-                _ => None,
-            },
-            _ => None,
-        }
+        let Value::Object(id) = object else {
+            return None;
+        };
+        self.heap
+            .chain(*id)
+            .find_map(|owner| self.heap.handles.get(&owner).copied())
     }
 
     // --------------------------------------------------------------- running
