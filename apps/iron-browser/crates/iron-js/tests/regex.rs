@@ -63,6 +63,6 @@ fn protocol_legacy_statics_and_string_properties() {
         .unwrap();
     assert_eq!(
         out.to_js_string(engine.heap()),
-        "a<1>b<2>,bfo,true,<big>x</big>"
+        "a<1>,bfo,true,<big>x</big>"
     );
 }

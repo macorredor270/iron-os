@@ -3045,7 +3045,7 @@
         formData: null, downloadRequest: null, info: o.info,
         destination: { url: to.href, sameDocument: false, getState: function () { return o.state; } },
         intercept: function (how) { stopped = true; if (how && how.handler) handlers.push(how.handler); },
-        scroll: function () {} });
+        signal: new w.AbortController().signal, scroll: function () {} });
       var done;
       if (!this.dispatchEvent(event)) done = Promise.reject(new DOMException('The navigation was cancelled.', 'AbortError'));
       else if (stopped || event.hashChange) {

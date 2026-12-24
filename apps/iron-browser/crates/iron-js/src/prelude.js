@@ -20,13 +20,19 @@
   // Parts in `prelude/` that are compiled when one of their names is used.
   var section = global['@@section'], compile = eval, loaded = [];
   delete global['@@section'];
+  // Only what is still there: a name the page deleted stays deleted.
+  function fill(target, members) {
+    Object.keys(members).forEach(function (name) {
+      if (Object.hasOwn(target, name)) add(target, { [name]: members[name] });
+    });
+  }
   function lazily(index, places, extra) {
     function load() {
       if (loaded[index]) return false;
       loaded[index] = true;
       // Helpers are looked up here: some are declared further down.
       compile(section(index))(Object.assign(
-        { add, object, callable, record, step, close }, extra));
+        { add: fill, define: add, object, callable, record, step, close }, extra));
       return true;
     }
     places.forEach(function (place) {
@@ -58,94 +64,8 @@
   for (var name of ['dispose', 'asyncDispose']) {
     if (!Symbol[name]) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
   }
-  function SuppressedError(error, suppressed, message) {
-    var made = Reflect.construct(Error, [message], new.target || SuppressedError);
-    add(made, { error, suppressed });
-    return made;
-  }
-  Object.setPrototypeOf(SuppressedError, Error);
-  SuppressedError.prototype = Object.create(Error.prototype);
-  add(SuppressedError.prototype,
-    { constructor: SuppressedError, name: 'SuppressedError', message: '' });
-
-  // Both stacks keep the calls that release what they hold, newest last.
-  function stack(name, async) {
-    var held = new WeakMap();
-    function of(value) {
-      var found = held.get(value);
-      if (!found) throw new TypeError('not a ' + name);
-      return found;
-    }
-    function open(value) {
-      var self = of(value);
-      if (self.done) throw new ReferenceError(name + ' already disposed');
-      return self;
-    }
-    var Stack = { [name]: class {
-      constructor() { held.set(this, { done: false, calls: [] }) }
-      get disposed() { return of(this).done }
-      use(value) {
-        var self = open(this), release;
-        if (value != null) {
-          object(value);
-          if (async) release = value[Symbol.asyncDispose];
-          if (release == null) release = value[Symbol.dispose];
-          callable(release);
-          self.calls.push(() => release.call(value));
-        }
-        return value;
-      }
-      adopt(value, release) {
-        var self = open(this);
-        callable(release);
-        self.calls.push(() => release(value));
-        return value;
-      }
-      defer(release) {
-        var self = open(this);
-        callable(release);
-        self.calls.push(() => release());
-      }
-      move() {
-        var self = open(this), made = new Stack();
-        held.get(made).calls = self.calls;
-        self.calls = [];
-        self.done = true;
-        return made;
-      }
-    } }[name];
-    function drain(self) {
-      var calls = self.done ? [] : self.calls;
-      self.done = true;
-      self.calls = [];
-      return calls;
-    }
-    function chain(failed, error, next) {
-      return { error: failed ? new SuppressedError(next, error) : next };
-    }
-    var method = async ? 'disposeAsync' : 'dispose';
-    var dispose = async ? async function disposeAsync() {
-      var calls = drain(of(this)), failure;
-      while (calls.length) {
-        try { await calls.pop()() } catch (e) {
-          failure = chain(failure, failure && failure.error, e);
-        }
-      }
-      if (failure) throw failure.error;
-    } : function dispose() {
-      var calls = drain(of(this)), failure;
-      while (calls.length) {
-        try { calls.pop()() } catch (e) {
-          failure = chain(failure, failure && failure.error, e);
-        }
-      }
-      if (failure) throw failure.error;
-    };
-    add(Stack.prototype, { [method]: dispose });
-    add(Stack.prototype, { [async ? Symbol.asyncDispose : Symbol.dispose]: dispose });
-    tag(Stack.prototype, name);
-    return Stack;
-  }
+  lazily(4, [[global, ['AsyncDisposableStack', 'DisposableStack', 'SuppressedError']]],
+    { global, tag });
 
   Object.defineProperty(Object.getPrototypeOf(Uint8Array), Symbol.species,
     { configurable: true, get() { return this } });
@@ -460,311 +380,27 @@
   });
 
   // ------------------------------------------------------------ bytes, texts
-  function bytes(length, read) {
-    var out = new Uint8Array(length);
-    for (var i = 0; i < length; i++) out[i] = read(i);
-    return out;
-  }
-  add(Uint8Array, {
-    fromBase64(text, options) {
-      if (options && options.alphabet === 'base64url') {
-        text = text.replace(/-/g, '+').replace(/_/g, '/');
-      }
-      try {
-        text = atob(text);
-      } catch (error) {
-        throw new SyntaxError('invalid base64');
-      }
-      return bytes(text.length, function (i) { return text.charCodeAt(i) });
-    },
-    fromHex(text) {
-      if (text.length % 2 || /[^0-9a-f]/i.test(text)) throw new SyntaxError('invalid hex');
-      return bytes(text.length / 2, function (i) { return parseInt(text.substr(i * 2, 2), 16) });
-    },
-  });
-  add(Uint8Array.prototype, {
-    toBase64(options) {
-      var parts = [];
-      for (var byte of this) parts.push(String.fromCharCode(byte));
-      var text = btoa(parts.join(''));
-      if (options && options.alphabet === 'base64url') {
-        text = text.replace(/\+/g, '-').replace(/\//g, '_');
-      }
-      return options && options.omitPadding ? text.replace(/=+$/, '') : text;
-    },
-    toHex() {
-      var parts = [];
-      for (var byte of this) parts.push(byte.toString(16).padStart(2, '0'));
-      return parts.join('');
-    },
-  });
-  function hex(c) {
-    var code = c.charCodeAt(0);
-    return code < 256 ? '\\x' + code.toString(16).padStart(2, '0')
-      : '\\u' + code.toString(16).padStart(4, '0');
-  }
-  add(RegExp, {
-    escape(text) {
-      if (typeof text !== 'string') throw new TypeError('RegExp.escape needs a string');
-      return text
-        .replace(/[\^$\\.*+?()[\]{}|\/]/g, '\\$&')
-        .replace(/[,\-=<>#&!%:;@~'"` ]/g, hex)
-        .replace(/[\n\r\t\v\f]/g, function (c) {
-          return { '\n': '\\n', '\r': '\\r', '\t': '\\t', '\v': '\\v', '\f': '\\f' }[c];
-        })
-        .replace(/[\s\ud800-\udfff]/g, function (c) { return c === ' ' ? c : hex(c) })
-        .replace(/^[0-9A-Za-z]/, hex);
-    },
-  });
-
+  lazily(5, [[Uint8Array, ['fromBase64', 'fromHex']],
+    [Uint8Array.prototype, ['toBase64', 'toHex']], [RegExp, ['escape']]], {});
 
   // ----------------------------------------------------------------- regexps
-  // The protocol methods as the specification writes them, so that pages can
-  // watch and replace each step; an untouched RegExp takes the native path.
+  // The protocol methods are loaded on first use; the native ones they fall
+  // back on are kept from now.
   (function () {
-    'use strict';
-    var proto = RegExp.prototype, apply = Reflect.apply;
-    var exec = proto.exec, test = proto.test, plain = proto.$plain;
-    var match = proto[Symbol.match], replace = proto[Symbol.replace];
-    var search = proto[Symbol.search], split = proto[Symbol.split];
+    var proto = RegExp.prototype, plain = proto.$plain;
     delete proto.$plain;
-
-    function object(value) {
-      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
-        throw new TypeError(String(value) + ' is not an object');
-      }
-      return value;
-    }
-    function untouched(rx) { return plain(rx) && rx.exec === exec }
-    function length(value) {
-      var number = Math.trunc(+value);
-      return number > 0 ? Math.min(number, Number.MAX_SAFE_INTEGER) : 0;
-    }
-    function past(text, index, unicode) {
-      return unicode && text.codePointAt(index) > 0xffff ? index + 2 : index + 1;
-    }
-    function run(rx, text) {
-      var own = rx.exec;
-      if (own === exec || typeof own !== 'function') return apply(exec, rx, [text]);
-      var result = apply(own, rx, [text]);
-      if (result !== null) object(result);
-      return result;
-    }
-    function unicodeIn(flags) { return flags.includes('u') || flags.includes('v') }
-    function species(rx) {
-      var made = rx.constructor;
-      if (made === undefined) return RegExp;
-      var kind = object(made)[Symbol.species];
-      return kind === undefined || kind === null ? RegExp : kind;
-    }
-    function substitute(matched, text, position, captures, groups, template) {
-      return template.replace(/\$([$&`']|\d\d?|<[^>]*>)/g, function (all, what) {
-        if (what === '$') return '$';
-        if (what === '&') return matched;
-        if (what === '`') return text.slice(0, position);
-        if (what === "'") return text.slice(position + matched.length);
-        if (what[0] === '<') {
-          if (groups === undefined) return all;
-          var named = groups[what.slice(1, -1)];
-          return named === undefined ? '' : `${named}`;
-        }
-        var number = +what, rest = '';
-        if (number > captures.length && what.length === 2) {
-          number = +what[0];
-          rest = what[1];
-        }
-        if (number < 1 || number > captures.length) return all;
-        var capture = captures[number - 1];
-        return (capture === undefined ? '' : capture) + rest;
-      });
-    }
-
-    var iterators = new WeakMap();
-    var iterator = Object.create(Object.getPrototypeOf(
-      Object.getPrototypeOf([][Symbol.iterator]())));
-    add(iterator, {
-      next() {
-        var state = iterators.get(object(this));
-        if (state === undefined) throw new TypeError('not a RegExp String Iterator');
-        if (state.done) return { value: undefined, done: true };
-        var found = run(state.rx, state.text);
-        if (found === null) {
-          state.done = true;
-          return { value: undefined, done: true };
-        }
-        if (!state.global) state.done = true;
-        else if (`${found[0]}` === '') {
-          state.rx.lastIndex = past(state.text, length(state.rx.lastIndex), state.unicode);
-        }
-        return { value: found, done: false };
-      },
-    });
-    tag(iterator, 'RegExp String Iterator');
-
-    var methods = {
-      get flags() {
-        var rx = object(this);
-        return (rx.hasIndices ? 'd' : '') + (rx.global ? 'g' : '') + (rx.ignoreCase ? 'i' : '') +
-          (rx.multiline ? 'm' : '') + (rx.dotAll ? 's' : '') + (rx.unicode ? 'u' : '') +
-          (rx.unicodeSets ? 'v' : '') + (rx.sticky ? 'y' : '');
-      },
-      test(string) {
-        var rx = object(this), text = `${string}`;
-        if (rx.exec === exec) return apply(test, rx, [text]);
-        return run(rx, text) !== null;
-      },
-      [Symbol.match](string) {
-        var rx = object(this), text = `${string}`;
-        if (untouched(rx)) return apply(match, rx, [text]);
-        var flags = `${rx.flags}`;
-        if (!flags.includes('g')) return run(rx, text);
-        var unicode = unicodeIn(flags), all = [];
-        rx.lastIndex = 0;
-        for (;;) {
-          var found = run(rx, text);
-          if (found === null) return all.length ? all : null;
-          var matched = `${found[0]}`;
-          all.push(matched);
-          if (matched === '') rx.lastIndex = past(text, length(rx.lastIndex), unicode);
-        }
-      },
-      [Symbol.matchAll](string) {
-        var rx = object(this), text = `${string}`, Kind = species(rx);
-        var flags = `${rx.flags}`;
-        var matcher = new Kind(rx, flags);
-        matcher.lastIndex = length(rx.lastIndex);
-        var made = Object.create(iterator);
-        iterators.set(made, {
-          rx: matcher, text, global: flags.includes('g'), unicode: unicodeIn(flags), done: false,
-        });
-        return made;
-      },
-      [Symbol.replace](string, value) {
-        var rx = object(this), text = `${string}`;
-        if (untouched(rx)) return apply(replace, rx, [text, value]);
-        var functional = typeof value === 'function';
-        if (!functional) value = `${value}`;
-        var flags = `${rx.flags}`, global = flags.includes('g'), unicode = unicodeIn(flags);
-        if (global) rx.lastIndex = 0;
-        var results = [];
-        for (;;) {
-          var found = run(rx, text);
-          if (found === null) break;
-          results.push(found);
-          if (!global) break;
-          if (`${found[0]}` === '') rx.lastIndex = past(text, length(rx.lastIndex), unicode);
-        }
-        var out = '', done = 0;
-        for (var i = 0; i < results.length; i++) {
-          var result = results[i];
-          var count = Math.max(length(result.length) - 1, 0);
-          var matched = `${result[0]}`;
-          var position = Math.max(Math.min(Math.trunc(+result.index) || 0, text.length), 0);
-          var captures = [];
-          for (var n = 1; n <= count; n++) {
-            var capture = result[n];
-            captures.push(capture === undefined ? undefined : `${capture}`);
-          }
-          var groups = result.groups, replacement;
-          if (functional) {
-            var args = [matched, ...captures, position, text];
-            if (groups !== undefined) args.push(groups);
-            replacement = `${apply(value, undefined, args)}`;
-          } else {
-            if (groups === null) throw new TypeError('groups is null');
-            if (groups !== undefined) groups = Object(groups);
-            replacement = substitute(matched, text, position, captures, groups, value);
-          }
-          if (position >= done) {
-            out += text.slice(done, position) + replacement;
-            done = position + matched.length;
-          }
-        }
-        return out + text.slice(done);
-      },
-      [Symbol.search](string) {
-        var rx = object(this), text = `${string}`;
-        if (untouched(rx)) return apply(search, rx, [text]);
-        var before = rx.lastIndex;
-        if (!Object.is(before, 0)) rx.lastIndex = 0;
-        var found = run(rx, text);
-        if (!Object.is(rx.lastIndex, before)) rx.lastIndex = before;
-        return found === null ? -1 : found.index;
-      },
-      [Symbol.split](string, limit) {
-        var rx = object(this), text = `${string}`;
-        if (untouched(rx) && !rx.sticky && rx.constructor === RegExp) {
-          return apply(split, rx, [text, limit]);
-        }
-        var Kind = species(rx), flags = `${rx.flags}`, unicode = unicodeIn(flags);
-        var splitter = new Kind(rx, flags.includes('y') ? flags : flags + 'y');
-        var parts = [];
-        var most = limit === undefined ? 0xffffffff : limit >>> 0;
-        if (most === 0) return parts;
-        var size = text.length;
-        if (size === 0) return run(splitter, text) !== null ? parts : [text];
-        var done = 0, at = 0;
-        while (at < size) {
-          splitter.lastIndex = at;
-          var found = run(splitter, text);
-          var end = found === null ? done : Math.min(length(splitter.lastIndex), size);
-          if (end === done) {
-            at = past(text, at, unicode);
-            continue;
-          }
-          parts.push(text.slice(done, at));
-          if (parts.length === most) return parts;
-          done = end;
-          var count = Math.max(length(found.length) - 1, 0);
-          for (var n = 1; n <= count; n++) {
-            parts.push(found[n]);
-            if (parts.length === most) return parts;
-          }
-          at = done;
-        }
-        parts.push(text.slice(done));
-        return parts;
-      },
-    };
-    Reflect.ownKeys(methods).forEach(function (name) {
-      var described = Object.getOwnPropertyDescriptor(methods, name);
-      described.enumerable = false;
-      var made = described.value || described.get;
-      Object.defineProperty(made, 'name', { value: made.name, writable: false });
-      Object.defineProperty(proto, name, described);
-    });
+    var keys = [Symbol.match, Symbol.matchAll, Symbol.replace, Symbol.search, Symbol.split];
+    var natives = { exec: proto.exec, test: proto.test, plain: plain,
+      match: proto[Symbol.match], replace: proto[Symbol.replace],
+      search: proto[Symbol.search], split: proto[Symbol.split] };
+    lazily(8, [[proto, ['test', 'flags'].concat(keys)]], { natives, tag });
   })();
 
   // ------------------------------------------------------------------ legacy
-  add(Date.prototype, {
-    getYear() { return this.getFullYear() - 1900 },
-    setYear(year) {
-      year = Math.trunc(year);
-      return this.setFullYear(year >= 0 && year <= 99 ? year + 1900 : year);
-    },
-  });
-  // A method's `name` and `length` as the specification's own functions have them.
-  function named(target, name, value) {
-    Object.defineProperty(value, 'name', { value: name, writable: false, configurable: true });
-    Object.defineProperty(target, name, { value, writable: true, configurable: true });
-  }
-  [['anchor', 'a', 'name'], ['big', 'big'], ['blink', 'blink'], ['bold', 'b'], ['fixed', 'tt'],
-    ['fontcolor', 'font', 'color'], ['fontsize', 'font', 'size'], ['italics', 'i'],
-    ['link', 'a', 'href'], ['small', 'small'], ['strike', 'strike'], ['sub', 'sub'],
-    ['sup', 'sup']].forEach(function ([name, element, attribute]) {
-    function make(self, value) {
-      'use strict';
-      if (self === null || self === undefined) {
-        throw new TypeError('String.prototype.' + name + ' called on null or undefined');
-      }
-      var text = `${self}`;
-      var extra = attribute ? ' ' + attribute + '="' + `${value}`.replace(/"/g, '&quot;') + '"' : '';
-      return '<' + element + extra + '>' + text + '</' + element + '>';
-    }
-    named(String.prototype, name, attribute
-      ? { m(value) { 'use strict'; return make(this, value) } }.m
-      : { m() { 'use strict'; return make(this) } }.m);
-  });
+  lazily(6, [[Date.prototype, ['getYear', 'setYear']], [String.prototype, ['anchor', 'big',
+    'blink', 'bold', 'fixed', 'fontcolor', 'fontsize', 'italics', 'link', 'small', 'strike',
+    'sub', 'sup']]], {});
+
   add(String.prototype,
     { trimLeft: String.prototype.trimStart, trimRight: String.prototype.trimEnd });
 
@@ -792,9 +428,6 @@
   add(global, {
     AggregateError,
     FinalizationRegistry,
-    AsyncDisposableStack: stack('AsyncDisposableStack', true),
-    DisposableStack: stack('DisposableStack', false),
-    SuppressedError,
     Iterator,
     WeakRef,
   });
@@ -857,32 +490,8 @@
     },
   });
   // The rest of `console`; a page that calls a missing method stops there.
-  var log = console.log, now = Date.now, counts = Object.create(null), timers = Object.create(null);
-  var label = function (name) { return name === undefined ? 'default' : String(name); };
-  var elapsed = function (name, rest) {
-    name = label(name);
-    if (name in timers) log.apply(console, [name + ': ' + (now() - timers[name]) + ' ms'].concat(rest));
-  };
-  var extra = {
-    assert: function (ok) {
-      if (!ok) log.apply(console, ['Assertion failed'].concat([].slice.call(arguments, 1)));
-    },
-    clear: function () {},
-    count: function (name) {
-      name = label(name);
-      counts[name] = (counts[name] || 0) + 1;
-      log(name + ': ' + counts[name]);
-    },
-    countReset: function (name) { delete counts[label(name)]; },
-    dir: function (value) { log(value); },
-    dirxml: log,
-    group: log,
-    groupCollapsed: log,
-    groupEnd: function () {},
-    table: function (value) { log(value); },
-    time: function (name) { timers[label(name)] = now(); },
-    timeEnd: function (name) { elapsed(name, []); delete timers[label(name)]; },
-    timeLog: function (name) { elapsed(name, [].slice.call(arguments, 1)); },
-  };
-  Object.keys(extra).forEach(function (name) { console[name] = extra[name]; });
+  var rest = ['assert', 'clear', 'count', 'countReset', 'dir', 'dirxml', 'group',
+    'groupCollapsed', 'groupEnd', 'table', 'time', 'timeEnd', 'timeLog'];
+  // Placeholders: `lazily` and `fill` only replace what exists.
+  lazily(7, [[console, rest]], {});
 })(globalThis);
