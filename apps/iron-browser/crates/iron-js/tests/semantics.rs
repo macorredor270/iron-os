@@ -884,3 +884,48 @@ fn array_length_private_members_and_species() {
         "RangeError,2,9,1,TypeError,TypeError,TypeError,true,true",
     )]);
 }
+
+#[test]
+fn caches_follow_what_changes() {
+    check(&[
+        (
+            "(()=>{try{var o={a:{}};o.a(Math.abs(1))}catch(e){return e.message.includes('`a`')}})()",
+            "true",
+        ),
+        (
+            "function P(){this.x=1} var a=new P(); var b=new P(); var hit=0; \
+             Object.defineProperty(P.prototype,'x',{set(v){hit=v+1},configurable:true}); \
+             var c=new P(); [a.x,b.x,c.x,hit].join()",
+            "1,1,,2",
+        ),
+        (
+            "var a=[1]; var n=a.push(2); var last=a.pop(); var s=Object.freeze([1]); \
+             try{s.push(2)}catch(e){} [n,last,a.length,s.length,[].pop()].join()",
+            "2,2,1,1,",
+        ),
+        (
+            "var o={n:1}; for(var i=0;i<3;i++){o.n+=2; o.n++} var f=Object.freeze({n:1}); f.n+=1; [o.n,f.n].join()",
+            "10,1",
+        ),
+    ]);
+}
+
+#[test]
+fn weak_values_live_as_long_as_their_keys() {
+    let mut engine = Engine::new(Limits {
+        max_steps: 1_000_000,
+        max_memory: 200_000,
+    });
+    // A chain: each value is the next key, so only the first is held.
+    engine
+        .eval(
+            "var w=new WeakMap(), head={}; var k=head; \
+             for(var i=0;i<100;i++){var v={i:i}; w.set(k,v); k=v} k=v=null",
+        )
+        .unwrap();
+    engine.collect();
+    let last = engine
+        .eval("var k=head,v; while(v=w.get(k))k=v; k.i")
+        .unwrap();
+    assert_eq!(last.to_js_string(engine.heap()), "99");
+}

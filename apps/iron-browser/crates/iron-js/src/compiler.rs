@@ -2585,6 +2585,16 @@ impl Compiler {
         Ok(())
     }
 
+    /// The constant of a key written out, which `SetField` takes.
+    fn field_name(&mut self, object: &Expr, property: &MemberProperty) -> Option<u32> {
+        match property {
+            MemberProperty::Named(name) if member_ops(object).1.is_none() => {
+                Some(self.chunk.string(name))
+            }
+            _ => None,
+        }
+    }
+
     fn push_key(&mut self, property: &MemberProperty) -> Result<(), JsError> {
         match property {
             MemberProperty::Named(name) => {
@@ -3065,15 +3075,10 @@ impl Compiler {
                     {
                         self.private_check(name);
                     }
-                    let named = match property {
-                        MemberProperty::Named(name) if member_ops(object).1.is_none() => {
-                            Some(self.chunk.string(name))
-                        }
-                        _ => {
-                            self.push_key(property)?;
-                            None
-                        }
-                    };
+                    let named = self.field_name(object, property);
+                    if named.is_none() {
+                        self.push_key(property)?;
+                    }
                     self.expression(value)?;
                     let set = member_ops(object).1.unwrap_or(self.set_prop_op());
                     self.chunk.push(match named {
@@ -3140,24 +3145,35 @@ impl Compiler {
                 self.expression(object)?;
                 self.chunk.push(Op::SetLocal(object_slot));
                 self.chunk.push(Op::Pop);
-                self.push_key(property)?;
-                if matches!(property, MemberProperty::Computed(_)) {
-                    self.chunk.push(Op::ToKey);
+                let named = self.field_name(object, property);
+                if named.is_none() {
+                    self.push_key(property)?;
+                    if matches!(property, MemberProperty::Computed(_)) {
+                        self.chunk.push(Op::ToKey);
+                    }
+                    self.chunk.push(Op::SetLocal(key_slot));
+                    self.chunk.push(Op::Pop);
                 }
-                self.chunk.push(Op::SetLocal(key_slot));
-                self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
-                self.chunk.push(Op::GetLocal(key_slot));
+                self.chunk.push(match named {
+                    Some(name) => Op::Const(name),
+                    None => Op::GetLocal(key_slot),
+                });
                 self.chunk.push(member_ops(object).0);
                 self.expression(value)?;
                 self.chunk.push(binary);
                 self.chunk.push(Op::SetLocal(result_slot));
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
-                self.chunk.push(Op::GetLocal(key_slot));
+                if named.is_none() {
+                    self.chunk.push(Op::GetLocal(key_slot));
+                }
                 self.chunk.push(Op::GetLocal(result_slot));
                 let set = member_ops(object).1.unwrap_or(self.set_prop_op());
-                self.chunk.push(set);
+                self.chunk.push(match named {
+                    Some(name) => Op::SetField(name, self.strict),
+                    None => set,
+                });
                 Ok(())
             }
             _ => Err(JsError::new("invalid assignment target", 0, 0)),
