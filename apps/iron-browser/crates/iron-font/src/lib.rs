@@ -235,6 +235,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_glyph_tables_are_sorted_for_the_search() {
+        use symbols::{ACCENTED, ALIASES, SCRIPTS, SYMBOLS};
+        assert!(SYMBOLS.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(ALIASES.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(SCRIPTS.is_sorted_by(|a, b| a.0 < b.0));
+        assert!(ACCENTED.is_sorted_by(|a, b| a.0 < b.0));
+    }
+
+    #[test]
     fn proportional_widths() {
         // `i` is narrow, `m` and `W` are wide; sizes scale linearly.
         assert!(text_width("i", 16, false) < text_width("m", 16, false));

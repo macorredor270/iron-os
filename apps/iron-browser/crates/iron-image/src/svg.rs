@@ -1376,6 +1376,17 @@ mod tests {
     }
 
     #[test]
+    fn use_draws_a_plain_shape_moved() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+              <defs><rect id="r" width="5" height="10" fill="red"/></defs>
+              <use href="#r" x="10"/>
+            </svg>"##;
+        let img = decode(svg).unwrap();
+        assert_eq!(px(&img, 2, 5)[3], 0);
+        assert_eq!(px(&img, 12, 5), [255, 0, 0, 255]);
+    }
+
+    #[test]
     fn shapes_viewbox_and_colours() {
         let svg = br##"<?xml version="1.0"?>
             <svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 20 10">

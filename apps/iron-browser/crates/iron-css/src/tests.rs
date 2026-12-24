@@ -728,3 +728,20 @@ fn alike_siblings_do_not_share_what_differs() {
     let red: Vec<u8> = p.iter().map(|&n| styles.get(n).unwrap().color.r).collect();
     assert_eq!(red, [0x11, 0x22, 0x33, 0x44]);
 }
+
+#[test]
+fn controls_alike_do_not_share_their_accent() {
+    let (mut d, ids) = doc(&[("html", "", "")]);
+    let boxes: Vec<NodeId> = ["accent-color:#010203", "", "accent-color:#040506"]
+        .into_iter()
+        .map(|style| {
+            let attrs = alloc::vec![attr("type", "checkbox"), attr("style", style)];
+            d.append_element(ids[0], "input", attrs)
+        })
+        .collect();
+    let styles = styled(&d, "");
+    let accent = |n| styles.get(n).unwrap().accent;
+    assert_eq!(accent(boxes[0]), Some(Color::rgb(1, 2, 3)));
+    assert_eq!(accent(boxes[1]), None);
+    assert_eq!(accent(boxes[2]), Some(Color::rgb(4, 5, 6)));
+}
