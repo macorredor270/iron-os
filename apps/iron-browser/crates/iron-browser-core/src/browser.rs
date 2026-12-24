@@ -850,9 +850,8 @@ fn offline_page(what: &str) -> String {
     let body = format!(
         "<body><h1>Sin conexión a Internet</h1>\
          <p>Dirección: <b>{}</b></p>\
-         <p>Este sistema todavía no da red a IRON Browser. El navegador ya tiene \
-         TLS 1.3 y HTTP propios (funcionan en Linux); en IRON OS falta la pila \
-         de red del kernel (driver de red, TCP/IP, DNS y sockets, hito H10).</p>\
+         <p>No hay red en este momento. Comprueba el cable o la tarjeta de red y \
+         vuelve a intentarlo.</p>\
          <p>Mientras tanto puedes abrir archivos locales y las páginas internas.</p>\
          <p><a href='iron://inicio'>Volver al inicio</a></p></body>",
         escape_html(what)

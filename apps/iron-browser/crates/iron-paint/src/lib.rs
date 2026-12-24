@@ -1651,6 +1651,21 @@ mod corner_tests {
     use super::*;
 
     #[test]
+    fn a_float_is_painted_over_the_backgrounds_that_follow_it() {
+        let html = "<body><div class=f></div><div class=b></div></body>";
+        let css = "html, body, div { display: block; margin: 0 } \
+             .f { float: left; width: 20px; height: 20px; background: #f00 } \
+             .b { height: 20px; background: #00f }";
+        let doc = iron_html::parse(html).unwrap();
+        let styles = iron_css::cascade(&doc, &iron_css::parse_stylesheet(css), &[]);
+        let page = iron_layout::layout(&doc, &styles, 40, 20);
+        let mut canvas = Canvas::new(40, 20, Color::WHITE).unwrap();
+        canvas.paint(&build_display_list(&page));
+        assert_eq!(canvas.pixel(5, 5), [255, 0, 0]);
+        assert_eq!(canvas.pixel(30, 5), [0, 0, 255]);
+    }
+
+    #[test]
     fn radius_and_object_position_reach_the_display_list() {
         let rect = Rect {
             x: 0,

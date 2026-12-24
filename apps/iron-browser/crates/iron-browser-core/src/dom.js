@@ -3533,7 +3533,7 @@
     CustomElementRegistry: CustomElementRegistry, DocumentFragment: DocumentFragment, ShadowRoot: ShadowRoot,
     FileList: FileList, HTMLOptionsCollection: HTMLOptionsCollection, RadioNodeList: RadioNodeList,
     HTMLFormControlsCollection: HTMLFormControlsCollection, TextTrack: TextTrack, SVGElement: SVGElement, SVGAnimatedString: SVGAnimatedString, SVGGraphicsElement: SVGGraphicsElement,
-    SVGSVGElement: SVGSVGElement, SVGGeometryElement: SVGGeometryElement, SVGPathElement: SVGPathElement,
+    MathMLElement: MathMLElement, SVGSVGElement: SVGSVGElement, SVGGeometryElement: SVGGeometryElement, SVGPathElement: SVGPathElement,
     Location: Location, History: History, Document: Document, HTMLDocument: HTMLDocument, XMLDocument: XMLDocument,
     DOMParser: DOMParser, XMLSerializer: XMLSerializer, FontFace: FontFace, NodeFilter: NodeFilter, TreeWalker: TreeWalker,
     NodeIterator: NodeIterator, Range: Range, Selection: Selection, IntersectionObserver: IntersectionObserver,
