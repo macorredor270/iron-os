@@ -1,6 +1,7 @@
 // Built-ins that are simpler in the language itself.
 // shortcut: WeakRef holds strongly and FinalizationRegistry never calls back;
 // pages only see that memory lasts longer.
+'use strict';
 (function (global) {
   function add(target, members) {
     Object.getOwnPropertyNames(members).forEach(function (name) {

@@ -297,3 +297,9 @@ fn date_to_primitive_sloppy_this_and_typed_has() {
     );
     assert_eq!(out, "[Symbol.toPrimitive],s,1,-1,object,number,false,true");
 }
+
+#[test]
+fn iterator_helpers_see_a_primitive_this() {
+    let out = text("try { Iterator.prototype.every.call(1, Boolean); 'ran' } catch (e) { e.name }");
+    assert_eq!(out, "TypeError");
+}
