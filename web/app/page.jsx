@@ -12,9 +12,9 @@ export const SHOTS = [
   { file: "x86_64-images", caption: "Escritorio: carpeta de imágenes (x86-64)", alt: "Escritorio de IRON OS con la carpeta de imágenes abierta", height: 768 },
   { file: "x86_64-echo", caption: "Terminal con /bin/sh (x86-64)", alt: "Ventana de terminal en el escritorio de IRON OS", height: 768 },
   { file: "aarch64-browser", caption: "IRON Browser en una ventana (AArch64)", alt: "IRON Browser como ventana del escritorio en AArch64", height: 768 },
-  { file: "images-wikipedia-png-jpeg", caption: "Wikipedia con imágenes PNG y JPEG", alt: "Wikipedia con imágenes en IRON Browser", height: 720 },
+  { file: "arch-linux", caption: "archlinux.org con sus estilos", alt: "Portada de Arch Linux en IRON Browser", height: 720 },
   { file: "hacker-news-tables", caption: "Hacker News: layout de tablas", alt: "Hacker News maquetado con tablas en IRON Browser", height: 720 },
-  { file: "google-iron-sans", caption: "Google con fuente propia suavizada y controles reales", alt: "Portada de Google en IRON Browser con IRON Sans, caja de búsqueda y botones", height: 720 },
+  { file: "svelte", caption: "svelte.dev con sus propias tipografías", alt: "Portada de Svelte en IRON Browser", height: 720 },
 ];
 
 const statusClass = (s) => (s.done ? "ok" : /^🔄/.test(s.state) || s.parts[0] + s.parts[1] > 0 ? "wip" : "no");
