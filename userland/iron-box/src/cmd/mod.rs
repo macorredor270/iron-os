@@ -2,6 +2,7 @@
 //! which also works on the Linux host, so tests run them on real files.
 
 pub mod archive;
+pub mod awk;
 pub mod files;
 pub mod live;
 pub mod regex;

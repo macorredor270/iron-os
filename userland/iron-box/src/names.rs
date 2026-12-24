@@ -52,6 +52,7 @@ macro_rules! tool_table {
             ("procesos","ps",live::ps,"lista procesos"), ("monitor","top",live::top,"procesos en vivo"),
             ("matartodos","killall",live::killall,"señal por nombre"), ("discos","df",live::df,"espacio de los discos"),
             ("sincronizar","sync",live::sync,"escribe lo pendiente"),
+            ("procesartexto","awk",awk::awk,"lenguaje para procesar texto"),
             ("ayuda","ayuda",system::ayuda,"esta lista"),
         }
     };
