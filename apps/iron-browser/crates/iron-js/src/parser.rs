@@ -1325,6 +1325,7 @@ impl Parser {
                 self.expect_punct(Punct::LBrace)?;
                 let mut body = Vec::new();
                 let context = self.enter_function(true);
+                let targets = core::mem::take(&mut self.targets);
                 while !self.eat_punct(Punct::RBrace) {
                     if self.peek().is_eof() {
                         return Err(self.error("unterminated static block"));
@@ -1332,6 +1333,7 @@ impl Parser {
                     body.push(self.parse_statement()?);
                 }
                 self.leave_function(context);
+                self.targets = targets;
                 members.push(class_initialiser(true, PropKey::Ident(String::new()), body));
                 continue;
             }

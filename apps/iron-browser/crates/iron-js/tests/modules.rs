@@ -353,6 +353,9 @@ fn a_function_compiled_on_its_first_call_sees_what_it_would_have() {
         "x: break y",
         "s: { continue s }",
         "switch (1) { case 1: continue }",
+        "for (;;) { (class { static { break } }) }",
+        "x: { (class { static { break x } }) }",
+        "for (;;) { (class { static { continue } }) }",
     ] {
         let source = alloc_source(bad, pad);
         assert!(
