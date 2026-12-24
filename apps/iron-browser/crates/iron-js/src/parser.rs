@@ -1119,9 +1119,9 @@ impl Parser {
             if let PropKey::Ident(n) = &key
                 && n.starts_with("@@#")
             {
-                let accessor = matches!(kind, MethodKind::Get | MethodKind::Set)
-                    .then(|| (kind.clone(), is_static));
-                if let Some(before) = private.insert(n.clone(), accessor.clone()) {
+                let accessor =
+                    matches!(kind, MethodKind::Get | MethodKind::Set).then_some((kind, is_static));
+                if let Some(before) = private.insert(n.clone(), accessor) {
                     let paired = matches!((&before, &accessor),
                         (Some((a, s)), Some((b, t))) if a != b && s == t);
                     if !paired {

@@ -130,7 +130,7 @@ impl Engine {
             return Ok(());
         };
         match self.heap().get_property(promise, "$state") {
-            Value::Number(state) if state == 2.0 => {
+            Value::Number(2.0) => {
                 let reason = self.heap().get_property(promise, "$value");
                 Err(JsError {
                     thrown: Some(reason.clone()),

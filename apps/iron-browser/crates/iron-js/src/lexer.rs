@@ -619,6 +619,7 @@ impl<'a> Lexer<'a> {
             }
             TokenKind::Punct(Punct::RParen) => self.paren_stack.pop().unwrap_or(false),
             TokenKind::Ident(_)
+            | TokenKind::Reserved(_)
             | TokenKind::Number(_)
             | TokenKind::BigInt(_)
             | TokenKind::Str(_)
