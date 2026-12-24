@@ -107,9 +107,9 @@ pub struct VfsLoader {
     fetches: iron_net::http::Batch<net::Sock>,
     /// The URL the client is partitioned for.
     top: String,
-    /// Console row for progress messages (interactive mode).
     /// The bits of the active tab in every request id.
     scope: u32,
+    /// Console row for progress messages (interactive mode).
     status_row: Option<usize>,
 }
 

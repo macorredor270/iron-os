@@ -874,7 +874,6 @@ fn plain_text_page(path: &str, data: &[u8]) -> String {
     )
 }
 
-/// `<meta http-equiv="refresh" content="N; url=…">` with a short delay.
 /// A favicon: any picture the decoders know, also a PNG inside an `.ico`.
 // shortcut: the bitmap kind of `.ico` keeps the letter; `iron-image` has no BMP.
 fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
@@ -900,6 +899,7 @@ fn decode_icon(data: &[u8]) -> Option<Rc<Image>> {
     Some(Rc::new(image))
 }
 
+/// `<meta http-equiv="refresh" content="N; url=…">` with a short delay.
 fn meta_refresh(dom: &Document) -> Option<String> {
     for id in dom.descendants(Document::ROOT) {
         let Some(e) = dom.element(id) else { continue };
@@ -928,12 +928,12 @@ fn meta_refresh(dom: &Document) -> Option<String> {
     None
 }
 
-/// At most this many external sheets per page, each and all together under
-/// these sizes; the last `CSS_CACHE` sheets are kept for back/reload.
 /// Request ids of a tab's own page and picture, above those of its scripts.
 const PAGE_ID: u32 = u32::MAX - 1;
 const ICON_ID: u32 = u32::MAX - 2;
 
+/// At most this many external sheets per page, each and all together under
+/// these sizes; the last `CSS_CACHE` sheets are kept for back/reload.
 const MAX_STYLESHEETS: usize = 64;
 const MAX_CSS_SHEET: usize = 4 << 20;
 const MAX_CSS_TOTAL: usize = 8 << 20;
