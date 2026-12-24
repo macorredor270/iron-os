@@ -677,6 +677,23 @@
       if (end != null) return end.call(iterator);
     },
   });
+  // What a function's `eval`s declare lives in an object of each function.
+  Object.defineProperty(global, '$iron_eval_vars', {
+    value: function (scope, all, names) {
+      names.forEach(function (name) {
+        if (!(name in scope) && all.every(function (vars) { return !(name in vars); }))
+          all[0][name] = undefined;
+      });
+      all.forEach(function (vars) {
+        Object.keys(vars).forEach(function (name) {
+          if (!(name in scope)) Object.defineProperty(scope, name, {
+            get: function () { return vars[name]; },
+            set: function (value) { vars[name] = value; },
+          });
+        });
+      });
+    },
+  });
   // Direct `eval`: `table` has a getter and a setter for each name around it.
   Object.defineProperty(global, '$iron_eval', {
     value: function (table, source) {
