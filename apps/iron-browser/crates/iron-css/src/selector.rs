@@ -34,6 +34,14 @@ impl AttributeSelector {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+
+    /// The value it asks for, when it asks for the whole of one.
+    pub(crate) fn exact(&self) -> Option<&str> {
+        match &self.test {
+            Some((b'=', value)) => Some(value),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
