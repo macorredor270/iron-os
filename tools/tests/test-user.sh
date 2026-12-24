@@ -25,7 +25,7 @@ expect() {
 FILES_INPUT='cat /etc/os-release\rcd /usr/share/iron\rpwd\rls -l /etc\rcat ../../../etc/hostname nada\recho hola rust ñ😀\rmkdir -p /tmp/h6/sub\rtouch /tmp/h6/uno.txt\rln -s uno.txt /tmp/h6/enlace\rstat /tmp/h6/enlace\rmv /tmp/h6/uno.txt /tmp/h6/sub\rls -l /tmp/h6/sub\rironbox ls /tmp/h6\rrm -r /tmp/h6\rls /tmp/h6\rrun true\rrun false\rrun uname -m\r'
 FILES_MARKERS=(
     "[OK] initramfs:"
-    "19 links"
+    "21 links"
     'PRETTY_NAME="IRON OS 0.1.0"'
     "iron /usr/share/iron ❯ pwd"
     "/usr/share/iron"
@@ -123,16 +123,6 @@ glibc_test() {
     mkdir -p "$dir/iso/boot/grub"
     if ! gcc "$@" -static -O2 -o "$dir/hello-glibc" "$ROOT/tests/linux/hello-glibc.c" 2>"$dir/gcc.log"; then
         echo "SKIP: $arch static glibc program (static glibc for $arch not available)"
-        return 0
-    fi
-    # x86-32 (Atom N270 reference CPU) has no AVX; skip AVX-using glibc there.
-    # x86-64 now enables AVX (CR4.OSXSAVE + XCR0) so an AVX-using host glibc
-    # can run single-threaded (YMM_H save/restore across switches is still a
-    # later block).
-    if [ "$arch" != "x86_64" ] && command -v objdump >/dev/null \
-        && objdump -d "$dir/hello-glibc" 2>/dev/null \
-            | grep -E '^[[:space:]]*[[:xdigit:]]+:[[:space:]]+([[:xdigit:]]{2}[[:space:]]+)+v[a-z0-9]+[[:space:]]' >/dev/null; then
-        echo "SKIP: $arch static glibc (host libc contains AVX instructions; IRON target has no AVX/XSAVE state support)"
         return 0
     fi
     cp "$kernel" "$dir/iso/boot/iron.elf"
