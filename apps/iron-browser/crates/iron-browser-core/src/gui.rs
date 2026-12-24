@@ -2142,4 +2142,33 @@ mod tests {
                 .is_some_and(Option::is_some)
         );
     }
+    #[test]
+    fn a_page_is_drawn_before_its_scripts_run() {
+        struct Eager;
+        impl Loader for Eager {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(b"<p id=a>before</p><script>document.getElementById('a').textContent='after'</script>".to_vec())
+            }
+            fn fetch(
+                &mut self,
+                _: &str,
+                _: Option<&crate::browser::Post>,
+            ) -> Result<Fetched, String> {
+                Err(String::from("offline"))
+            }
+            fn progressive(&self) -> bool {
+                true
+            }
+        }
+        let mut gui = Gui::new(400, 300, "/p.html", &mut Eager);
+        let text = |gui: &Gui| {
+            let dom = gui.browser.dom();
+            dom.text_content(iron_dom::Document::ROOT)
+        };
+        assert!(text(&gui).contains("before"));
+        gui.tick(&mut Eager);
+        assert!(text(&gui).contains("before"));
+        gui.tick(&mut Eager);
+        assert!(text(&gui).contains("after"));
+    }
 }
