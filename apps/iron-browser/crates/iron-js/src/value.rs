@@ -1540,16 +1540,9 @@ impl Heap {
             Object::Buffer { data, .. } if key == "byteLength" => {
                 (count(data.borrow().len()), FIXED)
             }
-            Object::Typed(view) => {
-                let elements = view.kind != crate::typed::Kind::View;
-                match key {
-                    "length" if elements => (count(view.len), FIXED),
-                    "byteLength" => (count(view.len * view.kind.size()), FIXED),
-                    "byteOffset" => (count(view.offset), FIXED),
-                    "buffer" => (Value::Object(view.buffer), FIXED),
-                    _ if elements => (view.get(array_index(key)?)?, Attr::data()),
-                    _ => return None,
-                }
+            // `length` and the like are getters of the prototypes.
+            Object::Typed(view) if view.kind != crate::typed::Kind::View => {
+                (view.get(array_index(key)?)?, Attr::data())
             }
             Object::Function { .. } | Object::Native { .. }
                 if Self::gone(key).is_some_and(|mark| {

@@ -963,13 +963,18 @@ fn install_binary(engine: &mut Engine) {
     heap.set_hidden_property(shared, "@@iterator", values);
     engine.define_getter(&Value::Object(shared), "@@toStringTag", typed::kind_name);
     let getters: [NativeFn; 4] = [
-        typed::field::<0>,
-        typed::field::<1>,
-        typed::field::<2>,
-        typed::field::<3>,
+        typed::field::<0, false>,
+        typed::field::<1, false>,
+        typed::field::<2, false>,
+        typed::field::<3, false>,
     ];
     for (name, getter) in typed::FIELDS.into_iter().zip(getters) {
         engine.define_getter(&Value::Object(shared), name, getter);
+    }
+    // Loops read `length` without calling its getter.
+    if let Some(getter @ Value::Object(id)) = engine.heap().getter(shared, "length") {
+        engine.typed_length = id;
+        engine.pin(getter);
     }
     let base = engine.heap_mut().alloc_native("TypedArray", abstract_class);
     constant(engine, base, "prototype", Value::Object(shared));
@@ -1010,6 +1015,14 @@ fn install_binary(engine: &mut Engine) {
     constructor_over(engine, "ArrayBuffer", typed::array_buffer, buffer, statics);
     let view = new_prototype(engine, object);
     tag(engine, view, "DataView");
+    let getters: [NativeFn; 3] = [
+        typed::field::<1, true>,
+        typed::field::<2, true>,
+        typed::field::<3, true>,
+    ];
+    for (name, getter) in typed::FIELDS.into_iter().skip(1).zip(getters) {
+        engine.define_getter(&Value::Object(view), name, getter);
+    }
     constructor_over(engine, "DataView", typed::data_view, view, &[]);
     for (kind, get, set) in typed::ACCESSORS {
         if let Some((.., suffix)) = typed::KINDS.iter().find(|known| known.0 == kind) {
