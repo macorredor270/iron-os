@@ -6,6 +6,31 @@ use super::*;
 // Positioned boxes
 // ---------------------------------------------------------------------------
 
+/// Moves the static positions in `waiting` along with the boxes under `lb` that
+/// were placed after they were taken (floats, inline blocks, aligned items).
+fn follow(lb: &LayoutBox, waiting: &mut [Pending]) {
+    let mut at: alloc::collections::BTreeMap<usize, (i32, i32)> = Default::default();
+    let wanted: alloc::collections::BTreeSet<usize> = waiting
+        .iter()
+        .filter_map(|p| p.from.map(|f| f.0.0))
+        .collect();
+    let mut todo = alloc::vec![lb];
+    while let Some(b) = todo.pop().filter(|_| at.len() < wanted.len()) {
+        if let Some(n) = b.node.filter(|n| wanted.contains(&n.0)) {
+            at.insert(n.0, (b.margin_box().x, b.margin_box().y));
+        }
+        todo.extend(&b.children);
+    }
+    for p in waiting {
+        if let Some((n, x, y)) = p.from
+            && let Some(&now) = at.get(&n.0)
+        {
+            p.at = p.at.map(|a| (a.0 + now.0 - x, a.1 + now.1 - y));
+            p.from = Some((n, now.0, now.1));
+        }
+    }
+}
+
 /// Lays out the out-of-flow boxes queued since `mark` against `lb` (its
 /// padding box), or against the viewport for the root. Fixed boxes wait
 /// for the root.
@@ -21,6 +46,8 @@ pub(super) fn place_out_of_flow(
         let at = mark.min(p.len());
         p.split_off(at)
     };
+    let mut taken = taken;
+    follow(lb, &mut taken);
     let mut keep = Vec::new();
     let mut todo: Vec<Pending> = Vec::new();
     for p in taken {
@@ -111,6 +138,7 @@ pub(super) fn place_inside_inline(
     if depth >= MAX_BLOCK_DEPTH {
         return;
     }
+    follow(lb, &mut mine);
     for p in mine {
         if ctx
             .styles

@@ -30,7 +30,9 @@ options:
   --ppm <out.ppm>    write the rendering as PPM (P6)
   --width <px>       viewport width (default 800)
   --height <px>      viewport height (default 600)
-  --no-chrome        render the page without the IRON bar";
+  --no-chrome        render the page without the IRON bar
+  --tape <dir>       with --screenshot: record the network answers in <dir>, or
+                     play them back when it exists, with a clock that repeats";
 
 fn fail(message: &str) -> ExitCode {
     eprintln!("iron-browser: {message}");
@@ -38,6 +40,7 @@ fn fail(message: &str) -> ExitCode {
 }
 
 mod net;
+mod tape;
 mod x11;
 
 /// Three quarters of the main thread's stack, which is where scripts run.
@@ -128,14 +131,24 @@ fn main() -> ExitCode {
         let (Some(address), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
             return fail("usage: iron-browser --screenshot <address> <out.png>");
         };
-        let mut loader = LinuxLoader::new(None);
+        let mut loader: Box<dyn Loader> = Box::new(LinuxLoader::new(None));
+        if let Some(at) = args.iter().position(|a| a == "--tape") {
+            let Some(dir) = args.get(at + 1) else {
+                return fail("--tape needs a folder");
+            };
+            loader = match tape::Tape::new(dir, LinuxLoader::new(None)) {
+                Ok(tape) => Box::new(tape),
+                Err(e) => return fail(&format!("{dir}: {e}")),
+            };
+        }
+        let loader = &mut *loader;
         let start = std::time::Instant::now();
         // Then, optionally, WIDTHxHEIGHT and letters pressed with Ctrl.
         let size = args.get(i + 3).and_then(|s| s.split_once('x'));
         let (w, h) = size.map_or((1024, 720), |(w, h)| {
             (w.parse().unwrap_or(1024), h.parse().unwrap_or(720))
         });
-        let mut gui = core::gui::Gui::new(w, h, &address_of(address), &mut loader);
+        let mut gui = core::gui::Gui::new(w, h, &address_of(address), loader);
         for key in args.iter().skip(i + 4).filter(|k| !k.starts_with('-')) {
             let command = key
                 .chars()
@@ -146,7 +159,7 @@ fn main() -> ExitCode {
                 Some(command) => core::gui::Event::Shortcut(command),
                 None => continue,
             };
-            gui.handle(event, &mut loader);
+            gui.handle(event, loader);
         }
         let frame = gui.frame();
         if let Err(e) = std::fs::write(out, frame.to_png()) {

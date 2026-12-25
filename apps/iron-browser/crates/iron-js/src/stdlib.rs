@@ -961,7 +961,10 @@ pub fn install_stdlib(engine: &mut Engine) {
             function,
             "prototype",
             Value::Object(kind.id()),
-            Attr::frozen(),
+            Attr {
+                configurable: false,
+                ..attr
+            },
         );
         heap.define(kind.id(), "constructor", Value::Object(function), attr);
     }
