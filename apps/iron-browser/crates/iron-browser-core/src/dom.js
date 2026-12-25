@@ -2851,6 +2851,9 @@
     }
     var go = dispatch(target, event, hosted);
     if (!go) { if (undo) undo(); return false; }
+    var aim = (tag === 'button' || type === 'button') && getAttr.call(element, 'popovertarget');
+    var popup = aim && element.ownerDocument.getElementById(aim);
+    if (popup) popup[({ show: 'show', hide: 'hide' }[getAttr.call(element, 'popovertargetaction')] || 'toggle') + 'Popover']();
     // A click of the user: the browser follows links and sends forms itself.
     var href = tag === 'a' || tag === 'area' ? getAttr.call(element, 'href') : null;
     if (hosted && href !== null && /^\s*(#|javascript:)/i.test(href)) { follows(href); return false; }
