@@ -1064,6 +1064,24 @@ impl Heap {
         self.array_mut(id)
     }
 
+    /// The entry of a list a host keeps its objects in, by number.
+    pub fn listed(&self, list: ObjId, index: usize) -> Option<&Value> {
+        match self.get(list) {
+            Some(Object::Array(entries)) => entries.get(index),
+            _ => None,
+        }
+    }
+
+    /// Writes an entry of such a list, which grows to hold it.
+    pub fn list_at(&mut self, list: ObjId, index: usize, value: Value) {
+        if let Some(entries) = self.array_mut(list) {
+            if index >= entries.len() {
+                entries.resize_with(index + 1, || Value::Undefined);
+            }
+            entries[index] = value;
+        }
+    }
+
     /// Turns the proxy `id` into the page's `document.all`.
     pub fn undefined_like(&mut self, id: ObjId) -> Value {
         if let Some(&Object::Proxy {
