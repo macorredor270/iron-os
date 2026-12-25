@@ -2078,6 +2078,18 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_asked_to_close_can_refuse() {
+        let source = "<body><dialog id='d'></dialog><p id='a'></p><script>\
+            var d=document.getElementById('d'),keep=true;d.addEventListener('cancel',function(e){if(keep)e.preventDefault()});\
+            d.showModal();d.requestClose('no');var one=d.open;keep=false;d.requestClose('yes');\
+            document.getElementById('a').textContent=[one,d.open,d.returnValue].join()</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        let a = element_with_id(&dom, "a");
+        assert_eq!(dom.text_content(a), "true,false,yes");
+    }
+
+    #[test]
     fn a_popover_opens_above_the_page_and_closes_by_itself() {
         let source = "<body><button id='b' popovertarget='p'>x</button><div id='p' popover>m</div>\
             <div id='q' popover>n</div><dialog id='d'>d</dialog><p id='a'></p><script>\

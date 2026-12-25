@@ -1,0 +1,42 @@
+<!doctype html><body><pre id="out"></pre><canvas id="c"></canvas><script>
+// Which standard interfaces and members are missing. Run:
+//   iron-browser --screenshot tools/api-inventory.html /tmp/x.png 800x600 --dump-dom
+// "Name" is a global; "Name.a,b" are members of its prototype; "name!a,b" of an object.
+var list = `window!structuredClone,queueMicrotask,requestIdleCallback,cancelIdleCallback,reportError,createImageBitmap,matchMedia,getSelection,isSecureContext,crossOriginIsolated,origin,caches,indexedDB,cookieStore,scheduler,trustedTypes,navigation,visualViewport,speechSynthesis
+navigator!clipboard,serviceWorker,share,sendBeacon,permissions,storage,locks,mediaDevices,mediaSession,userAgentData,hardwareConcurrency,language,languages,onLine,maxTouchPoints,vibrate,wakeLock,credentials,geolocation,connection,deviceMemory,webdriver
+AbortController AbortSignal.throwIfAborted AbortSignal!timeout,any,abort
+Array.at,flat,findLast,toSorted,toReversed,with,includes Array!fromAsync
+Object!hasOwn,groupBy,fromEntries Map!groupBy Set.union,intersection,difference,isSubsetOf
+Promise!withResolvers,any,allSettled,try String.replaceAll,isWellFormed,at Intl!Segmenter,DisplayNames,ListFormat,RelativeTimeFormat,PluralRules,DurationFormat
+Iterator WeakRef FinalizationRegistry Atomics SharedArrayBuffer WebAssembly
+IntersectionObserver ResizeObserver MutationObserver PerformanceObserver ReportingObserver
+CustomElementRegistry.define,get,whenDefined,upgrade,getName ShadowRoot.adoptedStyleSheets,getSelection,delegatesFocus
+ElementInternals.setFormValue,setValidity,states,role,ariaLabel CSSStyleSheet.replace,replaceSync CSS!supports,escape,registerProperty,highlights
+Document.startViewTransition,elementFromPoint,elementsFromPoint,hasFocus,execCommand,createRange,adoptNode,importNode,getAnimations,fonts,hidden,visibilityState,fullscreenElement,pictureInPictureElement,activeElement,scrollingElement,createTreeWalker,caretRangeFromPoint,requestStorageAccess,hasStorageAccess
+Element.animate,getAnimations,attachShadow,closest,matches,replaceChildren,toggleAttribute,scrollIntoView,scrollTo,scrollBy,requestFullscreen,setPointerCapture,releasePointerCapture,hasPointerCapture,getClientRects,checkVisibility,insertAdjacentElement,setHTMLUnsafe,getHTML,computedStyleMap,part,slot,ariaLabel,role
+HTMLElement.inert,popover,attachInternals,showPopover,togglePopover,focus,blur,click,offsetParent,isContentEditable,enterKeyHint,inputMode,autofocus,nonce,dataset,innerText,outerText
+HTMLInputElement.showPicker,setSelectionRange,setRangeText,select,stepUp,stepDown,valueAsNumber,valueAsDate,checkValidity,reportValidity,setCustomValidity,validity,files,labels,list
+HTMLFormElement.requestSubmit,reportValidity,elements HTMLDialogElement.showModal,show,close,requestClose,returnValue
+HTMLImageElement.decode,loading,srcset,currentSrc HTMLMediaElement.play,pause,canPlayType,buffered,requestVideoFrameCallback,textTracks,setSinkId HTMLVideoElement.requestPictureInPicture,getVideoPlaybackQuality
+HTMLTemplateElement.content HTMLSlotElement.assign,assignedNodes,assignedElements HTMLScriptElement!supports HTMLAnchorElement.relList,download,ping
+Event.composedPath PointerEvent.getCoalescedEvents InputEvent.inputType,getTargetRanges KeyboardEvent.isComposing,repeat CompositionEvent SubmitEvent.submitter FormDataEvent ToggleEvent PopStateEvent HashChangeEvent DragEvent ClipboardEvent TouchEvent WheelEvent FocusEvent.relatedTarget AnimationEvent TransitionEvent BeforeUnloadEvent ErrorEvent PromiseRejectionEvent SecurityPolicyViolationEvent
+History.pushState,replaceState,scrollRestoration FormData.entries,append,getAll URL!canParse,createObjectURL,parse URLSearchParams.size,sort URLPattern
+Request Response!json,redirect,error Response.body,blob,formData,bytes Headers.getSetCookie ReadableStream.pipeTo,pipeThrough,tee,values WritableStream TransformStream TextDecoderStream TextEncoderStream CompressionStream DecompressionStream Blob.stream,text,arrayBuffer,bytes File FileReader
+EventSource WebSocket XMLHttpRequest BroadcastChannel MessageChannel Worker SharedWorker Notification Performance.mark,measure,getEntriesByType,now,timeOrigin
+Range.getBoundingClientRect,createContextualFragment Selection.modify DOMParser XMLSerializer DOMRect DOMMatrix DOMPoint Path2D OffscreenCanvas ImageData FontFace Audio AudioContext MediaSource MediaRecorder RTCPeerConnection
+CanvasRenderingContext2D.roundRect,ellipse,filter,letterSpacing,getContextAttributes,reset Crypto.randomUUID,getRandomValues SubtleCrypto.digest,importKey,sign,encrypt,deriveBits Storage.getItem Screen.orientation`;
+var missing = [], total = 0;
+list.split(/\s+/).forEach(function (entry) {
+  var m = /^([A-Za-z0-9]+)(?:([.!])(.*))?$/.exec(entry), name = m[1], base;
+  if (!m[2]) { total++; if (!(name in window)) missing.push(name); return; }
+  base = name === 'window' ? window : window[name];
+  // Event fields may be set by the constructor, so ask an instance.
+  if (base && m[2] === '.') base = /Event$/.test(name) ? new base('x') : base.prototype;
+  m[3].split(',').forEach(function (member) {
+    total++;
+    if (!base || !(member in base)) missing.push(name + (m[2] === '.' ? '.prototype.' : '.') + member);
+  });
+});
+document.getElementById('out').textContent = 'checked ' + total + ', missing ' + missing.length + '\n| missing |\n|---|\n' +
+  missing.map(function (n) { return '| ' + n + ' |'; }).join('\n');
+</script></body>

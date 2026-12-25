@@ -1482,7 +1482,7 @@
     var popover = autos[autos.length - 1];
     if (popover) return popover.hidePopover();
     var modals = document.querySelectorAll('dialog:modal'), dialog = modals[modals.length - 1];
-    if (dialog && dispatch(dialog, new Event('cancel', { cancelable: true }), true)) dialog.close();
+    if (dialog) dialog.requestClose();
   }
   function fireToggle(element, open) {
     var states = { oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed' };
@@ -1704,6 +1704,9 @@
       if (this.open) throw domError('InvalidStateError', 'the dialog is already open');
       this.open = true;
       this.setAttribute('iron-modal', '');
+    },
+    requestClose: function requestClose(value) {
+      if (this.open && dispatch(this, new Event('cancel', { cancelable: true }), true)) this.close(value);
     },
     close: function close(value) {
       this.removeAttribute('iron-modal');
