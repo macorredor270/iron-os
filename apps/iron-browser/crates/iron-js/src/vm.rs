@@ -2378,15 +2378,13 @@ impl Engine {
                         .set_hidden_property(prototype, "$private", Value::Object(kept));
                 }
             }
+            Op::InitPrivate => {
+                let (_, home) = home_env(&frame.env)?;
+                self.give_private(home, &frame.top())?;
+            }
             Op::InitFields => {
                 let this = frame.pop();
                 let (_, home) = home_env(&frame.env)?;
-                if let Some(Slot::Data(Value::Object(kept))) = self.heap.own(home, "$private")
-                    && let Value::Object(this) = this
-                    && !self.heap.copy_private(kept, this)
-                {
-                    return Err(type_error("private methods are already there"));
-                }
                 let fields = self.heap.get_property(home, "$fields");
                 let result = self.call_value(fields, this, Vec::new())?;
                 frame.push(result);
@@ -2910,6 +2908,18 @@ impl Engine {
                 None => Ok(Value::Undefined),
             },
         }
+    }
+
+    /// The private methods of the class whose prototype is `home`, to `this`.
+    #[inline(never)]
+    fn give_private(&mut self, home: ObjId, this: &Value) -> Result<(), Unwind> {
+        if let Some(Slot::Data(Value::Object(kept))) = self.heap.own(home, "$private")
+            && let &Value::Object(this) = this
+            && !self.heap.copy_private(kept, this)
+        {
+            return Err(type_error("private methods are already there"));
+        }
+        Ok(())
     }
 
     /// The proxy a prototype chain ends in, which answers for the rest.

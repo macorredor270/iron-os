@@ -132,6 +132,8 @@ pub enum Op {
     /// `[this] -> [result]`: run the field initialisers of the constructor's
     /// class.
     InitFields,
+    /// Give the object on top the private methods of the class being built.
+    InitPrivate,
     /// `[class, parent?] -> [class]`: link a class to its parent, if it has
     /// one, and to its prototype.
     DefineClass(bool),

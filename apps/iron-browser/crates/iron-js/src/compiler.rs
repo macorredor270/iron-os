@@ -131,6 +131,8 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// The class being compiled has fields, which its constructor creates.
     has_fields: bool,
+    /// Whether the class being compiled has private methods or accessors.
+    has_private: bool,
     /// Where the source calls `eval`.
     evals: Vec<usize>,
     /// Where the stack was at the start.
@@ -185,6 +187,7 @@ impl Compiler {
             binds_arguments: false,
             let_slots: Vec::new(),
             has_fields: false,
+            has_private: false,
             evals: Vec::new(),
             stack: crate::stack_floor(crate::MAX_NEST_BYTES),
             super_call: false,
@@ -2884,6 +2887,9 @@ impl Compiler {
     /// Run the class's field initialisers on `this`.
     fn create_fields(&mut self) -> Result<(), JsError> {
         self.expression(&Expr::This)?;
+        if self.has_private {
+            self.chunk.push(Op::InitPrivate);
+        }
         self.chunk.push(Op::InitFields);
         self.chunk.push(Op::Pop);
         Ok(())
@@ -3022,6 +3028,7 @@ impl Compiler {
             }
         }
 
+        let outer_private = core::mem::replace(&mut self.has_private, private_methods);
         let outer_fields =
             core::mem::replace(&mut self.has_fields, is_derived && !fields.is_empty());
         self.fields_first = !is_derived && !fields.is_empty();
@@ -3035,6 +3042,7 @@ impl Compiler {
         let index = self.chunk.function(proto);
         self.chunk.push(Op::MakeClosure(index));
         self.has_fields = outer_fields;
+        self.has_private = outer_private;
 
         if let Some(parent) = &class.super_class {
             self.expression(parent)?;
