@@ -15,7 +15,7 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::JsError;
@@ -448,6 +448,8 @@ pub struct Hit {
 #[derive(Clone, Debug, Default)]
 pub struct Site {
     pub(crate) hit: Cell<Hit>,
+    /// The shape a read found before that, for an instruction two shapes pass.
+    other: OnceCell<Box<Cell<Hit>>>,
     added: RefCell<Option<Box<Added>>>,
 }
 
@@ -1420,7 +1422,7 @@ impl Heap {
     }
 
     /// [`Heap::fast_get`] for a key written in the source.
-    pub(crate) fn field(&mut self, id: ObjId, key: &Text, site: &Cell<Hit>) -> Option<Value> {
+    pub(crate) fn field(&mut self, id: ObjId, key: &Text, site: &Site) -> Option<Value> {
         let (id, fields) = match self.get(id)? {
             Object::Typed(view) => {
                 if let Some(value) = self.typed_field(id, view, key) {
@@ -1438,10 +1440,22 @@ impl Heap {
             }
             _ => (id, self.fields(id)),
         };
-        if let Some(value) = fields.and_then(|fields| self.follow(fields, &site.get())) {
+        let last = site.hit.get();
+        if let Some(fields) = fields
+            && let Some(value) = self
+                .follow(fields, &last)
+                .or_else(|| self.follow(fields, &site.other.get()?.get()))
+        {
             return Some(value.clone());
         }
-        match self.lookup(id, key, Some(site))? {
+        let found = self.lookup(id, key, Some(&site.hit))?;
+        if site.hit.get() != last {
+            // A site that never learnt anything has no first shape to keep.
+            if last != Hit::default() {
+                site.other.get_or_init(Default::default).set(last);
+            }
+        }
+        match found {
             Slot::Data(value) => Some(value),
             // A getter is for the caller to run.
             Slot::Accessor(_) => None,

@@ -1854,7 +1854,7 @@ impl Engine {
                             chunk.constants.get(index as usize),
                             chunk.hits.get(index as usize),
                         )
-                        && let Some(value) = self.heap.field(id, name, &site.hit)
+                        && let Some(value) = self.heap.field(id, name, site)
                     {
                         // `name_callee` finds the name if this cannot be called.
                         self.last_prop = None;
