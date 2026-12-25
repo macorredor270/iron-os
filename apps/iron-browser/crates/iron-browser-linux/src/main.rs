@@ -271,7 +271,7 @@ fn main() -> ExitCode {
                 eprintln!("log: {log}");
             }
         }
-        print!("{}", browser.page.plain());
+        print!("{}", browser.page().plain());
         return ExitCode::SUCCESS;
     }
     let Some(path) = input else {
