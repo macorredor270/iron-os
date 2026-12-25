@@ -542,3 +542,46 @@ fn proxies_forward_no_private_member() {
         if (!threw) throw new Error('forwarded');";
     Engine::new(Limits::default()).eval(source).unwrap();
 }
+
+#[test]
+fn using_in_loop_heads() {
+    let source = "const log = [];
+        const r = n => ({ name: n, [Symbol.dispose]() { log.push('-' + n) } });
+        for (using x of [r('a'), r('b')]) log.push(x.name);
+        for (using y = r('c'), i = { n: 0, [Symbol.dispose]() {} }; i.n < 2; i.n++) log.push(i.n);
+        { using f = Object.assign(() => {}, { [Symbol.dispose]() {} }); log.push(f.name); }
+        for (const using of ['u']) log.push(using);
+        if (log.join() !== 'a,-a,b,-b,0,1,-c,,u') throw new Error(log.join());";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
+
+#[test]
+fn proxies_keep_no_ordinary_property() {
+    // A property kept on the proxy itself would be read ahead of the target's.
+    let source = "const t = {}, p = new Proxy(t, {}), child = Object.create(p);
+        p.a = 1; Reflect.set({}, 'b', 1, p); Object.defineProperty(p, 'c', { value: 1, writable: true, configurable: true });
+        p[0] = 1; child.d = 1; p.__proto__ = null;
+        t.a = t.b = t.c = t[0] = 2;
+        if ([p.a, p.b, p.c, p[0], p.d].join() !== '2,2,2,2,') throw new Error([p.a, p.b, p.c, p[0], p.d].join());
+        class W { #x; set y(v) {} get #g() { return 0 } set #s(v) {} static read(o) { return o.#s } }
+        let threw = false;
+        try { W.read(new W()) } catch (e) { threw = e instanceof TypeError }
+        if (!threw) throw new Error('read a private setter');";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
+
+#[test]
+fn yield_around_generators() {
+    Engine::new(Limits::default())
+        .eval("function* g() { (function yield() {}); } g().next();")
+        .unwrap();
+    for source in [
+        "function* g() { yield\n* 1 }",
+        "function* g() { ({ *m(x = yield) {} }) }",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+}

@@ -783,30 +783,43 @@ impl Parser {
         .then_some(is_async)
     }
 
-    /// `using x = value` and the rest of its block, as a `try` that releases
-    /// what was taken through a helper of the prelude.
-    fn parse_using(&mut self, is_async: bool) -> Result<Vec<Stmt>, JsError> {
+    /// `using x = value, …`: each binding, followed by one that hands it to
+    /// the helper of the prelude which will release it.
+    fn parse_using_decls(&mut self, is_async: bool) -> Result<Vec<Declarator>, JsError> {
         if is_async {
             self.bump();
             self.saw_await = true;
         }
         self.bump();
-        // One name per block: nested blocks shadow it.
-        let held = "@@held";
         let mut decls = Vec::new();
         loop {
-            let pattern = self.parse_binding_target()?;
+            let name = self.using_name()?;
             self.expect_punct(Punct::Assign)?;
-            let value = self.parse_assignment()?;
+            let value = self.parse_assignment_no_in()?;
             decls.push(Declarator {
-                pattern,
-                init: Some(call_on(held, "use", vec![value])),
+                pattern: Pattern::Ident(name.clone()),
+                init: Some(value),
             });
+            decls.push(used(&name));
             if !self.eat_punct(Punct::Comma) {
-                break;
+                return Ok(decls);
             }
         }
-        self.eat_punct(Punct::Semicolon);
+    }
+
+    /// `using` binds plain names only, and not `let`.
+    fn using_name(&mut self) -> Result<String, JsError> {
+        match self.parse_binding_target()? {
+            Pattern::Ident(name) if name != "let" => Ok(name),
+            _ => Err(self.error("`using` needs a name")),
+        }
+    }
+
+    /// `using x = value` and the rest of its block, as a `try` that releases
+    /// what was taken.
+    fn parse_using(&mut self, is_async: bool) -> Result<Vec<Stmt>, JsError> {
+        let decls = self.parse_using_decls(is_async)?;
+        self.expect_semicolon()?;
         let mut block = vec![Stmt::Var(VarDecl {
             kind: VarKind::Const,
             decls,
@@ -818,28 +831,21 @@ impl Parser {
             }
             block.push(self.parse_statement()?);
         }
-        let done = call_on(held, "done", Vec::new());
-        Ok(vec![
-            Stmt::Var(VarDecl {
-                kind: VarKind::Const,
-                decls: vec![Declarator {
-                    pattern: Pattern::Ident(String::from(held)),
-                    init: Some(call("@@using", vec![Expr::Bool(is_async)])),
-                }],
-            }),
-            Stmt::Try {
-                block,
-                handler: Some(CatchHandler {
-                    param: Some(Pattern::Ident(String::from("@@failure"))),
-                    body: vec![Stmt::Expr(call_on(held, "fail", vec![ident("@@failure")]))],
-                }),
-                finalizer: Some(vec![Stmt::Expr(if is_async {
-                    Expr::Await(Box::new(done))
-                } else {
-                    done
-                })]),
-            },
-        ])
+        Ok(releasing(is_async, block))
+    }
+
+    /// `using x of` or `await using x of` as the head of a loop. `using of`
+    /// alone is the name `using`.
+    fn at_using_of(&self) -> Option<bool> {
+        let is_async = self.at_kw(Keyword::Await);
+        let at = usize::from(is_async);
+        let word = |offset: usize, text: &str| matches!(&self.at(offset).kind, TokenKind::Ident(w) if w == text);
+        (word(at, "using")
+            && matches!(self.at(at + 1).kind, TokenKind::Ident(_))
+            && !self.at(at + 1).nl_before
+            && word(at + 2, "of")
+            && (is_async || !word(at + 1, "of")))
+        .then_some(is_async)
     }
 
     fn parse_var_statement(&mut self, kind: VarKind) -> Result<Stmt, JsError> {
@@ -1160,6 +1166,67 @@ impl Parser {
                 body: Box::new(body),
                 closures: self.functions > before,
             });
+        }
+
+        if let Some(is_async) = self.at_using_of() {
+            if is_async {
+                self.bump();
+                self.saw_await = true;
+            }
+            self.bump();
+            let name = self.using_name()?;
+            self.bump();
+            let right = self.parse_assignment()?;
+            self.expect_punct(Punct::RParen)?;
+            let body = self.parse_loop_body()?;
+            let held = Stmt::Var(VarDecl {
+                kind: VarKind::Const,
+                decls: vec![used(&name)],
+            });
+            return Ok(Stmt::ForInOf {
+                left: Box::new(ForInit::Var(VarDecl {
+                    kind: VarKind::Const,
+                    decls: vec![Declarator {
+                        pattern: Pattern::Ident(name),
+                        init: None,
+                    }],
+                })),
+                right: Box::new(right),
+                of: true,
+                body: Box::new(Stmt::Block(releasing(is_async, vec![held, body]))),
+                closures: self.functions > before,
+            });
+        }
+        if let Some(is_async) = self.at_using() {
+            let decls = self.parse_using_decls(is_async)?;
+            self.expect_punct(Punct::Semicolon)?;
+            let test = if self.at_punct(Punct::Semicolon) {
+                None
+            } else {
+                Some(Box::new(self.parse_expression()?))
+            };
+            self.expect_punct(Punct::Semicolon)?;
+            let update = if self.at_punct(Punct::RParen) {
+                None
+            } else {
+                Some(Box::new(self.parse_expression()?))
+            };
+            self.expect_punct(Punct::RParen)?;
+            let body = Box::new(self.parse_loop_body()?);
+            // shortcut: `continue label` cannot name this loop, which is
+            // wrapped in the block that releases.
+            let held = Stmt::Var(VarDecl {
+                kind: VarKind::Const,
+                decls,
+            });
+            let looped = Stmt::For {
+                init: None,
+                test,
+                update,
+                body,
+                closures: self.functions > before,
+            };
+            return Ok(Stmt::Block(releasing(is_async, vec![held, looped])));
         }
 
         let declaration_kind = match self.current_kind() {
@@ -1717,6 +1784,10 @@ impl Parser {
         let name = if let TokenKind::Ident(n) = self.current_kind() {
             self.bump();
             Some(n)
+        } else if !is_generator && !self.strict && self.at_kw(Keyword::Yield) {
+            // A plain function expression names itself, outside any generator.
+            self.bump();
+            Some(String::from("yield"))
         } else {
             None
         };
@@ -2616,6 +2687,9 @@ impl Parser {
                     return Err(self.error("`yield` is reserved here"));
                 }
                 self.bump();
+                if self.at_punct(Punct::Star) && self.peek().nl_before {
+                    return Err(self.error("`*` cannot start a line after `yield`"));
+                }
                 if self.eat_punct(Punct::Star) {
                     return Ok(Expr::YieldStar(Box::new(self.parse_assignment()?)));
                 }
@@ -3023,6 +3097,50 @@ fn call_on(object: &str, method: &str, args: Vec<Expr>) -> Expr {
     }
 }
 
+/// The stack a block with `using` declarations releases at its end.
+fn holder(is_async: bool) -> Stmt {
+    Stmt::Var(VarDecl {
+        kind: VarKind::Const,
+        decls: vec![Declarator {
+            pattern: Pattern::Ident(String::from("@@held")),
+            init: Some(call("@@using", vec![Expr::Bool(is_async)])),
+        }],
+    })
+}
+
+/// Hands the binding `name` to that stack.
+fn used(name: &str) -> Declarator {
+    Declarator {
+        pattern: Pattern::Ident(alloc::format!("@@used:{name}")),
+        init: Some(call_on("@@held", "use", vec![ident(name)])),
+    }
+}
+
+fn done(is_async: bool) -> Expr {
+    let done = call_on("@@held", "done", Vec::new());
+    if is_async {
+        Expr::Await(Box::new(done))
+    } else {
+        done
+    }
+}
+
+/// `block`, releasing afterwards what it has taken, however it ends.
+fn releasing(is_async: bool, block: Vec<Stmt>) -> Vec<Stmt> {
+    let failure = ident("@@failure");
+    vec![
+        holder(is_async),
+        Stmt::Try {
+            block,
+            handler: Some(CatchHandler {
+                param: Some(Pattern::Ident(String::from("@@failure"))),
+                body: vec![Stmt::Expr(call_on("@@held", "fail", vec![failure]))],
+            }),
+            finalizer: Some(vec![Stmt::Expr(done(is_async))]),
+        },
+    ]
+}
+
 pub(crate) fn property(object: Expr, name: &str) -> Expr {
     Expr::Member {
         object: Box::new(object),
@@ -3045,6 +3163,7 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
     parser.classify();
     let mut links = Links::default();
     let mut body = Vec::new();
+    let mut releases = None;
     while !parser.peek().is_eof() {
         let next = &parser.at(1).kind;
         match parser.current_kind() {
@@ -3054,8 +3173,26 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
                 parser.parse_import(&mut links)?;
             }
             TokenKind::Keyword(Keyword::Export) => parser.parse_export(&mut links, &mut body)?,
-            _ => body.push(parser.parse_statement()?),
+            _ => match parser.at_using() {
+                // shortcut: nothing is released when the module throws.
+                Some(is_async) => {
+                    let decls = parser.parse_using_decls(is_async)?;
+                    parser.expect_semicolon()?;
+                    // Where the stack goes, and whether any needs awaiting.
+                    let (at, awaited) = releases.unwrap_or((body.len(), false));
+                    releases = Some((at, awaited || is_async));
+                    body.push(Stmt::Var(VarDecl {
+                        kind: VarKind::Const,
+                        decls,
+                    }));
+                }
+                None => body.push(parser.parse_statement()?),
+            },
         }
+    }
+    if let Some((at, is_async)) = releases {
+        body.insert(at, holder(is_async));
+        body.push(Stmt::Expr(done(is_async)));
     }
     // At a module's top level a function is a lexical declaration.
     let mut seen = BTreeMap::new();
