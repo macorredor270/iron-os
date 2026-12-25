@@ -1677,3 +1677,32 @@ fn a_generated_flex_box_centres_its_words() {
     );
     assert!((text.x - (200 - text.w) / 2).abs() <= 1, "{text:?}");
 }
+
+#[test]
+fn a_grid_track_is_not_widened_by_a_box_that_scrolls_or_may_shrink() {
+    let wide =
+        "<pre style='margin:0;overflow:auto'><div style='width:900px;height:9px'></div></pre>";
+    let cases = [
+        "<PRE>",
+        "<div style='overflow:hidden'><PRE></div>",
+        "<div style='min-width:0'><PRE></div>",
+        "<div style='display:flex'><PRE></div>",
+        "<div style='display:flex'><div style='min-width:0'><PRE></div></div>",
+        "<div style='display:flex'><div style='overflow:hidden'><PRE></div></div>",
+        "<div style='display:grid'><PRE></div>",
+        "<div style='min-width:0;display:flex'><PRE></div>",
+    ];
+    let mut bad = Vec::new();
+    for case in cases {
+        let html = alloc::format!(
+            "<style>body{{margin:0}}</style><div style='display:grid'><div id=a>x</div>{}</div>",
+            case.replace("<PRE>", wide)
+        );
+        let l = run_sans(&html, 400);
+        let got = body(&l).children[0].children[0].margin_box().w;
+        if got != 400 {
+            bad.push(alloc::format!("{got} {case}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
