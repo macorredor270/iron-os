@@ -4700,7 +4700,8 @@ impl Engine {
             ));
         }
         let custom = self.get_property(right, "@@hasInstance")?;
-        if custom.is_nullish() {
+        // shortcut: `Function.prototype` is not callable here, though the standard's is.
+        if custom.is_nullish() || *right == Value::Object(Proto::Function.id()) {
             if right.typeof_str(&self.heap) != "function" {
                 return Err(self.not_callable(right, "a function"));
             }
@@ -4735,9 +4736,13 @@ impl Engine {
         if !self.is_object(left) {
             return Ok(false);
         }
-        let Value::Object(target) = self.get_property(class, "prototype")? else {
+        let prototype = self.get_property(class, "prototype")?;
+        let Value::Object(target) = prototype else {
             return Err(type_error("the class has no valid prototype"));
         };
+        if !self.is_object(&prototype) {
+            return Err(type_error("the class has no valid prototype"));
+        }
         let mut current = self.prototype_of(object)?;
         for _ in 0..1000 {
             match current {
@@ -5046,6 +5051,7 @@ fn install_core(engine: &mut Engine) {
         .heap
         .define(Proto::Function.id(), "@@hasInstance", value, attr);
     engine.has_instance_id = method;
+    crate::stdlib::constant(engine, method, "length", Value::Number(1.0));
     // %ThrowTypeError%: one frozen function, here and on strict `arguments`.
     let id = engine.heap.alloc_native("", restricted);
     crate::stdlib::constant(engine, id, "length", Value::Number(0.0));
