@@ -1889,10 +1889,12 @@ impl Engine {
                     if let Some(next) = self.call_simple(frame, count, false)? {
                         return Ok(Exit::Call(next));
                     }
-                    let args = self.arguments_from(frame, count);
-                    let callee = frame.pop();
-                    if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
-                        return Ok(call);
+                    if !self.call_native(frame, count, false)? {
+                        let args = self.arguments_from(frame, count);
+                        let callee = frame.pop();
+                        if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
+                            return Ok(call);
+                        }
                     }
                 }
                 Op::CallMethod(count) => {
@@ -1910,6 +1912,38 @@ impl Engine {
         }
     }
 
+    /// The call on top of `frame`, if it is to a native without state of its
+    /// own: it reads its arguments where they are, on the operand stack.
+    fn call_native(&mut self, frame: &mut Frame, count: u8, method: bool) -> Result<bool, Unwind> {
+        let Some(at) = frame.stack.len().checked_sub(usize::from(count) + 1) else {
+            return Ok(false);
+        };
+        let Value::Object(id) = frame.stack[at] else {
+            return Ok(false);
+        };
+        let Some(Object::Native {
+            function, props, ..
+        }) = self.heap.get(id)
+        else {
+            return Ok(false);
+        };
+        // Bound functions, `call`, `apply` and natives that receive
+        // themselves are `begin`'s.
+        if id == self.call_id || id == self.apply_id || props.props.iter().next().is_some() {
+            return Ok(false);
+        }
+        let function = *function;
+        let from = at - usize::from(method);
+        let this = match frame.stack.get(from) {
+            Some(this) if method => this.clone(),
+            _ => Value::Undefined,
+        };
+        let result = self.native(function, this, &frame.stack[at + 1..], None)?;
+        frame.stack.truncate(from);
+        frame.push(result);
+        Ok(true)
+    }
+
     /// `CallMethod`, out of the dispatch loop: its error path weighs on it.
     #[inline(never)]
     fn call_method(
@@ -1923,6 +1957,9 @@ impl Engine {
         }
         if let Some(next) = self.call_simple(frame, count, true)? {
             return Ok(Some(Exit::Call(next)));
+        }
+        if self.call_native(frame, count, true)? {
+            return Ok(None);
         }
         let mut count = count;
         if let Some(left) = self.forwarded(frame, count)? {
