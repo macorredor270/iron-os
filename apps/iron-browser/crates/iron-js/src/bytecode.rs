@@ -62,8 +62,9 @@ pub enum Op {
     /// Drops that answer from under the value, or throws if it was no.
     CheckResolved(u32),
     DefineGlobal(u32),
-    /// A script-level `var`: exists as `undefined` until it gets a value.
-    DeclareGlobal(u32),
+    /// A script-level `var`: exists as `undefined` until it gets a value;
+    /// one from `eval` can be deleted.
+    DeclareGlobal(u32, bool),
 
     // ---- functions and objects
     /// Build a closure from a function prototype constant, capturing the

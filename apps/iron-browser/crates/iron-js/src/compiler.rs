@@ -300,7 +300,9 @@ impl Compiler {
             for (_, name) in declared.drain(..) {
                 if !outer_vars {
                     let index = compiler.chunk.string(&name);
-                    compiler.chunk.push(Op::DeclareGlobal(index));
+                    compiler
+                        .chunk
+                        .push(Op::DeclareGlobal(index, eval_vars.is_some()));
                 }
             }
         }
@@ -737,6 +739,32 @@ impl Compiler {
         for end in ends {
             self.chunk.patch_jump(end);
         }
+    }
+
+    /// `delete name`: a binding stays, a property of a `with` object or of the
+    /// global one goes if it may.
+    fn delete_name(&mut self, name: &str) {
+        self.through_withs(
+            name,
+            |this, with, key| {
+                this.load_with(with);
+                this.chunk.push(Op::Const(key));
+                this.chunk.push(Op::Delete(false));
+            },
+            |this| {
+                if this.imports.contains_key(name)
+                    || !matches!(this.resolve(name), Resolved::Global)
+                {
+                    this.chunk.push(Op::False);
+                    return;
+                }
+                let global = this.chunk.string("globalThis");
+                let key = this.chunk.string(name);
+                this.chunk.push(Op::GetGlobalOrUndefined(global));
+                this.chunk.push(Op::Const(key));
+                this.chunk.push(Op::Delete(false));
+            },
+        );
     }
 
     fn load_with(&mut self, with: &With) {
@@ -2563,6 +2591,7 @@ impl Compiler {
                         arg: inner.clone(),
                     })))?;
                 }
+                Expr::Ident(name) => self.delete_name(name),
                 other => {
                     self.expression(other)?;
                     self.chunk.push(Op::Pop);

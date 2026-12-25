@@ -2147,14 +2147,18 @@ impl Engine {
                     .entry(String::from(&*text(chunk, index)?))
                     .or_insert(Value::Tdz);
             }
-            Op::DeclareGlobal(index) => {
+            Op::DeclareGlobal(index, from_eval) => {
                 let name = text(chunk, index)?;
                 let global = self.global_object;
                 if !self.lexicals.contains_key(&*name)
                     && self.heap.attributes(global, &name).is_none()
                 {
-                    self.heap
-                        .define(global, &name, Value::Undefined, Attr::data());
+                    // A `var` of a script cannot be deleted.
+                    let attr = Attr {
+                        configurable: from_eval,
+                        ..Attr::data()
+                    };
+                    self.heap.define(global, &name, Value::Undefined, attr);
                 }
             }
             Op::LoopEnter(index) => {

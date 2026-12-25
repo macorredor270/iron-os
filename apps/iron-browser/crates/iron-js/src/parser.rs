@@ -2458,6 +2458,9 @@ impl Parser {
         if let Some(op) = op {
             self.bump();
             let arg = self.parse_unary()?;
+            if op == UnaryOp::Delete && self.strict && matches!(arg, Expr::Ident(_)) {
+                return Err(self.error("strict code cannot delete a name"));
+            }
             if op == UnaryOp::Delete
                 && matches!(&arg, Expr::Member { property: MemberProperty::Named(n), .. }
                     if n.starts_with("@@#"))
