@@ -704,8 +704,8 @@ pub enum Part {
 /// Where an iteration is.
 #[derive(Debug)]
 pub enum IterState {
-    /// An array, read as it goes, and the next index.
-    Array(ObjId, usize),
+    /// An array, read as it goes, the next index and what to hand out.
+    Array(ObjId, usize, Part),
     /// A `Map` or `Set`, and the place to go on from.
     Entries(ObjId, u64, Part),
     Items(alloc::vec::IntoIter<Value>),
@@ -1214,7 +1214,7 @@ impl Heap {
                     }
                     Some(Object::Typed(view)) => work.extend([view.buffer, view.proto]),
                     Some(Object::Iterator(state)) => match state {
-                        IterState::Array(id, _)
+                        IterState::Array(id, ..)
                         | IterState::Entries(id, ..)
                         | IterState::Generator(id) => work.push(*id),
                         IterState::Items(items) => {

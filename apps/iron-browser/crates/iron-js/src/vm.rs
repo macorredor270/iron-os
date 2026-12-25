@@ -4104,7 +4104,7 @@ impl Engine {
             && matches!(self.heap.get(*id), Some(Object::Array(_)))
             && self.is_plain_list(*id)
         {
-            let state = IterState::Array(*id, 0);
+            let state = IterState::Array(*id, 0, Part::Values);
             return Ok(self.heap.alloc(Object::Iterator(state)));
         }
         let iterator = match source {
@@ -4156,24 +4156,37 @@ impl Engine {
         let next = match state {
             IterState::Done => return Ok(None),
             IterState::Items(items) => items.next(),
-            IterState::Array(array, index) => {
-                let (array, position) = (*array, *index);
+            IterState::Array(array, index, part) => {
+                let (array, position, part) = (*array, *index, *part);
                 *index += 1;
-                match self.heap.get(array) {
+                let found = match self.heap.get(array) {
                     Some(Object::Array(elements)) => elements.get(position).map(Value::filled),
-                    Some(Object::Typed(view)) => view.get(position),
+                    Some(Object::Typed(view)) if view.kind != crate::typed::Kind::View => {
+                        // A view its buffer no longer holds throws.
+                        let source = Value::Object(array);
+                        crate::typed::attached_view(self, &source)?.get(position)
+                    }
                     // A proxy or an array-like goes through its properties.
                     Some(_) => {
                         let source = Value::Object(array);
-                        if position < crate::array::length_of(self, &source)? {
+                        if position >= crate::array::length_of(self, &source)? {
+                            None
+                        } else if part == Part::Keys {
+                            // The key alone runs no getter.
+                            Some(Value::Undefined)
+                        } else {
                             let key = alloc::format!("{position}");
                             Some(self.get_property(&source, &key)?)
-                        } else {
-                            None
                         }
                     }
                     None => None,
-                }
+                };
+                let at = Value::Number(position as f64);
+                found.map(|value| match part {
+                    Part::Values => value,
+                    Part::Keys => at,
+                    Part::Pairs => Value::Object(self.heap.alloc_array(vec![at, value])),
+                })
             }
             IterState::Entries(collection, place, part) => {
                 let (collection, start, part) = (*collection, *place, *part);
@@ -4287,7 +4300,12 @@ impl Engine {
     /// Every value of an iterable.
     pub(crate) fn iterate(&mut self, source: &Value) -> Result<Vec<Value>, Unwind> {
         let iterator = self.make_iter(source)?;
-        if let Some(Object::Iterator(IterState::Array(array, 0))) = self.heap.get(iterator)
+        if let Some(Object::Iterator(IterState::Array(array, 0, Part::Values))) =
+            self.heap.get(iterator)
+            // A view out of bounds is left to the steps, which throw.
+            && !matches!(self.heap.get(*array), Some(Object::Typed(view))
+                if crate::typed::attached_view(self, &Value::Object(*array)).is_err()
+                    && view.kind != crate::typed::Kind::View)
             && let Some(elements) = self.heap.array_elements(*array)
         {
             return Ok(elements);
