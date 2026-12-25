@@ -1937,7 +1937,7 @@ impl Heap {
         }
     }
 
-    fn own(&self, id: ObjId, key: &str) -> Option<Slot> {
+    pub(crate) fn own(&self, id: ObjId, key: &str) -> Option<Slot> {
         if let Some(fields) = self.fields(id)
             && let Some((_, value, _)) = fields.props.get(key)
         {
@@ -2029,6 +2029,64 @@ impl Heap {
 
     pub fn setter(&self, id: ObjId, key: &str) -> Option<Value> {
         self.fields(id)?.setter(key)
+    }
+
+    fn private_names(&self, id: ObjId) -> Vec<Rc<str>> {
+        let Some(fields) = self.fields(id) else {
+            return Vec::new();
+        };
+        fields
+            .props
+            .iter()
+            .filter(|(name, ..)| name.starts_with("@@#"))
+            .map(|(name, ..)| name.clone())
+            .collect()
+    }
+
+    /// Gives `to` the private members of `from`; false if it has one already.
+    pub(crate) fn copy_private(&mut self, from: ObjId, to: ObjId) -> bool {
+        for key in self.private_names(from) {
+            let (Some(slot), Some(attr)) = (self.own(from, &key), self.attributes(from, &key))
+            else {
+                continue;
+            };
+            // The same function again is this class a second time on one object;
+            // another one is a subclass with a member of the same name.
+            if let Some(there) = self.own(to, &key) {
+                let same = match (&there, &slot) {
+                    (Slot::Data(there), Slot::Data(new)) => there == new,
+                    (Slot::Accessor(_), Slot::Accessor(_)) => {
+                        self.getter(to, &key) == self.getter(from, &key)
+                            && self.setter(to, &key) == self.setter(from, &key)
+                    }
+                    _ => false,
+                };
+                if same {
+                    return false;
+                }
+                self.delete_property(to, &key);
+            }
+            match slot {
+                Slot::Data(value) => self.define(to, &key, value, attr),
+                Slot::Accessor(_) => {
+                    let (getter, setter) = (self.getter(from, &key), self.setter(from, &key));
+                    if let Some(getter) = getter {
+                        self.define_accessor(to, &key, getter, true, attr);
+                    }
+                    if let Some(setter) = setter {
+                        self.define_accessor(to, &key, setter, false, attr);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn move_private(&mut self, from: ObjId, to: ObjId) {
+        self.copy_private(from, to);
+        for key in self.private_names(from) {
+            self.delete_property(from, &key);
+        }
     }
 
     /// Whether an own property is an accessor, even one without functions.
