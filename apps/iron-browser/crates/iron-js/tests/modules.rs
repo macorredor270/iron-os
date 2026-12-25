@@ -585,3 +585,47 @@ fn yield_around_generators() {
         );
     }
 }
+
+#[test]
+fn loop_heads_shadow_from_the_start() {
+    for head in [
+        "for (const x of [x]);",
+        "for (let x in { x });",
+        "for (using x of [x]);",
+        "for (let x of [() => x]) x(); for (const x of x);",
+    ] {
+        let source = format!(
+            "{{ let x = 1; let t; try {{ {head} }} catch (e) {{ t = e.name }} if (t !== 'ReferenceError') throw new Error(t); }}"
+        );
+        Engine::new(Limits::default()).eval(&source).expect(head);
+    }
+    for source in [
+        "for (const x of []) { var x }",
+        "for (let [a, a] of []);",
+        "for (let x = 1 of []);",
+        r"{ \u0075sing x = null; }",
+    ] {
+        assert!(
+            Engine::new(Limits::default()).eval(source).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn private_methods_are_each_objects_own() {
+    let source = "class A { #m() { return 1 } a() { return this.#m() } }
+        class B extends A { #m() { return 2 } b() { return this.#m() } }
+        const b = new B();
+        if (b.b() !== 2) throw new Error('shadowed');
+        let threw = 0;
+        for (const o of [A.prototype, new Proxy(new A(), {})])
+            try { o.a() } catch (e) { threw += e instanceof TypeError }
+        if (threw !== 2) throw new Error('borrowed ' + threw);
+        class P { constructor(o) { return o } }
+        class Q extends P { #q() {} }
+        const o = {}; new Q(o);
+        try { new Q(o); threw = 0 } catch (e) {}
+        if (!threw) throw new Error('twice');";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}

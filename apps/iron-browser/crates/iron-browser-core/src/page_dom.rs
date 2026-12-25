@@ -1123,17 +1123,14 @@ pub(crate) fn element_object(engine: &mut Engine, id: NodeId) -> Value {
     let cache = match engine.global_value("$iron_nodes") {
         Value::Object(list) => list,
         _ => {
-            let list = engine.create_object();
-            engine.set_global_value("$iron_nodes", list.clone());
-            let Value::Object(list) = list else {
-                return Value::Null;
-            };
+            let list = engine.heap_mut().alloc_array(Vec::new());
+            engine.set_global_value("$iron_nodes", Value::Object(list));
             list
         }
     };
-    let slot = id.0.to_string();
-    if let found @ Value::Object(_) = engine.heap().get_property(cache, &slot) {
-        return found;
+    // By number, without writing out a key: navigating comes through here.
+    if let Some(found @ Value::Object(_)) = engine.heap().listed(cache, id.0) {
+        return found.clone();
     }
     let class = match document(engine) {
         Some(dom) if id.0 < dom.len() => match &dom.node(id).kind {
@@ -1170,7 +1167,7 @@ pub(crate) fn element_object(engine: &mut Engine, id: NodeId) -> Value {
             engine.heap_mut().set_prototype(*node, prototype);
         }
     }
-    engine.heap_mut().set_property(cache, &slot, object.clone());
+    engine.heap_mut().list_at(cache, id.0, object.clone());
     engine.set_host_handle(&object, id.0 as u64);
     object
 }

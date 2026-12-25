@@ -131,6 +131,8 @@ pub struct Compiler {
     let_slots: Vec<u16>,
     /// The class being compiled has fields, which its constructor creates.
     has_fields: bool,
+    /// Whether the class being compiled has private methods or accessors.
+    has_private: bool,
     /// Where the source calls `eval`.
     evals: Vec<usize>,
     /// Where the stack was at the start.
@@ -185,6 +187,7 @@ impl Compiler {
             binds_arguments: false,
             let_slots: Vec::new(),
             has_fields: false,
+            has_private: false,
             evals: Vec::new(),
             stack: crate::stack_floor(crate::MAX_NEST_BYTES),
             super_call: false,
@@ -1287,6 +1290,25 @@ impl Compiler {
 
     /// `for (const x of …)` / `for (let k in …)`: the body runs in a fresh
     /// environment each iteration, so closures keep that iteration's value.
+    /// The expression a `for-in` or `for-of` walks: the names the loop
+    /// declares are already in scope there, and not yet initialised.
+    fn head_expression(
+        &mut self,
+        declaration: Option<&VarDecl>,
+        right: &Expr,
+    ) -> Result<(), JsError> {
+        let Some(declaration) = declaration.filter(|d| d.kind != VarKind::Var) else {
+            return self.expression(right);
+        };
+        self.push_block();
+        for declarator in &declaration.decls {
+            self.declare_pattern_lets(&declarator.pattern);
+        }
+        let result = self.expression(right);
+        self.scopes.pop();
+        result
+    }
+
     fn for_in_of_let(
         &mut self,
         declaration: &VarDecl,
@@ -1304,7 +1326,7 @@ impl Compiler {
         self.chunk.push(Op::LoopEnter(spec_index));
         // The iterator state lives in the loop environment and is copied into
         // each iteration, so `IterNext` always finds it in the current frame.
-        self.expression(right)?;
+        self.head_expression(Some(declaration), right)?;
         self.chunk
             .push(if of { Op::IterNew } else { Op::ForInKeys });
         let iter = self.temporary();
@@ -1835,7 +1857,11 @@ impl Compiler {
         body: &Stmt,
     ) -> Result<(), JsError> {
         self.push_block();
-        self.expression(right)?;
+        let declaration = match left {
+            ForInit::Var(declaration) => Some(declaration),
+            _ => None,
+        };
+        self.head_expression(declaration, right)?;
         self.chunk
             .push(if of { Op::IterNew } else { Op::ForInKeys });
         let iter = self.temporary();
@@ -2880,6 +2906,9 @@ impl Compiler {
     /// Run the class's field initialisers on `this`.
     fn create_fields(&mut self) -> Result<(), JsError> {
         self.expression(&Expr::This)?;
+        if self.has_private {
+            self.chunk.push(Op::InitPrivate);
+        }
         self.chunk.push(Op::InitFields);
         self.chunk.push(Op::Pop);
         Ok(())
@@ -2964,7 +2993,17 @@ impl Compiler {
                 keys.push((index, name));
             }
         }
-        let fields: Vec<Stmt> = members
+        // Private methods and accessors are each object's own, given to it
+        // where its fields are.
+        let private_methods = members.iter().any(|member| {
+            !member.is_static
+                && matches!(
+                    member.kind,
+                    MethodKind::Method | MethodKind::Get | MethodKind::Set
+                )
+                && matches!(&member.key, PropKey::Ident(n) | PropKey::Str(n) if n.starts_with("@@#"))
+        });
+        let mut fields: Vec<Stmt> = members
             .iter()
             .filter(|member| member.kind == MethodKind::Field)
             .filter_map(|member| match &member.function.body {
@@ -2972,6 +3011,9 @@ impl Compiler {
                 FunctionBody::Expr(_) => None,
             })
             .collect();
+        if private_methods && fields.is_empty() {
+            fields.push(Stmt::Expr(Expr::Ident("undefined".into())));
+        }
         let is_derived = class.super_class.is_some();
         let default = if is_derived {
             // Without a constructor, the arguments go up.
@@ -3005,6 +3047,7 @@ impl Compiler {
             }
         }
 
+        let outer_private = core::mem::replace(&mut self.has_private, private_methods);
         let outer_fields =
             core::mem::replace(&mut self.has_fields, is_derived && !fields.is_empty());
         self.fields_first = !is_derived && !fields.is_empty();
@@ -3018,6 +3061,7 @@ impl Compiler {
         let index = self.chunk.function(proto);
         self.chunk.push(Op::MakeClosure(index));
         self.has_fields = outer_fields;
+        self.has_private = outer_private;
 
         if let Some(parent) = &class.super_class {
             self.expression(parent)?;
@@ -3051,6 +3095,9 @@ impl Compiler {
             }
             self.method(member.kind, &member.key, &member.function, false)?;
             self.chunk.push(Op::Pop);
+        }
+        if private_methods {
+            self.chunk.push(Op::HidePrivate);
         }
         if !fields.is_empty() {
             self.chunk.push(Op::Dup);

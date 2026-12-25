@@ -1661,3 +1661,19 @@ fn a_block_item_is_no_narrower_than_the_scroller_inside_it() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+#[test]
+fn a_generated_flex_box_centres_its_words() {
+    let html = "<style>body{margin:0}p{position:relative;width:200px;height:100px;margin:0}\
+                p::before{content:'ab';position:absolute;inset:0;display:flex;\
+                align-items:center;justify-content:center}</style><p></p>";
+    let l = run_sans(html, 400);
+    let label = &body(&l).children[0].children[0];
+    let line = &label.lines[0];
+    let text = &line.fragments[0].rect;
+    assert!(
+        (line.rect.y - (100 - line.rect.h) / 2).abs() <= 1,
+        "{line:?}"
+    );
+    assert!((text.x - (200 - text.w) / 2).abs() <= 1, "{text:?}");
+}

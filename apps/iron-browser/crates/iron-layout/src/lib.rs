@@ -1694,6 +1694,47 @@ fn layout_cached(
     laid
 }
 
+/// A flex container that holds only words (a `::before` label) still places
+/// them by its alignment, as the anonymous item around them.
+// shortcut: not for a generated grid.
+fn align_words(style: &ComputedStyle, lb: &mut LayoutBox) {
+    let justify = match style.flex.justify {
+        Justify::Center | Justify::SpaceAround | Justify::SpaceEvenly => 1,
+        Justify::End => 2,
+        _ => 0,
+    };
+    let align = match style.flex.align {
+        Align::Center => 1,
+        Align::End => 2,
+        _ => 0,
+    };
+    let (across, down) = if style.flex.column {
+        (align, justify)
+    } else {
+        (justify, align)
+    };
+    let content = lb.content;
+    let height: i32 = lb.lines.iter().map(|l| l.rect.h).sum();
+    let dy = (content.h - height) * down / 2;
+    for line in &mut lb.lines {
+        let ends = line
+            .fragments
+            .iter()
+            .map(|f| (f.rect.x, f.rect.x + f.rect.w));
+        let (from, to) = ends.fold((i32::MAX, i32::MIN), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        // Wherever `text-align` had put them: one item, packed as a whole.
+        let dx = match from <= to {
+            true => content.x + (content.w - (to - from)) * across / 2 - from,
+            false => 0,
+        };
+        line.rect.y += dy;
+        for f in &mut line.fragments {
+            f.rect.x += dx;
+            f.rect.y += dy;
+        }
+    }
+}
+
 /// Lays out a block box whose margin box starts at (`x`, `y`) in a containing
 /// block of width `cb`.
 fn layout_fresh(
@@ -2105,6 +2146,9 @@ fn layout_fresh(
         _ => auto_height.max(0),
     };
     lb.content.h = limit(&style, 1, height, cb);
+    if matches!(content, BlockContent::Inline(_)) && style.flex_container && !style.grid_container {
+        align_words(&style, &mut lb);
+    }
     // A box that scrolls is cut to its size; the browser scrolls what it holds.
     if style.scrolls {
         lb.style = restyle(&lb.style, |new| new.clips = true);

@@ -2078,6 +2078,21 @@ mod tests {
     }
 
     #[test]
+    fn a_popover_is_hidden_until_it_is_shown() {
+        let source = "<body><button id='b' popovertarget='p'>x</button><div id='p' popover>m</div>\
+            <p id='a'></p><script>var p=document.getElementById('p'),seen=[];\
+            var shown=function(){seen.push(p.getBoundingClientRect().height>0)};shown();\
+            document.getElementById('b').click();shown();p.hidePopover();shown();\
+            document.getElementById('a').textContent=seen.join(' ');</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        assert_eq!(
+            dom.text_content(element_with_id(&dom, "a")),
+            "false true false"
+        );
+    }
+
+    #[test]
     fn each_svg_tag_has_its_interface() {
         let source = "<body><p id='a'></p><svg><a id='l'></a><clipPath id='c'></clipPath><tspan id='t'></tspan></svg><script>\
             var g=function(i){return document.getElementById(i)};\
