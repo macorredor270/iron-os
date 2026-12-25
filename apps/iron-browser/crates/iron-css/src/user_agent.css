@@ -64,13 +64,19 @@ input[type=hidden] { display: none !important }
 /* Scripts always run here; page styles must not bring this back. */
 noscript { display: none !important }
 [hidden]:not([hidden="until-found"]), dialog:not([open]), audio:not([controls]),
-area, param, source, track, col, colgroup, [popover] { display: none }
-/* shortcut: showPopover sets `display` inline; no top layer, no `:popover-open`. */
+area, param, source, track, col, colgroup, [popover]:not(:popover-open):not(dialog[open]) {
+  display: none }
 hgroup, menu, search, legend, optgroup, option, dialog { display: block }
 slot { display: contents }
 menu { margin: 16px 0; padding-left: 40px; list-style: none }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content;
   margin: auto; padding: 16px; border: 3px solid #000000; background: #ffffff; color: #000000 }
+/* shortcut: the top layer is the largest `z-index`: boxes in it paint in tree
+   order, not in the order they were opened, and `::backdrop` is not drawn. */
+:popover-open, dialog:modal { position: fixed; top: 0; right: 0; bottom: 0; left: 0;
+  margin: auto; width: fit-content; height: fit-content; overflow: auto;
+  z-index: 2147483647 }
+[popover] { padding: 4px; border: 3px solid #000000; background: #ffffff; color: #000000 }
 s, strike, del { text-decoration: line-through }
 small, sub, sup { font-size: smaller }
 big { font-size: larger }

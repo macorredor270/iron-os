@@ -1417,9 +1417,29 @@
     set translate(value) { setAttr(this, 'translate', value ? 'yes' : 'no'); }
     get popover() { return getAttr.call(this, 'popover'); }
     set popover(value) { if (value === null) this.removeAttribute('popover'); else setAttr(this, 'popover', value); }
-    showPopover() { this.style.setProperty('display', 'block'); fireToggle(this, true); }
-    hidePopover() { this.style.setProperty('display', 'none'); fireToggle(this, false); }
-    togglePopover() { if (dom.rect.call(this)) this.hidePopover(); else this.showPopover(); }
+    showPopover() {
+      if (!hasAttr.call(this, 'popover')) throw domError('NotSupportedError', 'not a popover');
+      if (!this.isConnected) throw domError('InvalidStateError', 'the popover is not in the document');
+      if (hasAttr.call(this, 'iron-popover-open') || !toggling(this, true)) return;
+      var self = this;
+      if (isAuto(this)) autos.slice().forEach(function (other) { if (!other.contains(self)) other.hidePopover(); });
+      if (isAuto(this)) autos.push(this);
+      this.setAttribute('iron-popover-open', '');
+    }
+    hidePopover() {
+      if (!hasAttr.call(this, 'popover')) throw domError('NotSupportedError', 'not a popover');
+      if (!hasAttr.call(this, 'iron-popover-open')) return;
+      toggling(this, false);
+      var at = autos.indexOf(this);
+      if (at >= 0) autos.splice(at, 1);
+      this.removeAttribute('iron-popover-open');
+    }
+    togglePopover(force) {
+      var open = hasAttr.call(this, 'iron-popover-open');
+      if (force === undefined ? !open : force && !open) this.showPopover();
+      else if (open && !force) this.hidePopover();
+      return hasAttr.call(this, 'iron-popover-open');
+    }
     click() {
       if (hasAttr.call(this, 'disabled')) return;
       clicked(this, new w.PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: w, detail: 1 }));
@@ -1446,6 +1466,24 @@
       get: function () { return getAttr.call(this, attribute); },
       set: function (value) { changeAttr(this, attribute, value === null ? null : String(value)); } });
   });
+  // The open `popover=auto` elements, oldest first: a click elsewhere or
+  // Escape closes them.
+  var autos = [];
+  function isAuto(element) { return /^(auto)?$/i.test(getAttr.call(element, 'popover') || ''); }
+  // Says so before it happens; opening can be refused.
+  function toggling(element, open) {
+    var states = { oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed' };
+    var before = new w.ToggleEvent('beforetoggle', { oldState: states.oldState, newState: states.newState, cancelable: open });
+    if (!dispatch(element, before)) return false;
+    later(function () { dispatch(element, new w.ToggleEvent('toggle', states)); });
+    return true;
+  }
+  function escaped() {
+    var popover = autos[autos.length - 1];
+    if (popover) return popover.hidePopover();
+    var modals = document.querySelectorAll('dialog:modal'), dialog = modals[modals.length - 1];
+    if (dialog && dispatch(dialog, new Event('cancel', { cancelable: true }), true)) dialog.close();
+  }
   function fireToggle(element, open) {
     var states = { oldState: open ? 'closed' : 'open', newState: open ? 'open' : 'closed' };
     dispatch(element, new w.ToggleEvent('beforetoggle', states));
@@ -1665,8 +1703,10 @@
     showModal: function showModal() {
       if (this.open) throw domError('InvalidStateError', 'the dialog is already open');
       this.open = true;
+      this.setAttribute('iron-modal', '');
     },
     close: function close(value) {
+      this.removeAttribute('iron-modal');
       var self = this;
       if (!this.open) return;
       this.open = false;
@@ -2853,6 +2893,7 @@
     if (!go) { if (undo) undo(); return false; }
     var aim = (tag === 'button' || type === 'button') && getAttr.call(element, 'popovertarget');
     var popup = aim && element.ownerDocument.getElementById(aim);
+    if (hosted) autos.slice().forEach(function (open) { if (open !== popup && !open.contains(target)) open.hidePopover(); });
     if (popup) popup[({ show: 'show', hide: 'hide' }[getAttr.call(element, 'popovertargetaction')] || 'toggle') + 'Popover']();
     // A click of the user: the browser follows links and sends forms itself.
     var href = tag === 'a' || tag === 'area' ? getAttr.call(element, 'href') : null;
@@ -4238,6 +4279,11 @@
   }
   function trusted(target, event) {
     event.isTrusted = true;
+    if (event.type === 'keydown' && event.key === 'Escape') {
+      var go = dispatch(target, event, true);
+      if (go) escaped();
+      return go;
+    }
     return target === document || !(target instanceof Element) || event.type !== 'click'
       ? dispatch(target, event, true) : clicked(target, event, true);
   }
