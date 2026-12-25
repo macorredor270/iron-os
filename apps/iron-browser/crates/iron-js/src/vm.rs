@@ -433,6 +433,8 @@ pub struct Engine {
     /// `call` and `apply`, which run without nesting.
     call_id: ObjId,
     apply_id: ObjId,
+    /// The built-in `Function.prototype[Symbol.hasInstance]`.
+    has_instance_id: ObjId,
     /// `new.target` of the native being called, for it to read first thing.
     pub(crate) new_target: Option<ObjId>,
     /// The strings of the tagged templates that ran, by where they are.
@@ -503,6 +505,7 @@ impl Engine {
             trace: Vec::new(),
             call_id: ObjId::MAX,
             apply_id: ObjId::MAX,
+            has_instance_id: ObjId::MAX,
             new_target: None,
             templates: BTreeMap::new(),
             joining: Vec::new(),
@@ -4691,23 +4694,40 @@ impl Engine {
 
     /// `left instanceof right`.
     pub(crate) fn is_instance_of(&mut self, left: &Value, right: &Value) -> Result<bool, Unwind> {
-        let mut class = right.clone();
-        while let Value::Object(id) = class
-            && let Some((target, _)) = self.unbind(id, &mut Vec::new())
-        {
-            class = target;
-        }
-        if !self.is_object(&class) {
+        if !self.is_object(right) {
             return Err(type_error(
                 "the right side of `instanceof` is not an object",
             ));
         }
-        let custom = self.get_property(&class, "@@hasInstance")?;
-        if !custom.is_nullish() {
-            return Ok(self.call_value(custom, class, vec![left.clone()])?.truthy());
+        let custom = self.get_property(right, "@@hasInstance")?;
+        if custom.is_nullish() {
+            if right.typeof_str(&self.heap) != "function" {
+                return Err(self.not_callable(right, "a function"));
+            }
+        } else if !matches!(custom, Value::Object(id) if id == self.has_instance_id) {
+            return Ok(self
+                .call_value(custom, right.clone(), vec![left.clone()])?
+                .truthy());
         }
+        self.ordinary_has_instance(right, left)
+    }
+
+    /// The standard's `OrdinaryHasInstance`: the prototype chain alone.
+    fn ordinary_has_instance(&mut self, class: &Value, left: &Value) -> Result<bool, Unwind> {
         if class.typeof_str(&self.heap) != "function" {
-            return Err(self.not_callable(&class, "a function"));
+            return Ok(false);
+        }
+        let mut target = class.clone();
+        let mut bound = false;
+        while let Value::Object(id) = target
+            && let Some((inner, _)) = self.unbind(id, &mut Vec::new())
+        {
+            target = inner;
+            bound = true;
+        }
+        if bound {
+            // Not bound any more, so this goes one level deep.
+            return self.is_instance_of(left, &target);
         }
         let Value::Object(object) = *left else {
             return Ok(false);
@@ -4715,7 +4735,7 @@ impl Engine {
         if !self.is_object(left) {
             return Ok(false);
         }
-        let Value::Object(target) = self.get_property(&class, "prototype")? else {
+        let Value::Object(target) = self.get_property(class, "prototype")? else {
             return Err(type_error("the class has no valid prototype"));
         };
         let mut current = self.prototype_of(object)?;
@@ -4901,6 +4921,15 @@ fn forwarded(_: &mut Engine, _: Value, _: &[Value]) -> Result<Value, JsError> {
     Err(JsError::new("TypeError: not a constructor", 0, 0))
 }
 
+/// `Function.prototype[Symbol.hasInstance]`.
+fn has_instance(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
+    let value = args.first().cloned().unwrap_or(Value::Undefined);
+    let found = engine.ordinary_has_instance(&this, &value);
+    found
+        .map(Value::Bool)
+        .map_err(|unwind| engine.js_error(unwind))
+}
+
 /// The function `bind` returns, which [`Engine::begin`] never calls either.
 pub(crate) fn bind(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     if this.typeof_str(&engine.heap) != "function" {
@@ -5005,6 +5034,18 @@ fn install_core(engine: &mut Engine) {
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
     }
+    let method = engine
+        .heap
+        .alloc_native("[Symbol.hasInstance]", has_instance);
+    let value = Value::Object(method);
+    let attr = Attr {
+        enumerable: false,
+        ..Attr::frozen()
+    };
+    engine
+        .heap
+        .define(Proto::Function.id(), "@@hasInstance", value, attr);
+    engine.has_instance_id = method;
     // %ThrowTypeError%: one frozen function, here and on strict `arguments`.
     let id = engine.heap.alloc_native("", restricted);
     crate::stdlib::constant(engine, id, "length", Value::Number(0.0));

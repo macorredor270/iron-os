@@ -475,3 +475,16 @@ fn a_strict_callee_throws() {
         "TypeError,true,true,true,0,0,false"
     );
 }
+
+#[test]
+fn instanceof_asks_has_instance() {
+    assert_eq!(
+        text(
+            "const even = { [Symbol.hasInstance]: (n) => n % 2 === 0 }; class A {} \
+             const B = A.bind().bind(); \
+             [2 instanceof even, new A() instanceof B, A[Symbol.hasInstance](new A()), \
+              ({}) instanceof A, Function.prototype[Symbol.hasInstance].call({}, {})].join()"
+        ),
+        "true,true,true,false,false"
+    );
+}
