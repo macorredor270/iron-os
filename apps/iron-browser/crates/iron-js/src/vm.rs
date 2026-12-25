@@ -3551,7 +3551,9 @@ impl Engine {
             if proto.uses_arguments {
                 // shortcut: not linked to the parameters.
                 let list = self.heap.alloc_arguments(args.clone());
-                if !proto.strict {
+                if proto.strict {
+                    self.poison_callee(list)?;
+                } else {
                     self.heap
                         .set_hidden_property(list, "callee", Value::Object(id));
                 }
@@ -4957,6 +4959,33 @@ fn restricted(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, Js
         0,
         0,
     ))
+}
+
+impl Engine {
+    /// `callee` of a strict function's `arguments`: reading or writing it
+    /// throws, through the one %ThrowTypeError% of the engine.
+    fn poison_callee(&mut self, list: ObjId) -> Result<(), Unwind> {
+        const KEPT: &str = "$ThrowTypeError";
+        let home = Proto::Function.id();
+        let mut thrower = self.heap.get_property(home, KEPT);
+        if thrower == Value::Undefined {
+            let id = self.heap.alloc_native("", restricted);
+            crate::stdlib::constant(self, id, "length", Value::Number(0.0));
+            crate::stdlib::constant(self, id, "name", Value::str(""));
+            self.prevent_extensions(id)?;
+            thrower = Value::Object(id);
+            self.heap.set_hidden_property(home, KEPT, thrower.clone());
+        }
+        let attr = Attr {
+            configurable: false,
+            ..Attr::hidden()
+        };
+        for getter in [true, false] {
+            self.heap
+                .define_accessor(list, "callee", thrower.clone(), getter, attr);
+        }
+        Ok(())
+    }
 }
 
 /// The methods the machine itself depends on.

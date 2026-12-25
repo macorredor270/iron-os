@@ -461,3 +461,17 @@ fn a_script_declares_no_name_twice() {
         .eval("var b; let c; { function a() {} } var d = 1")
         .expect("no clash");
 }
+
+#[test]
+fn a_strict_callee_throws() {
+    assert_eq!(
+        text(
+            "function f() { 'use strict'; return arguments } const a = f(1), b = f(); \
+             const d = Object.getOwnPropertyDescriptor(a, 'callee'); \
+             const t = d.get; let r; try { a.callee; r = 'read' } catch (e) { r = e.name } \
+             [r, t === d.set, t === Object.getOwnPropertyDescriptor(b, 'callee').get, \
+              Object.isFrozen(t), t.name.length, t.length, d.configurable].join()"
+        ),
+        "TypeError,true,true,true,0,0,false"
+    );
+}
