@@ -376,7 +376,10 @@ fn breadth(ctx: &Ctx<'_>, item: &mut Item, width: i32) -> (i32, i32) {
         (min, max) = (min.min(most), max.min(most));
     }
     if let Some(least) = bound(s.min_size[0]) {
-        (min, max) = (min.max(least), max.max(least));
+        // A `min-width` of its own is the least the track owes it, however
+        // wide its content.
+        // shortcut: a `min-content` track takes it too.
+        (min, max) = (least, max.max(least));
     }
     ((min + outer).max(0), (max + outer).max(0))
 }
