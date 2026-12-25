@@ -1694,8 +1694,6 @@ fn layout_cached(
     laid
 }
 
-/// Lays out a block box whose margin box starts at (`x`, `y`) in a containing
-/// block of width `cb`.
 /// A flex container that holds only words (a `::before` label) still places
 /// them by its alignment, as the anonymous item around them.
 // shortcut: not for a generated grid.
@@ -1737,6 +1735,8 @@ fn align_words(style: &ComputedStyle, lb: &mut LayoutBox) {
     }
 }
 
+/// Lays out a block box whose margin box starts at (`x`, `y`) in a containing
+/// block of width `cb`.
 fn layout_fresh(
     ctx: &Ctx<'_>,
     node: Option<NodeId>,
