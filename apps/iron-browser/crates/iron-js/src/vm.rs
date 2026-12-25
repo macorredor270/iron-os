@@ -3576,7 +3576,9 @@ impl Engine {
             if proto.uses_arguments {
                 // shortcut: not linked to the parameters.
                 let list = self.heap.alloc_arguments(args.clone());
-                if !proto.strict {
+                if proto.strict {
+                    self.poison_callee(list)?;
+                } else {
                     self.heap
                         .set_hidden_property(list, "callee", Value::Object(id));
                 }
@@ -4984,6 +4986,25 @@ fn restricted(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, Js
     ))
 }
 
+impl Engine {
+    /// `callee` of a strict function's `arguments`: reading or writing it
+    /// throws, through the one %ThrowTypeError% of the engine.
+    fn poison_callee(&mut self, list: ObjId) -> Result<(), Unwind> {
+        let thrower = self
+            .heap
+            .get_property(Proto::Function.id(), "$ThrowTypeError");
+        let attr = Attr {
+            configurable: false,
+            ..Attr::hidden()
+        };
+        for getter in [true, false] {
+            self.heap
+                .define_accessor(list, "callee", thrower.clone(), getter, attr);
+        }
+        Ok(())
+    }
+}
+
 /// The methods the machine itself depends on.
 fn install_core(engine: &mut Engine) {
     engine
@@ -5009,7 +5030,16 @@ fn install_core(engine: &mut Engine) {
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
     }
-    let thrower = Value::Object(engine.heap.alloc_native("", restricted));
+    // %ThrowTypeError%: one frozen function, here and on strict `arguments`.
+    let id = engine.heap.alloc_native("", restricted);
+    crate::stdlib::constant(engine, id, "length", Value::Number(0.0));
+    crate::stdlib::constant(engine, id, "name", Value::str(""));
+    // An ordinary native refuses nothing.
+    let _ = engine.prevent_extensions(id);
+    let thrower = Value::Object(id);
+    engine
+        .heap
+        .set_hidden_property(Proto::Function.id(), "$ThrowTypeError", thrower.clone());
     for name in ["caller", "arguments"] {
         for getter in [true, false] {
             let id = Proto::Function.id();
