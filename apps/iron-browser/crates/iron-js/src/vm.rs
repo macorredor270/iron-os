@@ -5027,6 +5027,12 @@ impl Engine {
         let thrower = self
             .heap
             .get_property(Proto::Function.id(), "$ThrowTypeError");
+        // Frozen at first use: one sealed object slows every property added,
+        // which start-up should not pay.
+        // shortcut: until then a page could add to it through `caller`.
+        if let Value::Object(id) = thrower {
+            self.prevent_extensions(id)?;
+        }
         let attr = Attr {
             configurable: false,
             ..Attr::hidden()
@@ -5081,8 +5087,6 @@ fn install_core(engine: &mut Engine) {
     let id = engine.heap.alloc_native("", restricted);
     crate::stdlib::constant(engine, id, "length", Value::Number(0.0));
     crate::stdlib::constant(engine, id, "name", Value::str(""));
-    // An ordinary native refuses nothing.
-    let _ = engine.prevent_extensions(id);
     let thrower = Value::Object(id);
     engine
         .heap
