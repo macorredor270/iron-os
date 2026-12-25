@@ -2968,7 +2968,17 @@ impl Compiler {
                 keys.push((index, name));
             }
         }
-        let fields: Vec<Stmt> = members
+        // Private methods and accessors are each object's own, given to it
+        // where its fields are.
+        let private_methods = members.iter().any(|member| {
+            !member.is_static
+                && matches!(
+                    member.kind,
+                    MethodKind::Method | MethodKind::Get | MethodKind::Set
+                )
+                && matches!(&member.key, PropKey::Ident(n) | PropKey::Str(n) if n.starts_with("@@#"))
+        });
+        let mut fields: Vec<Stmt> = members
             .iter()
             .filter(|member| member.kind == MethodKind::Field)
             .filter_map(|member| match &member.function.body {
@@ -2976,6 +2986,9 @@ impl Compiler {
                 FunctionBody::Expr(_) => None,
             })
             .collect();
+        if private_methods && fields.is_empty() {
+            fields.push(Stmt::Expr(Expr::Ident("undefined".into())));
+        }
         let is_derived = class.super_class.is_some();
         let default = if is_derived {
             // Without a constructor, the arguments go up.
@@ -3055,6 +3068,9 @@ impl Compiler {
             }
             self.method(member.kind, &member.key, &member.function, false)?;
             self.chunk.push(Op::Pop);
+        }
+        if private_methods {
+            self.chunk.push(Op::HidePrivate);
         }
         if !fields.is_empty() {
             self.chunk.push(Op::Dup);

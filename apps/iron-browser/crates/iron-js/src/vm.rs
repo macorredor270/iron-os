@@ -2369,9 +2369,24 @@ impl Engine {
                 let class = frame.top_object()?;
                 self.define_class(class, parent)?;
             }
+            Op::HidePrivate => {
+                let class = frame.top_object()?;
+                if let Value::Object(prototype) = self.heap.get_property(class, "prototype") {
+                    let kept = self.heap.alloc_plain();
+                    self.heap.move_private(prototype, kept);
+                    self.heap
+                        .set_hidden_property(prototype, "$private", Value::Object(kept));
+                }
+            }
             Op::InitFields => {
                 let this = frame.pop();
                 let (_, home) = home_env(&frame.env)?;
+                if let Some(Slot::Data(Value::Object(kept))) = self.heap.own(home, "$private")
+                    && let Value::Object(this) = this
+                    && !self.heap.copy_private(kept, this)
+                {
+                    return Err(type_error("private methods are already there"));
+                }
                 let fields = self.heap.get_property(home, "$fields");
                 let result = self.call_value(fields, this, Vec::new())?;
                 frame.push(result);

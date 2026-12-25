@@ -135,6 +135,9 @@ pub enum Op {
     /// `[class, parent?] -> [class]`: link a class to its parent, if it has
     /// one, and to its prototype.
     DefineClass(bool),
+    /// Take the private methods of the class on top off its prototype, to be
+    /// given to each object instead.
+    HidePrivate,
     /// Push the strings of a tagged template and jump over their creation, if
     /// this one ran before.
     TagCached(i32),

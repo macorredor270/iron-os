@@ -611,3 +611,21 @@ fn loop_heads_shadow_from_the_start() {
         );
     }
 }
+
+#[test]
+fn private_methods_are_each_objects_own() {
+    let source = "class A { #m() { return 1 } a() { return this.#m() } }
+        class B extends A { #m() { return 2 } b() { return this.#m() } }
+        const b = new B();
+        if (b.b() !== 2) throw new Error('shadowed');
+        let threw = 0;
+        for (const o of [A.prototype, new Proxy(new A(), {})])
+            try { o.a() } catch (e) { threw += e instanceof TypeError }
+        if (threw !== 2) throw new Error('borrowed ' + threw);
+        class P { constructor(o) { return o } }
+        class Q extends P { #q() {} }
+        const o = {}; new Q(o);
+        try { new Q(o); threw = 0 } catch (e) {}
+        if (!threw) throw new Error('twice');";
+    Engine::new(Limits::default()).eval(source).unwrap();
+}
