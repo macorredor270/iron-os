@@ -1190,6 +1190,11 @@ fn content_widths(
         let w = chars * style.font_size * 55 / 100 + eh;
         return (w, w);
     }
+    // A query container is as wide as if it were empty: what is inside may
+    // depend on its width, not the other way round.
+    if style.container != iron_css::Container::None {
+        return (eh, eh);
+    }
     let v = measuring(ctx, || {
         let run = |cb: i32| {
             let lb = layout_block(ctx, node, style.clone(), content, 0, 0, cb, depth);

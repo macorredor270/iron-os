@@ -138,6 +138,8 @@ pub(super) fn extent(lb: &LayoutBox) -> i32 {
     for c in lb.children.iter().filter(|c| !c.style.out_of_flow()) {
         let inner = match c.style.width {
             Length::Px(px) => (px - outset(&c.style, 0, 0)).max(0),
+            // Size containment: a query container counts as empty.
+            _ if c.style.container != iron_css::Container::None => 0,
             _ => extent(c),
         };
         let side = |l: Length, used: i32| if l == Length::Auto { 0 } else { used.max(0) };

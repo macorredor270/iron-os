@@ -1690,6 +1690,7 @@ fn a_grid_track_is_not_widened_by_a_box_that_scrolls_or_may_shrink() {
         "<div style='display:flex'><div style='min-width:0'><PRE></div></div>",
         "<div style='display:flex'><div style='overflow:hidden'><PRE></div></div>",
         "<div style='display:grid'><PRE></div>",
+        "<div><div style='container-type:inline-size;overflow:hidden'><PRE></div></div>",
         "<div style='min-width:0;display:flex'><PRE></div>",
     ];
     let mut bad = Vec::new();
