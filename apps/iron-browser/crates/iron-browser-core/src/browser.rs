@@ -1187,7 +1187,9 @@ pub struct Browser {
     cols: usize,
     rows: usize,
     pub url: String,
-    pub page: TextPage,
+    /// The text presentation, laid out when first asked for: the graphical
+    /// view never draws it. See [`Browser::page`].
+    text: core::cell::OnceCell<TextPage>,
     /// Parsed document and form state of the current page.
     pub dom: Document,
     pub forms: Vec<Form>,
@@ -1313,12 +1315,7 @@ impl Browser {
             cols: cols.clamp(20, 400),
             rows: rows.clamp(5, 200),
             url: String::new(),
-            page: TextPage {
-                title: String::new(),
-                cols,
-                rows: Vec::new(),
-                links: Vec::new(),
-            },
+            text: Default::default(),
             dom: Document::new(),
             forms: Vec::new(),
             html: String::new(),
@@ -1360,9 +1357,14 @@ impl Browser {
 
     /// Re-renders the current DOM with the current form state.
     fn render(&mut self) {
-        let dom = self.presented();
-        self.page = text::render_dom(&dom, self.cols);
+        self.text = Default::default();
         self.generation += 1;
+    }
+
+    /// The document as text, as of the last change.
+    pub fn page(&self) -> &TextPage {
+        self.text
+            .get_or_init(|| text::render_dom(&self.presented(), self.cols))
     }
 
     /// The current document with form controls turned into links.
@@ -1561,7 +1563,7 @@ impl Browser {
         }
         self.refresh(loader);
         if !self.security.is_empty() {
-            let title = self.page.title.clone();
+            let title = text::document_title(&self.dom);
             self.places.borrow_mut().visit(&self.url, &title);
         }
         self.scroll_page(asked.scroll);
@@ -3017,7 +3019,7 @@ impl Browser {
     }
 
     fn scroll_to_focus(&mut self) {
-        if let Some(link) = self.focus.and_then(|i| self.page.links.get(i)) {
+        if let Some(link) = self.focus.and_then(|i| self.page().links.get(i)) {
             let body = self.body_rows();
             if link.row < self.scroll {
                 self.scroll = link.row;
@@ -3028,7 +3030,7 @@ impl Browser {
     }
 
     fn max_scroll(&self) -> usize {
-        self.page.rows.len().saturating_sub(self.body_rows())
+        self.page().rows.len().saturating_sub(self.body_rows())
     }
 
     fn go_back(&mut self, loader: &mut dyn Loader) {
@@ -3115,7 +3117,7 @@ impl Browser {
             }
             return true;
         }
-        let links = self.page.links.len();
+        let links = self.page().links.len();
         match key {
             Key::Char('q') | Key::Interrupt => return false,
             Key::Char('j') | Key::Down => self.scroll = (self.scroll + 1).min(self.max_scroll()),
@@ -3140,7 +3142,7 @@ impl Browser {
                 self.scroll_to_focus();
             }
             Key::Enter => {
-                if let Some(link) = self.focus.and_then(|i| self.page.links.get(i)) {
+                if let Some(link) = self.focus.and_then(|i| self.page().links.get(i)) {
                     let (node, href) = (link.node, link.href.clone());
                     self.click_link(Some(node), &href, loader);
                 }
@@ -3161,7 +3163,7 @@ impl Browser {
     /// The link or control under focus, if any (href).
     pub fn focused_href(&self) -> Option<&str> {
         self.focus
-            .and_then(|i| self.page.links.get(i))
+            .and_then(|i| self.page().links.get(i))
             .map(|l| l.href.as_str())
     }
 
@@ -3181,10 +3183,10 @@ impl Browser {
         // Header: logo word and address.
         out.push_str("\x1b[1;1H");
         out.push_str(INVERSE);
-        let title = if self.page.title.is_empty() {
+        let title = if self.page().title.is_empty() {
             String::new()
         } else {
-            format!(" — {}", self.page.title)
+            format!(" — {}", self.page().title)
         };
         out.push_str(&pad(&format!(" IRON │ {}{}", self.url, title), self.cols));
         out.push_str(RESET);
@@ -3193,7 +3195,7 @@ impl Browser {
             out.push_str(&format!("\x1b[{};1H", screen_row + 2));
             let mut current = String::from(RESET);
             out.push_str(RESET);
-            let row = self.page.rows.get(self.scroll + screen_row);
+            let row = self.page().rows.get(self.scroll + screen_row);
             for col in 0..self.cols {
                 let cell = row.and_then(|r| r.get(col)).copied().unwrap_or(Cell::BLANK);
                 let wanted = match cell.link {
@@ -3233,7 +3235,7 @@ impl Browser {
                 None => format!(" → {}", resolve_href_display(&self.link_base(), href)),
             }
         } else {
-            let total = self.page.rows.len().max(1);
+            let total = self.page().rows.len().max(1);
             let last = (self.scroll + self.body_rows()).min(total);
             format!(
                 " g ir  Tab enlace  Enter abrir  b atrás  j/k Espacio mover  q salir   {}-{}/{}",
@@ -3345,7 +3347,7 @@ mod tests {
         // Each sheet ends in a mark for the CSS parser; the replaced ones are empty.
         assert_eq!(css.replace('\u{1}', "").trim(), ".hidden { display: none }");
         let text: String = b
-            .page
+            .page()
             .rows
             .iter()
             .flat_map(|r| r.iter().map(|c| c.ch))
@@ -3411,7 +3413,7 @@ mod tests {
         assert_eq!(sizes, [(10, 7), (40, 30)]);
         // Loaded images are pictures; the missing one keeps its alt text.
         let text: String = b
-            .page
+            .page()
             .rows
             .iter()
             .flat_map(|r| r.iter().map(|c| c.ch))
@@ -3477,14 +3479,14 @@ mod tests {
             let img = &b.images[0].1;
             assert_eq!(img.natural(), size, "{start}");
             let dims = format!("{}×{}", size.0, size.1);
-            assert!(b.page.title.contains(&dims), "{}", b.page.title);
+            assert!(b.page().title.contains(&dims), "{}", b.page().title);
         }
         // Each network image was downloaded once, not again for the <img>.
         assert_eq!(l.0, 2);
         // A folder is an index with thumbnails of its images.
         let b = Browser::with_images(60, 20, "/fotos/", &mut l, true);
-        assert_eq!(b.page.title, "Índice de /fotos/");
-        let hrefs: Vec<&str> = b.page.links.iter().map(|l| l.href.as_str()).collect();
+        assert_eq!(b.page().title, "Índice de /fotos/");
+        let hrefs: Vec<&str> = b.page().links.iter().map(|l| l.href.as_str()).collect();
         assert!(
             hrefs.contains(&"/fotos/a.png") && hrefs.contains(&"/fotos/notas.txt"),
             "{hrefs:?}"
@@ -3493,11 +3495,11 @@ mod tests {
         assert_eq!(b.images.len(), 1);
         // Without a trailing slash, a folder opens the same way.
         let b = Browser::with_images(60, 20, "/fotos", &mut l, true);
-        assert_eq!(b.page.title, "Índice de /fotos/");
+        assert_eq!(b.page().title, "Índice de /fotos/");
         // A text file is still text, even if it mentions <svg>.
         let b = Browser::with_images(60, 10, "/fotos/notas.txt", &mut l, true);
         assert!(b.images.is_empty());
-        assert!(b.page.plain().contains("Apuntes"));
+        assert!(b.page().plain().contains("Apuntes"));
     }
 
     #[test]
@@ -3638,11 +3640,11 @@ mod tests {
         let mut l = files();
         let b = Browser::new(80, 25, HOME, &mut l);
         assert_eq!(b.url, HOME);
-        let text = b.page.plain();
+        let text = b.page().plain();
         assert!(text.contains('█'));
         assert!(text.contains("IRON Browser"));
         assert!(
-            b.page
+            b.page()
                 .links
                 .iter()
                 .any(|l| l.href == "iron://ajustes#accesos")
@@ -3657,10 +3659,10 @@ mod tests {
         let mut l = files();
         let mut b = Browser::new(80, 25, "/www/a.html", &mut l);
         assert_eq!(b.url, "file:///www/a.html");
-        assert_eq!(b.page.title, "A");
+        assert_eq!(b.page().title, "A");
         keys(&mut b, &mut l, &[Key::Tab, Key::Enter]);
         assert_eq!(b.url, "file:///www/sub/b.html");
-        assert!(b.page.plain().contains("Pagina B"));
+        assert!(b.page().plain().contains("Pagina B"));
         keys(&mut b, &mut l, &[Key::Tab, Key::Enter]);
         assert_eq!(b.url, "file:///www/a.html");
         keys(&mut b, &mut l, &[Key::Char('b')]);
@@ -3675,7 +3677,7 @@ mod tests {
             .chain([Key::Enter])
             .collect();
         keys(&mut b, &mut l, &typed);
-        assert!(b.page.plain().contains("iron <host>"));
+        assert!(b.page().plain().contains("iron <host>"));
         // Missing files give an error page.
         let typed: Vec<Key> = "g/nada.html"
             .chars()
@@ -3683,7 +3685,7 @@ mod tests {
             .chain([Key::Enter])
             .collect();
         keys(&mut b, &mut l, &typed);
-        assert!(b.page.plain().contains("No such file or directory"));
+        assert!(b.page().plain().contains("No such file or directory"));
     }
 
     #[test]
@@ -3697,7 +3699,7 @@ mod tests {
             .collect();
         keys(&mut b, &mut l, &typed);
         assert_eq!(b.url, "https://search.brave.com/search?q=pan+de+masa+madre");
-        assert!(b.page.plain().contains("Sin conexión a Internet"));
+        assert!(b.page().plain().contains("Sin conexión a Internet"));
         let typed: Vec<Key> = "ggoogle.com"
             .chars()
             .map(Key::Char)
@@ -3705,7 +3707,7 @@ mod tests {
             .collect();
         keys(&mut b, &mut l, &typed);
         assert_eq!(b.url, "https://google.com/");
-        let text = b.page.plain();
+        let text = b.page().plain();
         assert!(text.contains("Sin conexión a Internet"), "{text}");
         assert!(text.contains("Dirección: https://google.com/"), "{text}");
         assert!(!b.handle(Key::Char('q'), &mut l));
@@ -3754,7 +3756,7 @@ mod tests {
             requests: Vec::new(),
         };
         let mut b = Browser::new(80, 25, "https://consent.example/ml", &mut w);
-        assert_eq!(b.page.title, "Consent");
+        assert_eq!(b.page().title, "Consent");
         assert_eq!(b.message, "TLS 1.3 · prueba");
         // The only focusable item is the submit button: POST, then a meta
         // refresh to the results.
@@ -3771,7 +3773,7 @@ mod tests {
             )
         );
         assert_eq!(b.url, "https://www.example/search?q=x");
-        assert_eq!(b.page.title, "Resultados");
+        assert_eq!(b.page().title, "Resultados");
         // Relative link.
         for k in [Key::Tab, Key::Enter] {
             assert!(b.handle(k, &mut w));
@@ -3795,7 +3797,7 @@ mod tests {
         // The home page search box goes through iron://buscar to Brave Search.
         let mut b = Browser::new(80, 25, HOME, &mut w);
         let first_field = b
-            .page
+            .page()
             .links
             .iter()
             .position(|l| l.href.starts_with("iron-form:"))
@@ -3815,11 +3817,11 @@ mod tests {
     fn scrolls_and_draws_status() {
         let mut l = files();
         let mut b = Browser::new(80, 10, "iron://demo", &mut l);
-        assert!(b.page.rows.len() > 8);
+        assert!(b.page().rows.len() > 8);
         keys(&mut b, &mut l, &[Key::Char(' ')]);
         assert_eq!(b.scroll, 7);
         keys(&mut b, &mut l, &[Key::End, Key::Down]);
-        assert_eq!(b.scroll, b.page.rows.len() - 8);
+        assert_eq!(b.scroll, b.page().rows.len() - 8);
         keys(&mut b, &mut l, &[Key::Home, Key::Char('g'), Key::Char('x')]);
         assert!(b.screen().contains("Ir a / buscar: x_"));
         keys(&mut b, &mut l, &[Key::Escape]);
@@ -3865,7 +3867,7 @@ mod tests {
                     <p><img class=no src='x.png' alt='oculto'> <span class=no>tapado</span> visto</p>";
         f.0.insert(String::from("/www/h.html"), Vec::from(page.as_bytes()));
         let b = Browser::with_images(60, 10, "/www/h.html", &mut f, true);
-        let text = b.page.plain();
+        let text = b.page().plain();
         assert!(text.contains("visto"), "{text}");
         assert!(
             !text.contains("oculto") && !text.contains("tapado"),

@@ -34,6 +34,12 @@ pub(crate) struct Deps {
     positional: Names,
     /// One of those has no name: it may be any element.
     above_any: bool,
+    /// Names of the elements that an element put after their siblings can
+    /// restyle: matching there counts from the end.
+    forward: Names,
+    /// The same, for those only named by their parent: `.list > :last-child`.
+    forward_under: Names,
+    forward_any: bool,
 }
 
 /// One `:has()`, as far as a change can reach it.
@@ -131,6 +137,7 @@ impl Deps {
     pub(crate) fn add(&mut self, selector: &Selector) {
         self.add_inside(selector, None);
         self.add_above(selector, false);
+        self.add_forward(selector);
     }
 
     /// `outer` names the element that the rightmost compound is on, or one
@@ -190,6 +197,20 @@ impl Deps {
     }
 }
 
+/// Whether what `c` matches depends on the siblings after it.
+fn looks_forward(c: &Compound) -> bool {
+    let beside = |how: &Combinator| matches!(how, Combinator::Next | Combinator::Later);
+    c.pseudos.iter().any(|p| {
+        // `:has(+ …)` asks a later sibling; what is under it is followed apart.
+        matches!(p, PseudoClass::Has(list) if list.iter().any(|(how, s)| {
+            beside(how) || s.parts.iter().skip(1).any(|(how, _)| beside(how))
+        })) || matches!(p, PseudoClass::Nth { from_end: true, .. })
+            || nested(p)
+                .iter()
+                .any(|s| s.parts.iter().any(|(_, c)| looks_forward(c)))
+    })
+}
+
 /// Whether what `c` matches depends on siblings or children.
 fn positioned(c: &Compound) -> bool {
     c.pseudos.iter().any(|p| {
@@ -208,6 +229,37 @@ impl Deps {
     /// Whether a change of `e`'s position can restyle what is under it.
     fn moves_below(&self, e: &ElementData) -> bool {
         self.above_any || !own_names(e).is_disjoint(&self.positional)
+    }
+
+    fn add_forward(&mut self, selector: &Selector) {
+        let parts = &selector.parts;
+        for (mut i, (_, c)) in parts.iter().enumerate() {
+            for s in c.pseudos.iter().flat_map(nested) {
+                if s.parts.len() > 1 {
+                    self.add_forward(s);
+                }
+            }
+            if !looks_forward(c) {
+                continue;
+            }
+            // This element, and the later siblings that hang on it.
+            loop {
+                let up = parts.get(i + 1);
+                match key(&parts[i].1) {
+                    Some(name) => drop(self.forward.insert(name)),
+                    None => match up.filter(|(how, _)| *how == Combinator::Child) {
+                        Some((_, parent)) if key(parent).is_some() => {
+                            self.forward_under.extend(key(parent));
+                        }
+                        _ => self.forward_any = true,
+                    },
+                }
+                if i == 0 || !matches!(parts[i].0, Combinator::Next | Combinator::Later) {
+                    break;
+                }
+                i -= 1;
+            }
+        }
     }
 
     fn add_above(&mut self, selector: &Selector, outer: bool) {
@@ -460,7 +512,23 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
             }
         } else {
             if deps.structural {
-                for c in elements(new, node) {
+                // Those that stay ahead of everything new or gone only see a
+                // change in what selectors count from the end.
+                let same = (elements(old, node).zip(elements(new, node)))
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let appended = same == elements(old, node).count();
+                let all = deps.forward_any
+                    || (new.element(node))
+                        .is_some_and(|e| !own_names(e).is_disjoint(&deps.forward_under));
+                for (i, c) in elements(new, node).enumerate() {
+                    let ahead = appended && i < same && !all;
+                    if ahead
+                        && (new.element(c))
+                            .is_none_or(|e| own_names(e).is_disjoint(&deps.forward))
+                    {
+                        continue;
+                    }
                     dirty[c.0] = true;
                     deep[c.0] |= new.element(c).is_some_and(|e| deps.moves_below(e));
                 }
@@ -627,6 +695,9 @@ mod tests {
              p:is(.c:has(span)){height:3px} .b:has(:empty) + p{width:9px} \
              .c > :has(.e){margin-top:2px} #x :has(~ span) p{height:6px} \
              :has(> [data-k='1']) > .d{height:7px} [lang=es] ~ p{width:6px}",
+            "li:last-child{color:red} .a:nth-last-child(2) + p{width:4px} .c > :last-child{height:1px} \
+             div:only-child span{width:3px} :is(.b:last-of-type .e){margin-top:5px} \
+             .d:nth-last-child(2) ~ span{height:8px} ul:last-child > li{width:9px}",
         ];
         let agent = parse_stylesheet(USER_AGENT_CSS);
         let env = Environment {
@@ -635,10 +706,10 @@ mod tests {
             reduced_motion: false,
         };
         let mut reused = 0;
-        for (mask, seed) in (1..128).flat_map(|mask| (1..5).map(move |seed| (mask, seed))) {
+        for (mask, seed) in (1..256).flat_map(|mask| (1..5).map(move |seed| (mask, seed))) {
             let mut sizes = BTreeMap::new();
-            let author: Vec<_> = (0..6)
-                .filter(|i| mask & (1 << i) != 0)
+            let author: Vec<_> = (0..sheets.len())
+                .filter(|i| mask & (1 << (i % 8)) != 0)
                 .map(|i| parse_stylesheet(sheets[i]))
                 .collect();
             let mut random = Random(seed * 0x9e37_79b9 + mask);

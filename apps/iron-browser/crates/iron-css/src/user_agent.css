@@ -64,7 +64,8 @@ input[type=hidden] { display: none !important }
 /* Scripts always run here; page styles must not bring this back. */
 noscript { display: none !important }
 [hidden]:not([hidden="until-found"]), dialog:not([open]), audio:not([controls]),
-area, param, source, track, col, colgroup { display: none }
+area, param, source, track, col, colgroup, [popover] { display: none }
+/* shortcut: showPopover sets `display` inline; no top layer, no `:popover-open`. */
 hgroup, menu, search, legend, optgroup, option, dialog { display: block }
 slot { display: contents }
 menu { margin: 16px 0; padding-left: 40px; list-style: none }

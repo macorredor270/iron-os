@@ -1661,3 +1661,49 @@ fn a_block_item_is_no_narrower_than_the_scroller_inside_it() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+#[test]
+fn a_generated_flex_box_centres_its_words() {
+    let html = "<style>body{margin:0}p{position:relative;width:200px;height:100px;margin:0}\
+                p::before{content:'ab';position:absolute;inset:0;display:flex;\
+                align-items:center;justify-content:center}</style><p></p>";
+    let l = run_sans(html, 400);
+    let label = &body(&l).children[0].children[0];
+    let line = &label.lines[0];
+    let text = &line.fragments[0].rect;
+    assert!(
+        (line.rect.y - (100 - line.rect.h) / 2).abs() <= 1,
+        "{line:?}"
+    );
+    assert!((text.x - (200 - text.w) / 2).abs() <= 1, "{text:?}");
+}
+
+#[test]
+fn a_grid_track_is_not_widened_by_a_box_that_scrolls_or_may_shrink() {
+    let wide =
+        "<pre style='margin:0;overflow:auto'><div style='width:900px;height:9px'></div></pre>";
+    let cases = [
+        "<PRE>",
+        "<div style='overflow:hidden'><PRE></div>",
+        "<div style='min-width:0'><PRE></div>",
+        "<div style='display:flex'><PRE></div>",
+        "<div style='display:flex'><div style='min-width:0'><PRE></div></div>",
+        "<div style='display:flex'><div style='overflow:hidden'><PRE></div></div>",
+        "<div style='display:grid'><PRE></div>",
+        "<div><div style='container-type:inline-size;overflow:hidden'><PRE></div></div>",
+        "<div style='min-width:0;display:flex'><PRE></div>",
+    ];
+    let mut bad = Vec::new();
+    for case in cases {
+        let html = alloc::format!(
+            "<style>body{{margin:0}}</style><div style='display:grid'><div id=a>x</div>{}</div>",
+            case.replace("<PRE>", wide)
+        );
+        let l = run_sans(&html, 400);
+        let got = body(&l).children[0].children[0].margin_box().w;
+        if got != 400 {
+            bad.push(alloc::format!("{got} {case}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

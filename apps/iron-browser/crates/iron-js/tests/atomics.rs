@@ -447,3 +447,31 @@ fn array_iterators_are_live() {
         "0,1|0,1;1,2|0,7|0,a;1,b"
     );
 }
+
+#[test]
+fn a_script_declares_no_name_twice() {
+    let mut engine = Engine::new(Limits::default());
+    engine
+        .eval("let a = 1; var b = 2; Object.defineProperty(globalThis, 'q', { value: 1 })")
+        .expect("first");
+    for clash in ["let a", "var a", "let b", "function a() {}", "var d; let q"] {
+        assert!(engine.eval(clash).is_err(), "{clash}");
+    }
+    engine
+        .eval("var b; let c; { function a() {} } var d = 1")
+        .expect("no clash");
+}
+
+#[test]
+fn a_strict_callee_throws() {
+    assert_eq!(
+        text(
+            "function f() { 'use strict'; return arguments } const a = f(1), b = f(); \
+             const d = Object.getOwnPropertyDescriptor(a, 'callee'); \
+             const t = d.get; let r; try { a.callee; r = 'read' } catch (e) { r = e.name } \
+             [r, t === d.set, t === Object.getOwnPropertyDescriptor(b, 'callee').get, \
+              Object.isFrozen(t), t.name.length, t.length, d.configurable].join()"
+        ),
+        "TypeError,true,true,true,0,0,false"
+    );
+}

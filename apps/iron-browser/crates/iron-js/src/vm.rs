@@ -369,6 +369,8 @@ pub struct Engine {
     pub(crate) heap: Heap,
     /// `let`, `const` and classes at the top level of scripts.
     lexicals: BTreeMap<String, Value>,
+    /// The names scripts declared with `var` or `function`.
+    script_vars: alloc::collections::BTreeSet<String>,
     /// Counts the declarations that may hide a global an instruction cached.
     lexical_stamp: u32,
     /// `Array.prototype.pop` and `push`, by their number of arguments.
@@ -469,6 +471,7 @@ impl Engine {
         let mut engine = Engine {
             heap,
             lexicals: BTreeMap::new(),
+            script_vars: Default::default(),
             lexical_stamp: 0,
             array_methods: [None; 2],
             global_object,
@@ -977,9 +980,51 @@ impl Engine {
         // The tree is freed before the script runs.
         let chunk = {
             let program = crate::parser::parse_from(source, stack).map_err(Unwind::Error)?;
-            crate::compiler::Compiler::compile_program(&program, stack).map_err(Unwind::Error)?
+            let chunk = crate::compiler::Compiler::compile_program(&program, stack)
+                .map_err(Unwind::Error)?;
+            self.declare_script(&program)?;
+            chunk
         };
         self.run_chunk(chunk)
+    }
+
+    /// The standard's GlobalDeclarationInstantiation: a script whose names
+    /// clash with what is there declares nothing and does not run.
+    fn declare_script(&mut self, program: &crate::ast::Program) -> Result<(), Unwind> {
+        let taken = self.lexicals.keys().cloned().collect();
+        let [lexical, vars, functions] = crate::compiler::Compiler::script_names(program, taken);
+        let global = self.global_object;
+        let clash = |name: &String| {
+            broken(&alloc::format!(
+                "SyntaxError: `{name}` has already been declared"
+            ))
+        };
+        for name in &lexical {
+            if self.lexicals.contains_key(name)
+                || self.script_vars.contains(name)
+                || matches!(self.heap.attributes(global, name), Some(a) if !a.configurable)
+            {
+                return Err(clash(name));
+            }
+        }
+        if let Some(name) = vars.iter().find(|name| self.lexicals.contains_key(*name)) {
+            return Err(clash(name));
+        }
+        let open = self.extensible(global)?;
+        let refused = vars
+            .iter()
+            .find(|name| match self.heap.attributes(global, name) {
+                None => !open,
+                Some(a) => {
+                    functions.contains(name) && !a.configurable && !(a.writable && a.enumerable)
+                }
+            });
+        if let Some(name) = refused {
+            let message = alloc::format!("cannot declare the global `{name}`");
+            return Err(type_error(&message));
+        }
+        self.script_vars.extend(vars);
+        Ok(())
     }
 
     fn run_chunk(&mut self, chunk: Chunk) -> Result<Value, Unwind> {
@@ -2369,6 +2414,19 @@ impl Engine {
                 let class = frame.top_object()?;
                 self.define_class(class, parent)?;
             }
+            Op::HidePrivate => {
+                let class = frame.top_object()?;
+                if let Value::Object(prototype) = self.heap.get_property(class, "prototype") {
+                    let kept = self.heap.alloc_plain();
+                    self.heap.move_private(prototype, kept);
+                    self.heap
+                        .set_hidden_property(prototype, "$private", Value::Object(kept));
+                }
+            }
+            Op::InitPrivate => {
+                let (_, home) = home_env(&frame.env)?;
+                self.give_private(home, &frame.top())?;
+            }
             Op::InitFields => {
                 let this = frame.pop();
                 let (_, home) = home_env(&frame.env)?;
@@ -2895,6 +2953,18 @@ impl Engine {
                 None => Ok(Value::Undefined),
             },
         }
+    }
+
+    /// The private methods of the class whose prototype is `home`, to `this`.
+    #[inline(never)]
+    fn give_private(&mut self, home: ObjId, this: &Value) -> Result<(), Unwind> {
+        if let Some(Slot::Data(Value::Object(kept))) = self.heap.own(home, "$private")
+            && let &Value::Object(this) = this
+            && !self.heap.copy_private(kept, this)
+        {
+            return Err(type_error("private methods are already there"));
+        }
+        Ok(())
     }
 
     /// The proxy a prototype chain ends in, which answers for the rest.
@@ -3506,7 +3576,9 @@ impl Engine {
             if proto.uses_arguments {
                 // shortcut: not linked to the parameters.
                 let list = self.heap.alloc_arguments(args.clone());
-                if !proto.strict {
+                if proto.strict {
+                    self.poison_callee(list)?;
+                } else {
                     self.heap
                         .set_hidden_property(list, "callee", Value::Object(id));
                 }
@@ -4914,6 +4986,25 @@ fn restricted(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, Js
     ))
 }
 
+impl Engine {
+    /// `callee` of a strict function's `arguments`: reading or writing it
+    /// throws, through the one %ThrowTypeError% of the engine.
+    fn poison_callee(&mut self, list: ObjId) -> Result<(), Unwind> {
+        let thrower = self
+            .heap
+            .get_property(Proto::Function.id(), "$ThrowTypeError");
+        let attr = Attr {
+            configurable: false,
+            ..Attr::hidden()
+        };
+        for getter in [true, false] {
+            self.heap
+                .define_accessor(list, "callee", thrower.clone(), getter, attr);
+        }
+        Ok(())
+    }
+}
+
 /// The methods the machine itself depends on.
 fn install_core(engine: &mut Engine) {
     engine
@@ -4939,7 +5030,16 @@ fn install_core(engine: &mut Engine) {
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
     }
-    let thrower = Value::Object(engine.heap.alloc_native("", restricted));
+    // %ThrowTypeError%: one frozen function, here and on strict `arguments`.
+    let id = engine.heap.alloc_native("", restricted);
+    crate::stdlib::constant(engine, id, "length", Value::Number(0.0));
+    crate::stdlib::constant(engine, id, "name", Value::str(""));
+    // An ordinary native refuses nothing.
+    let _ = engine.prevent_extensions(id);
+    let thrower = Value::Object(id);
+    engine
+        .heap
+        .set_hidden_property(Proto::Function.id(), "$ThrowTypeError", thrower.clone());
     for name in ["caller", "arguments"] {
         for getter in [true, false] {
             let id = Proto::Function.id();
