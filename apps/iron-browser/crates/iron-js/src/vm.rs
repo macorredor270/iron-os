@@ -4965,17 +4965,9 @@ impl Engine {
     /// `callee` of a strict function's `arguments`: reading or writing it
     /// throws, through the one %ThrowTypeError% of the engine.
     fn poison_callee(&mut self, list: ObjId) -> Result<(), Unwind> {
-        const KEPT: &str = "$ThrowTypeError";
-        let home = Proto::Function.id();
-        let mut thrower = self.heap.get_property(home, KEPT);
-        if thrower == Value::Undefined {
-            let id = self.heap.alloc_native("", restricted);
-            crate::stdlib::constant(self, id, "length", Value::Number(0.0));
-            crate::stdlib::constant(self, id, "name", Value::str(""));
-            self.prevent_extensions(id)?;
-            thrower = Value::Object(id);
-            self.heap.set_hidden_property(home, KEPT, thrower.clone());
-        }
+        let thrower = self
+            .heap
+            .get_property(Proto::Function.id(), "$ThrowTypeError");
         let attr = Attr {
             configurable: false,
             ..Attr::hidden()
@@ -5013,7 +5005,16 @@ fn install_core(engine: &mut Engine) {
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);
     }
-    let thrower = Value::Object(engine.heap.alloc_native("", restricted));
+    // %ThrowTypeError%: one frozen function, here and on strict `arguments`.
+    let id = engine.heap.alloc_native("", restricted);
+    crate::stdlib::constant(engine, id, "length", Value::Number(0.0));
+    crate::stdlib::constant(engine, id, "name", Value::str(""));
+    // An ordinary native refuses nothing.
+    let _ = engine.prevent_extensions(id);
+    let thrower = Value::Object(id);
+    engine
+        .heap
+        .set_hidden_property(Proto::Function.id(), "$ThrowTypeError", thrower.clone());
     for name in ["caller", "arguments"] {
         for getter in [true, false] {
             let id = Proto::Function.id();
