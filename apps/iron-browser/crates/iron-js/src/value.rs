@@ -1240,6 +1240,10 @@ impl Heap {
                 // Closures share their scopes: each is walked once.
                 Some(env) if env.seen.replace(self.collections) == self.collections => {}
                 Some(env) => {
+                    // A recycled frame a closure kept has the room of a bigger one.
+                    if let Ok(mut values) = env.values.try_borrow_mut() {
+                        values.shrink_to_fit();
+                    }
                     for value in env.values.borrow().iter() {
                         push(&mut work, value);
                     }
