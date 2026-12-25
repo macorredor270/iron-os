@@ -928,18 +928,27 @@ fn map(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
     let callback = crate::stdlib::callback(e, args, 0)?;
     let mut out = Vec::new();
-    for (index, value) in view.values().into_iter().enumerate() {
+    for index in 0..view.len {
+        let value = current(e, &this, index)?;
         let call = alloc::vec![value, Value::Number(index as f64), this.clone()];
         out.push(e.call_function(callback.clone(), argument(args, 1), call)?);
     }
     species_from(e, &this, &out)
 }
 
+/// An element as it is now: a callback may write, resize or detach.
+fn current(e: &Engine, this: &Value, index: usize) -> Result<Value, JsError> {
+    let view = typed(e, this)?;
+    let value = (!out_of_bounds(&view)).then(|| view.get(index)).flatten();
+    Ok(value.unwrap_or(Value::Undefined))
+}
+
 fn filter(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
     let callback = crate::stdlib::callback(e, args, 0)?;
     let mut out = Vec::new();
-    for (index, value) in view.values().into_iter().enumerate() {
+    for index in 0..view.len {
+        let value = current(e, &this, index)?;
         let call = alloc::vec![value.clone(), Value::Number(index as f64), this.clone()];
         if e.call_function(callback.clone(), argument(args, 1), call)?
             .truthy()
