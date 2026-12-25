@@ -223,6 +223,25 @@ impl Compiler {
             .map_or_else(Vec::new, |scope| scope.names.into_keys().collect())
     }
 
+    /// What a script declares at its top: lexical, `var`-scoped and function
+    /// names. A block function does not stand against a name in `taken`.
+    pub(crate) fn script_names(program: &Program, taken: Vec<String>) -> [Vec<String>; 3] {
+        let mut vars = Compiler::new();
+        vars.scopes.push(Scope::function());
+        vars.strict = has_use_strict(&program.body);
+        vars.hoist_vars(&program.body, taken);
+        let names = vars.scopes.pop().map(|scope| scope.names.into_keys());
+        let functions = program
+            .body
+            .iter()
+            .filter(|s| matches!(s, Stmt::Function(_)));
+        [
+            lexical_names(&program.body),
+            names.into_iter().flatten().collect(),
+            functions.flat_map(crate::parser::declared_names).collect(),
+        ]
+    }
+
     /// The code of a direct `eval`. The global `scope` holds an object with
     /// the names it sees.
     pub fn compile_eval(
