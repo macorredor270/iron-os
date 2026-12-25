@@ -672,7 +672,7 @@ extern "C" fn run() -> i32 {
         if !b.message.is_empty() {
             err(&format!("{}\n", b.message));
         }
-        out(&b.page.plain());
+        out(&b.page().plain());
         return 0;
     }
     interactive(&start)
