@@ -775,8 +775,8 @@ impl Parser {
     fn at_using(&self) -> Option<bool> {
         let is_async = self.at_kw(Keyword::Await);
         let at = usize::from(is_async);
-        let (word, name) = (&self.at(at).kind, self.at(at + 1));
-        (matches!(word, TokenKind::Ident(w) if w == "using")
+        let name = self.at(at + 1);
+        (self.is_using(at)
             && matches!(name.kind, TokenKind::Ident(_))
             && !name.nl_before
             && matches!(self.at(at + 2).kind, TokenKind::Punct(Punct::Assign)))
@@ -834,13 +834,20 @@ impl Parser {
         Ok(releasing(is_async, block))
     }
 
+    /// The word `using` itself: one spelled with escapes is only a name.
+    fn is_using(&self, offset: usize) -> bool {
+        let token = self.at(offset);
+        matches!(&token.kind, TokenKind::Ident(w) if w == "using")
+            && token.span.end - token.span.start == 5
+    }
+
     /// `using x of` or `await using x of` as the head of a loop. `using of`
     /// alone is the name `using`.
     fn at_using_of(&self) -> Option<bool> {
         let is_async = self.at_kw(Keyword::Await);
         let at = usize::from(is_async);
         let word = |offset: usize, text: &str| matches!(&self.at(offset).kind, TokenKind::Ident(w) if w == text);
-        (word(at, "using")
+        (self.is_using(at)
             && matches!(self.at(at + 1).kind, TokenKind::Ident(_))
             && !self.at(at + 1).nl_before
             && word(at + 2, "of")
@@ -1025,6 +1032,17 @@ impl Parser {
         ]))
     }
 
+    fn check_head(&self, pattern: &Pattern, body: &Stmt) -> Result<(), JsError> {
+        let (mut names, mut vars) = (Vec::new(), Vec::new());
+        bound(pattern, &mut names);
+        var_names(body, &mut vars);
+        let twice = (1..names.len()).any(|at| names[at..].contains(&names[at - 1]));
+        if twice || vars.iter().any(|name| names.contains(name)) {
+            return Err(self.error("this name is already declared"));
+        }
+        Ok(())
+    }
+
     fn parse_loop_body(&mut self) -> Result<Stmt, JsError> {
         self.targets.push((None, true));
         let body = self.parse_repeated_body();
@@ -1179,6 +1197,7 @@ impl Parser {
             let right = self.parse_assignment()?;
             self.expect_punct(Punct::RParen)?;
             let body = self.parse_loop_body()?;
+            self.check_head(&Pattern::Ident(name.clone()), &body)?;
             let held = Stmt::Var(VarDecl {
                 kind: VarKind::Const,
                 decls: vec![used(&name)],
@@ -1250,6 +1269,9 @@ impl Parser {
             };
             if self.at_kw(Keyword::In) || self.at_ident("of") {
                 let of = self.at_ident("of");
+                if first_decl.init.is_some() && (of || kind != VarKind::Var) {
+                    return Err(self.error("this loop's binding takes no value"));
+                }
                 self.bump();
                 let right = if of {
                     self.parse_assignment()?
@@ -1258,6 +1280,9 @@ impl Parser {
                 };
                 self.expect_punct(Punct::RParen)?;
                 let body = self.parse_loop_body()?;
+                if kind != VarKind::Var {
+                    self.check_head(&first_decl.pattern, &body)?;
+                }
                 return Ok(Stmt::ForInOf {
                     left: Box::new(ForInit::Var(VarDecl {
                         kind,
@@ -1321,6 +1346,13 @@ impl Parser {
         };
         self.expect_punct(Punct::RParen)?;
         let body = self.parse_loop_body()?;
+        if let ForInit::Var(declaration) = &init
+            && declaration.kind != VarKind::Var
+        {
+            for declarator in &declaration.decls {
+                self.check_head(&declarator.pattern, &body)?;
+            }
+        }
         Ok(Stmt::For {
             init: Some(Box::new(init)),
             test: test.map(Box::new),

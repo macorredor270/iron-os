@@ -1268,6 +1268,25 @@ impl Compiler {
 
     /// `for (const x of …)` / `for (let k in …)`: the body runs in a fresh
     /// environment each iteration, so closures keep that iteration's value.
+    /// The expression a `for-in` or `for-of` walks: the names the loop
+    /// declares are already in scope there, and not yet initialised.
+    fn head_expression(
+        &mut self,
+        declaration: Option<&VarDecl>,
+        right: &Expr,
+    ) -> Result<(), JsError> {
+        let Some(declaration) = declaration.filter(|d| d.kind != VarKind::Var) else {
+            return self.expression(right);
+        };
+        self.push_block();
+        for declarator in &declaration.decls {
+            self.declare_pattern_lets(&declarator.pattern);
+        }
+        let result = self.expression(right);
+        self.scopes.pop();
+        result
+    }
+
     fn for_in_of_let(
         &mut self,
         declaration: &VarDecl,
@@ -1285,7 +1304,7 @@ impl Compiler {
         self.chunk.push(Op::LoopEnter(spec_index));
         // The iterator state lives in the loop environment and is copied into
         // each iteration, so `IterNext` always finds it in the current frame.
-        self.expression(right)?;
+        self.head_expression(Some(declaration), right)?;
         self.chunk
             .push(if of { Op::IterNew } else { Op::ForInKeys });
         let iter = self.temporary();
@@ -1816,7 +1835,11 @@ impl Compiler {
         body: &Stmt,
     ) -> Result<(), JsError> {
         self.push_block();
-        self.expression(right)?;
+        let declaration = match left {
+            ForInit::Var(declaration) => Some(declaration),
+            _ => None,
+        };
+        self.head_expression(declaration, right)?;
         self.chunk
             .push(if of { Op::IterNew } else { Op::ForInKeys });
         let iter = self.temporary();
