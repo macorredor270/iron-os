@@ -614,15 +614,18 @@ impl Gui {
         let places = self.browser.places.borrow();
         let light = places.light();
         let mut zones = Zones::new();
-        let names: Vec<chrome::Label<'_>> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                let b = tab.browser.as_deref().unwrap_or(&self.browser);
+        let browsers = || (self.tabs.iter()).map(|t| t.browser.as_deref().unwrap_or(&self.browser));
+        // From the document: the text page would be laid out for it.
+        let titles: Vec<String> = browsers()
+            .map(|b| crate::text::document_title(b.dom()))
+            .collect();
+        let names: Vec<chrome::Label<'_>> = browsers()
+            .zip(&titles)
+            .map(|(b, title)| {
                 let url = b.loading().unwrap_or(&b.url);
                 let site = crate::browser::origin(url);
                 chrome::Label {
-                    title: &b.page.title,
+                    title,
                     url,
                     icon: site.and_then(|site| places.icon_of(&site)?.clone()),
                     loading: b.loading().map(|_| self.phase),
@@ -924,7 +927,7 @@ impl Gui {
                 self.set_zoom(zoom);
             }
             Shortcut::Bookmark => {
-                let (url, title) = (self.browser.url.clone(), self.browser.page.title.clone());
+                let (url, title) = (self.browser.url.clone(), crate::text::document_title(self.browser.dom()));
                 let mut places = self.browser.places.borrow_mut();
                 places.toggle_mark(&url, &title);
                 loader.store(&crate::settings::save(&places));
@@ -1822,7 +1825,7 @@ mod tests {
         }
         // At its end the box lets the page go on.
         assert!(gui.scroll > 0);
-        let title = gui.browser.page.title.clone();
+        let title = gui.browser.page().title.clone();
         assert!(title.ends_with("true"), "{title}");
     }
 
@@ -2058,11 +2061,11 @@ mod tests {
         gui.browser
             .open(classify_input("https://a.test/"), &mut net, true);
         gui.tick(&mut net);
-        assert!(gui.browser.loading().is_some() && gui.browser.page.title != "listo");
+        assert!(gui.browser.loading().is_some() && gui.browser.page().title != "listo");
         net.answers = true;
         gui.tick(&mut net);
         assert!(gui.browser.loading().is_none());
-        assert_eq!(gui.browser.page.title, "listo");
+        assert_eq!(gui.browser.page().title, "listo");
         // Page, sheet, script and the site's picture: each once.
         assert!(net.starts <= 4, "{}", net.starts);
     }
@@ -2126,7 +2129,7 @@ mod tests {
         assert!(gui.tick(&mut slow).redrawn);
         assert_eq!(gui.browser.url, "https://a.test/");
         gui.handle(Event::Shortcut(Shortcut::Back), &mut slow);
-        assert_eq!(gui.browser.page.title, "Antes");
+        assert_eq!(gui.browser.page().title, "Antes");
     }
 
     #[test]

@@ -132,13 +132,14 @@ impl Window {
         let title_bar = title_rect(self.rect, border);
         match &mut self.content {
             Content::Browser(gui) => {
-                let title = if gui.browser.page.title.is_empty() {
-                    &gui.browser.url
+                let title = iron_browser_core::text::document_title(gui.browser.dom());
+                let title = if title.is_empty() {
+                    gui.browser.url.clone()
                 } else {
-                    &gui.browser.page.title
+                    title
                 };
-                if self.title != *title {
-                    self.title = title.clone();
+                if self.title != title {
+                    self.title = title;
                     // The bars show titles too: the caller damages them.
                     damage::add(damage, screen, title_bar);
                 }
