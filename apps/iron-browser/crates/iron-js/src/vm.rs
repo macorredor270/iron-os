@@ -369,6 +369,8 @@ pub struct Engine {
     pub(crate) heap: Heap,
     /// `let`, `const` and classes at the top level of scripts.
     lexicals: BTreeMap<String, Value>,
+    /// The names scripts declared with `var` or `function`.
+    script_vars: alloc::collections::BTreeSet<String>,
     /// Counts the declarations that may hide a global an instruction cached.
     lexical_stamp: u32,
     /// `Array.prototype.pop` and `push`, by their number of arguments.
@@ -469,6 +471,7 @@ impl Engine {
         let mut engine = Engine {
             heap,
             lexicals: BTreeMap::new(),
+            script_vars: Default::default(),
             lexical_stamp: 0,
             array_methods: [None; 2],
             global_object,
@@ -977,9 +980,51 @@ impl Engine {
         // The tree is freed before the script runs.
         let chunk = {
             let program = crate::parser::parse_from(source, stack).map_err(Unwind::Error)?;
-            crate::compiler::Compiler::compile_program(&program, stack).map_err(Unwind::Error)?
+            let chunk = crate::compiler::Compiler::compile_program(&program, stack)
+                .map_err(Unwind::Error)?;
+            self.declare_script(&program)?;
+            chunk
         };
         self.run_chunk(chunk)
+    }
+
+    /// The standard's GlobalDeclarationInstantiation: a script whose names
+    /// clash with what is there declares nothing and does not run.
+    fn declare_script(&mut self, program: &crate::ast::Program) -> Result<(), Unwind> {
+        let taken = self.lexicals.keys().cloned().collect();
+        let [lexical, vars, functions] = crate::compiler::Compiler::script_names(program, taken);
+        let global = self.global_object;
+        let clash = |name: &String| {
+            broken(&alloc::format!(
+                "SyntaxError: `{name}` has already been declared"
+            ))
+        };
+        for name in &lexical {
+            if self.lexicals.contains_key(name)
+                || self.script_vars.contains(name)
+                || matches!(self.heap.attributes(global, name), Some(a) if !a.configurable)
+            {
+                return Err(clash(name));
+            }
+        }
+        if let Some(name) = vars.iter().find(|name| self.lexicals.contains_key(*name)) {
+            return Err(clash(name));
+        }
+        let open = self.extensible(global)?;
+        let refused = vars
+            .iter()
+            .find(|name| match self.heap.attributes(global, name) {
+                None => !open,
+                Some(a) => {
+                    functions.contains(name) && !a.configurable && !(a.writable && a.enumerable)
+                }
+            });
+        if let Some(name) = refused {
+            let message = alloc::format!("cannot declare the global `{name}`");
+            return Err(type_error(&message));
+        }
+        self.script_vars.extend(vars);
+        Ok(())
     }
 
     fn run_chunk(&mut self, chunk: Chunk) -> Result<Value, Unwind> {

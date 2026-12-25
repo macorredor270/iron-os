@@ -447,3 +447,17 @@ fn array_iterators_are_live() {
         "0,1|0,1;1,2|0,7|0,a;1,b"
     );
 }
+
+#[test]
+fn a_script_declares_no_name_twice() {
+    let mut engine = Engine::new(Limits::default());
+    engine
+        .eval("let a = 1; var b = 2; Object.defineProperty(globalThis, 'q', { value: 1 })")
+        .expect("first");
+    for clash in ["let a", "var a", "let b", "function a() {}", "var d; let q"] {
+        assert!(engine.eval(clash).is_err(), "{clash}");
+    }
+    engine
+        .eval("var b; let c; { function a() {} } var d = 1")
+        .expect("no clash");
+}
