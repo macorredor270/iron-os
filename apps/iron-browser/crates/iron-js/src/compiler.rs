@@ -884,8 +884,14 @@ impl Compiler {
         }
         // A sloppy eval's `var` may not redeclare a lexical name on its way out.
         for scope in self.scopes.iter().rev() {
-            for name in scope.lets.iter().chain(&scope.consts) {
-                source.push_str(&alloc::format!("'@lex {name}':0,"));
+            for (name, slot) in &scope.names {
+                // `lets` forgets a name once it is initialised; its slot is kept.
+                if scope.lets.contains(name)
+                    || scope.consts.contains(name)
+                    || self.let_slots.contains(slot)
+                {
+                    source.push_str(&alloc::format!("'@lex {name}':0,"));
+                }
             }
             if scope.is_function || scope.is_var {
                 break;
@@ -2243,7 +2249,13 @@ impl Compiler {
                 match &handler.param {
                     Some(pattern) => {
                         let thrown = self.temporary();
-                        self.declare_pattern_lets(pattern);
+                        // A plain catch parameter is not lexical to a sloppy `eval`.
+                        match pattern {
+                            Pattern::Ident(name) => {
+                                self.declare(name);
+                            }
+                            _ => self.declare_pattern_lets(pattern),
+                        }
                         self.chunk.push(Op::SetLocal(thrown));
                         self.chunk.push(Op::Pop);
                         self.destructure(pattern, thrown)?;
@@ -2296,7 +2308,13 @@ impl Compiler {
             match &handler.param {
                 Some(pattern) => {
                     let thrown = self.temporary();
-                    self.declare_pattern_lets(pattern);
+                    // A plain catch parameter is not lexical to a sloppy `eval`.
+                    match pattern {
+                        Pattern::Ident(name) => {
+                            self.declare(name);
+                        }
+                        _ => self.declare_pattern_lets(pattern),
+                    }
                     self.chunk.push(Op::SetLocal(thrown));
                     self.chunk.push(Op::Pop);
                     self.destructure(pattern, thrown)?;
