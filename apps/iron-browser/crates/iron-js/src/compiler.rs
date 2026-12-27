@@ -4051,7 +4051,13 @@ impl Compiler {
         let mut length = None;
         // From the first default on, a parameter is uninitialised until its
         // turn: its argument waits in a temporary.
-        let first_expr = function.params.iter().position(pattern_has_expr);
+        // A literal default can observe nothing, and costs nothing this way.
+        let first_expr = function.params.iter().position(|p| {
+            pattern_has_expr(p)
+                && !matches!(p, Pattern::Default { target, value }
+                    if matches!(**target, Pattern::Ident(_))
+                        && matches!(**value, Expr::Number(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null))
+        });
         let mut waiting: Vec<u16> = Vec::new();
         for (index, parameter) in function.params.iter().enumerate() {
             let (name, unpacks) = match parameter {
