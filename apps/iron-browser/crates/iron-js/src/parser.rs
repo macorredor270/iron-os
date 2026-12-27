@@ -135,6 +135,10 @@ pub struct Parser {
     /// Set while parsing the init of a `for` head, where `in` is not an
     /// operator but the separator of `for-in`.
     no_in: bool,
+    /// Inside a function body, where `return` is allowed.
+    returns: bool,
+    /// Inside a class static block, where `await` is not to be had.
+    static_block: bool,
     /// Inside a field initialiser, where `arguments` is an early error.
     field_value: bool,
     /// Private names used and not yet found declared by a class around.
@@ -218,6 +222,8 @@ impl Parser {
             shed: None,
             interned: Interned::default(),
             no_in: false,
+            returns: false,
+            static_block: false,
             field_value: false,
             private_uses: Vec::new(),
             private_scopes: Vec::new(),
@@ -362,6 +368,7 @@ impl Parser {
             Await::Name
         };
         let field = core::mem::replace(&mut self.field_value, false);
+        let static_block = core::mem::replace(&mut self.static_block, false);
         let targets = core::mem::take(&mut self.targets);
         let parts = self.within(generator, awaiting, |parser| {
             let start = parser.pos;
@@ -373,6 +380,7 @@ impl Parser {
             Ok((params, body))
         });
         self.field_value = field;
+        self.static_block = static_block;
         self.targets = targets;
         parts
     }
@@ -555,6 +563,9 @@ impl Parser {
                 })
             }
             TokenKind::Keyword(Keyword::Return) => {
+                if !self.returns {
+                    return Err(self.error("`return` is only valid in a function"));
+                }
                 self.bump();
                 let argument = if self.at_statement_end() || self.at_punct(Punct::Semicolon) {
                     None
@@ -721,7 +732,17 @@ impl Parser {
 
     /// A function's body, where functions are declared like `var`s.
     fn parse_body(&mut self) -> Result<Vec<Stmt>, JsError> {
-        let body = self.parse_braces()?;
+        let returns = core::mem::replace(&mut self.returns, true);
+        // Still marked: an arrow's body, where `await` is a name again.
+        let body = if core::mem::take(&mut self.static_block) {
+            let body = self.within(false, Await::Name, Self::parse_braces);
+            self.static_block = true;
+            body
+        } else {
+            self.parse_braces()
+        };
+        self.returns = returns;
+        let body = body?;
         self.check_declarations(&[&body], true)?;
         Ok(body)
     }
@@ -952,7 +973,16 @@ impl Parser {
                 return Err(self.error("a function declaration cannot be here"));
             }
             function @ Stmt::Function(_) => Stmt::Block(alloc::vec![function]),
-            other => other,
+            other => {
+                let mut inner = &other;
+                while let Stmt::Labeled { body, .. } = inner {
+                    if matches!(**body, Stmt::Function(_)) {
+                        return Err(self.error("a labelled function cannot be here"));
+                    }
+                    inner = body;
+                }
+                other
+            }
         })
     }
 
@@ -1435,6 +1465,23 @@ impl Parser {
                 None
             };
             let body = self.parse_block()?;
+            if let Some(pattern) = &param {
+                let mut names = Vec::new();
+                bound(pattern, &mut names);
+                let lexical = |s: &Stmt| {
+                    matches!(s, Stmt::Function(_) | Stmt::Class(_))
+                        || matches!(s, Stmt::Var(d) if d.kind != VarKind::Var)
+                };
+                let taken: Vec<String> = body
+                    .iter()
+                    .filter(|s| lexical(s))
+                    .flat_map(declared_names)
+                    .collect();
+                let twice = |(i, n): (usize, &String)| names[..i].contains(n) || taken.contains(n);
+                if names.iter().enumerate().any(twice) {
+                    return Err(self.error("this name is already declared"));
+                }
+            }
             Some(match param {
                 // Each pass of a loop needs its own variable.
                 Some(pattern) if self.loops > 0 && self.functions > before => {
@@ -1618,12 +1665,18 @@ impl Parser {
                 let mut body = Vec::new();
                 let context = self.enter_function(true);
                 let targets = core::mem::take(&mut self.targets);
-                while !self.eat_punct(Punct::RBrace) {
-                    if self.peek().is_eof() {
-                        return Err(self.error("unterminated static block"));
+                let outer = (self.returns, self.static_block, self.field_value);
+                (self.returns, self.static_block, self.field_value) = (false, true, true);
+                self.within(false, Await::Keyword, |parser| {
+                    while !parser.eat_punct(Punct::RBrace) {
+                        if parser.peek().is_eof() {
+                            return Err(parser.error("unterminated static block"));
+                        }
+                        body.push(parser.parse_statement()?);
                     }
-                    body.push(self.parse_statement()?);
-                }
+                    parser.check_declarations(&[&body], true)
+                })?;
+                (self.returns, self.static_block, self.field_value) = outer;
                 self.leave_function(context);
                 self.targets = targets;
                 members.push(class_initialiser(true, PropKey::Ident(String::new()), body));
@@ -2652,6 +2705,9 @@ impl Parser {
             });
         }
         if self.at_kw(Keyword::Await) {
+            if self.static_block {
+                return Err(self.error("`await` is not allowed in a static block"));
+            }
             self.bump();
             self.saw_await = true;
             let arg = self.parse_unary()?;
