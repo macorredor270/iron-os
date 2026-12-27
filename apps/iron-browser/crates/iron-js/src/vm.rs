@@ -2576,6 +2576,16 @@ impl Engine {
                 frame.delegate = Some((iterator, next, Wait::Next));
                 return Ok(Exit::Await(self.promise_of(result)));
             }
+            Op::ToKeyFor(slot) => {
+                if matches!(frame.top(), Value::Object(_)) {
+                    if frame.env.get(slot).is_nullish() {
+                        return Err(type_error("cannot read a property of null or undefined"));
+                    }
+                    let key = frame.pop();
+                    let key = self.key_of(&key)?;
+                    frame.push(Value::str(&key));
+                }
+            }
             Op::ToKey => {
                 if matches!(frame.top(), Value::Object(_)) {
                     let key = frame.pop();
