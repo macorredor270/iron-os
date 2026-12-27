@@ -175,6 +175,11 @@ fn property_is_enumerable(engine: &mut Engine, this: Value, args: &[Value]) -> R
 
 fn is_prototype_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let mut current = argument(args, 0);
+    if !matches!(current, Value::Object(id) if !matches!(engine.heap().get(id), Some(Object::Symbol { .. })))
+    {
+        return Ok(Value::Bool(false));
+    }
+    let this = Value::Object(to_object(engine, &this)?);
     // The same cap as the prototype chain itself.
     for _ in 0..1000 {
         let Value::Object(id) = current else {
@@ -236,9 +241,20 @@ fn get_proto(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 }
 
 fn set_proto(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    if matches!(this, Value::Undefined | Value::Null | Value::Tdz) {
+        return fail("TypeError: Cannot convert undefined or null to object");
+    }
     let prototype = argument(args, 0);
+    let valid_proto = match prototype {
+        Value::Null => true,
+        Value::Object(p) => !matches!(engine.heap().get(p), Some(Object::Symbol { .. })),
+        _ => false,
+    };
+    if !valid_proto {
+        return Ok(Value::Undefined);
+    }
     if let Value::Object(id) = this
-        && matches!(prototype, Value::Object(_) | Value::Null)
+        && !matches!(engine.heap().get(id), Some(Object::Symbol { .. }))
     {
         let done = engine.set_prototype_of(id, prototype);
         if !done.map_err(|unwind| engine.js_error(unwind))? {
@@ -251,8 +267,8 @@ fn set_proto(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 /// `__defineGetter__` and `__defineSetter__`.
 fn define_accessor<const GETTER: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let id = to_object(engine, &this)?;
-    let key = key_of(engine, &argument(args, 0))?;
     let function = crate::stdlib::callback(engine, args, 1)?;
+    let key = key_of(engine, &argument(args, 0))?;
     // The ordinary [[DefineOwnProperty]], so that proxies and fixed properties answer.
     let attributes = engine.heap_mut().alloc_plain();
     let name = if GETTER { "get" } else { "set" };
@@ -314,7 +330,12 @@ pub(crate) fn install(engine: &mut Engine) {
     crate::proxy::install(engine, &Value::Object(object));
     let heap = engine.heap_mut();
     for (function, getter) in [(get_proto as NativeFn, true), (set_proto, false)] {
-        let native = Value::Object(heap.alloc_native("__proto__", function));
+        let label = if getter {
+            "get __proto__"
+        } else {
+            "set __proto__"
+        };
+        let native = Value::Object(heap.alloc_native(label, function));
         heap.define_accessor(
             Proto::Object.id(),
             "__proto__",

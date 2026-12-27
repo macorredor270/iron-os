@@ -239,8 +239,8 @@ fn make_symbol(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         return fail("TypeError: Symbol is not a constructor");
     }
     let description = match argument(args, 0) {
-        Value::Undefined => String::new(),
-        value => engine.text_of(&value)?,
+        Value::Undefined => None,
+        value => Some(engine.text_of(&value)?),
     };
     let key = format!("@@symbol#{}", engine.next_symbol);
     engine.next_symbol += 1;
@@ -262,14 +262,17 @@ fn symbol_for(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     }
     let id = engine.heap_mut().alloc(Object::Symbol {
         key: format!("@@symbol:for:{description}"),
-        description: description.clone(),
+        description: Some(description.clone()),
     });
     engine.symbol_registry.push((description, id));
     Ok(Value::Object(id))
 }
 
 fn symbol_key_for(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
-    let id = symbol_of(engine, &argument(args, 0))?;
+    let id = match argument(args, 0) {
+        Value::Object(id) if matches!(engine.heap().get(id), Some(Object::Symbol { .. })) => id,
+        _ => return Err(JsError::new("TypeError: not a Symbol", 0, 0)),
+    };
     let mut known = engine.symbol_registry.iter();
     Ok(match known.find(|(_, registered)| *registered == id) {
         Some((description, _)) => Value::str(description),
@@ -297,7 +300,8 @@ fn symbol_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
     let Some(Object::Symbol { description, .. }) = engine.heap().get(id) else {
         return Ok(Value::Undefined);
     };
-    Ok(Value::str(&format!("Symbol({description})")))
+    let text = description.as_deref().unwrap_or("");
+    Ok(Value::str(&format!("Symbol({text})")))
 }
 
 fn symbol_value(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
@@ -310,17 +314,26 @@ fn install_symbol(engine: &mut Engine) {
         "Symbol",
         make_symbol,
         Proto::Symbol,
-        &[
-            ("toString", symbol_text),
-            ("valueOf", symbol_value),
-            ("@@toPrimitive", symbol_value),
-        ],
+        &[("toString", symbol_text), ("valueOf", symbol_value)],
         &[("for", symbol_for), ("keyFor", symbol_key_for)],
+    );
+    let to_prim = engine
+        .heap_mut()
+        .alloc_native("[Symbol.toPrimitive]", symbol_value);
+    engine.heap_mut().define(
+        Proto::Symbol.id(),
+        "@@toPrimitive",
+        Value::Object(to_prim),
+        Attr {
+            writable: false,
+            enumerable: false,
+            configurable: true,
+        },
     );
     for name in WELL_KNOWN {
         let symbol = engine.heap_mut().alloc(Object::Symbol {
             key: format!("@@{name}"),
-            description: format!("Symbol.{name}"),
+            description: Some(format!("Symbol.{name}")),
         });
         constant(engine, id, name, Value::Object(symbol));
     }
@@ -1069,12 +1082,18 @@ pub fn install_stdlib(engine: &mut Engine) {
     }
     engine.set_global_value("console", console);
 
+    let global = engine.global_object_id();
+    let frozen_hidden = Attr {
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    };
     for (name, value) in [
         ("NaN", Value::Number(f64::NAN)),
         ("Infinity", Value::Number(f64::INFINITY)),
         ("undefined", Value::Undefined),
     ] {
-        engine.set_global_value(name, value);
+        engine.heap_mut().define(global, name, value, frozen_hidden);
     }
     let globals: [(&str, NativeFn); 15] = [
         ("atob", atob),
@@ -1171,13 +1190,25 @@ fn install_binary(engine: &mut Engine) {
         buffer,
         &[
             ("slice", typed::buffer_slice),
+            ("sliceToImmutable", typed::slice_immutable),
             ("resize", typed::resize),
             ("transfer", typed::transfer::<false>),
             ("transferToFixedLength", typed::transfer::<true>),
+            ("transferToImmutable", typed::transfer_immutable),
         ],
     );
+    set_length(engine, buffer, &["slice", "sliceToImmutable"], 2);
+    set_length(engine, buffer, &["resize"], 1);
+    set_length(
+        engine,
+        buffer,
+        &["transfer", "transferToFixedLength", "transferToImmutable"],
+        0,
+    );
     let object_of_buffer = Value::Object(buffer);
+    engine.define_getter(&object_of_buffer, "byteLength", typed::byte_length);
     engine.define_getter(&object_of_buffer, "detached", typed::is_detached);
+    engine.define_getter(&object_of_buffer, "immutable", typed::immutable);
     engine.define_getter(&object_of_buffer, "resizable", typed::resizable);
     engine.define_getter(&object_of_buffer, "maxByteLength", typed::max_byte_length);
     tag(engine, buffer, "ArrayBuffer");

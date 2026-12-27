@@ -41,13 +41,8 @@ fn construct(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     if max.is_some_and(|max| len > max || max > typed::MAX_BUFFER) {
         return fail("RangeError: invalid maxByteLength");
     }
-    let prototype = engine.heap().prototype(object);
-    let made = new_shared(engine, len, max)?;
-    if let Value::Object(id) = made {
-        // A subclass keeps its own prototype.
-        engine.heap_mut().set_prototype(id, prototype);
-    }
-    Ok(made)
+    let _ = object;
+    new_shared(engine, len, max)
 }
 
 /// The bytes of a `SharedArrayBuffer` receiver, and its `maxByteLength`.
@@ -189,6 +184,9 @@ const STORE: u8 = 7;
 fn modify<const OP: u8>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let target = argument(args, 0);
     let view = integer_array(engine, &target, false)?;
+    if typed::is_immutable(engine, view.buffer) {
+        return fail("TypeError: immutable ArrayBuffer");
+    }
     let index = index_in(engine, &view, &argument(args, 1))?;
     let mut value = typed::element(engine, view.kind, &argument(args, 2))?;
     let mut replacement = Value::Undefined;

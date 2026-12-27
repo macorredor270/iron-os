@@ -33,7 +33,9 @@ fn compile(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsErr
     let requests = links.requests.iter().map(|r| Value::str(r)).collect();
     let mut imports = Vec::new();
     for (request, imported) in links.imports.values() {
-        if let Some(imported) = imported {
+        if let Some(imported) = imported
+            && imported != crate::parser::DEFER_NS
+        {
             let pair = alloc::vec![Value::Number(*request as f64), Value::str(imported)];
             imports.push(crate::stdlib::make_array(engine, pair));
         }
@@ -53,6 +55,7 @@ fn compile(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsErr
         .map(|&s| Value::Number(s as f64))
         .collect();
     let local = links.local.iter().map(|n| Value::str(n)).collect();
+    let eager = links.eager.iter().map(|&e| Value::Bool(e)).collect();
     let parts = alloc::vec![
         factory,
         crate::stdlib::make_array(engine, requests),
@@ -61,6 +64,7 @@ fn compile(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsErr
         crate::stdlib::make_array(engine, indirect),
         crate::stdlib::make_array(engine, stars),
         crate::stdlib::make_array(engine, local),
+        crate::stdlib::make_array(engine, eager),
     ];
     Ok(crate::stdlib::make_array(engine, parts))
 }

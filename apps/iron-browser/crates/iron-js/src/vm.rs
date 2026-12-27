@@ -262,6 +262,200 @@ impl Frame {
         }
     }
 
+    pub(crate) fn encode_jit_value(value: &Value) -> (u64, u8) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            match value {
+                Value::Number(n) => (n.to_bits(), crate::jit::TAG_NUM),
+                Value::Object(id) if *id != ALL => (*id as u64, crate::jit::TAG_OBJ),
+                Value::Bool(b) => (u64::from(*b), crate::jit::TAG_BOOL),
+                Value::Undefined => (0, crate::jit::TAG_UNDEF),
+                Value::Null => (0, crate::jit::TAG_NULL),
+                _ => (0, crate::jit::TAG_OTHER),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = value;
+            (0, 0)
+        }
+    }
+
+    pub(crate) fn decode_jit_value(chunk: &Chunk, bits: u64, tag: u8) -> Value {
+        #[cfg(target_arch = "x86_64")]
+        {
+            match tag {
+                crate::jit::TAG_NUM => Value::Number(f64::from_bits(bits)),
+                crate::jit::TAG_OBJ => Value::Object(bits as u32),
+                crate::jit::TAG_BOOL => Value::Bool(bits != 0),
+                crate::jit::TAG_UNDEF => Value::Undefined,
+                crate::jit::TAG_NULL => Value::Null,
+                crate::jit::TAG_STR_CONST => match chunk.constants.get(bits as usize) {
+                    Some(Constant::Str(s)) => Value::Str(s.clone()),
+                    _ => Value::Undefined,
+                },
+                _ => Value::Undefined,
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (chunk, bits, tag);
+            Value::Undefined
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_can_osr(&self) -> bool {
+        self.stack.is_empty()
+            && self.handlers.is_empty()
+            && (self.regs.len() == self.chunk.n_locals as usize
+                || (self.regs.is_empty() && self.chunk.registers.is_empty()))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_this_encoded(&self) -> (u64, u8) {
+        Frame::encode_jit_value(&self.env.get(0))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_env_ptr(&self) -> *const ScopeEnv {
+        Rc::as_ptr(&self.env)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_env_rc(&self) -> Rc<ScopeEnv> {
+        self.env.clone()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_receiver_encoded(&self, at: usize) -> (u64, u8) {
+        match self.stack.get(at.wrapping_sub(1)) {
+            Some(v) => Frame::encode_jit_value(v),
+            None => (0, crate::jit::TAG_UNDEF),
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn chunk_rc(&self) -> Rc<Chunk> {
+        self.chunk.clone()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_pack_regs(&self, regs: &mut [u64], tags: &mut [u8]) {
+        for (i, val) in self.regs.iter().enumerate() {
+            let (bits, tag) = Frame::encode_jit_value(val);
+            regs[i] = bits;
+            tags[i] = tag;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_unpack_regs(&mut self, regs: &[u64], tags: &[u8], dirty: &[u8]) {
+        for (i, &changed) in dirty.iter().enumerate() {
+            if changed != 0
+                && let Some(slot) = self.regs.get_mut(i)
+            {
+                *slot = Frame::decode_jit_value(&self.chunk, regs[i], tags[i]);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_restore_state(
+        &mut self,
+        exit_ip: usize,
+        spilled: &[crate::jit::JitVal],
+        extra: Option<Value>,
+    ) {
+        self.ip = exit_ip;
+        for item in spilled {
+            self.stack
+                .push(Frame::decode_jit_value(&self.chunk, item.bits, item.tag));
+        }
+        if let Some(val) = extra {
+            self.stack.push(val);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_peek_call(&self, count: u8, method: bool) -> Option<(ObjId, usize)> {
+        let at = self.stack.len().checked_sub(usize::from(count) + 1)?;
+        if method && at == 0 {
+            return None;
+        }
+        match self.stack.get(at) {
+            Some(Value::Object(id)) => Some((*id, at)),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_receiver_is_object_or_nullish(&self, at: usize) -> bool {
+        matches!(
+            self.stack.get(at.wrapping_sub(1)),
+            Some(Value::Object(_) | Value::Undefined | Value::Null)
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_pack_call_args(
+        &self,
+        at: usize,
+        first: usize,
+        n_params: usize,
+        regs: &mut [u64],
+        tags: &mut [u8],
+    ) -> bool {
+        for i in 0..n_params {
+            let Some(val) = self.stack.get(at + 1 + i) else {
+                break;
+            };
+            let (bits, tag) = Frame::encode_jit_value(val);
+            if tag == crate::jit::TAG_OTHER {
+                return false;
+            }
+            let slot = first + i;
+            if slot < regs.len() {
+                regs[slot] = bits;
+                tags[slot] = tag;
+            }
+        }
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_finish_call(&mut self, at: usize, method: bool, result: Value) {
+        self.stack.truncate(at - usize::from(method));
+        self.stack.push(result);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_take_call(
+        &mut self,
+        at: usize,
+        n_params: usize,
+        method: bool,
+    ) -> (Value, Vec<Value>) {
+        let this = if method {
+            self.stack.get(at - 1).cloned().unwrap_or(Value::Undefined)
+        } else {
+            Value::Undefined
+        };
+        let mut args = Vec::with_capacity(n_params);
+        for i in 0..n_params {
+            if let Some(v) = self.stack.get(at + 1 + i) {
+                args.push(v.clone());
+            }
+        }
+        self.stack.truncate(at - usize::from(method));
+        (this, args)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_push(&mut self, value: Value) {
+        self.stack.push(value);
+    }
+
     fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
         self.stack.iter().chain(&self.regs).for_each(&mut *values);
         envs.push(self.env.clone());
@@ -278,7 +472,7 @@ impl Frame {
 }
 
 /// Why a frame stopped running.
-enum Exit {
+pub(crate) enum Exit {
     /// Nothing stops it: go on with the next instruction.
     Next,
     Return(Value),
@@ -428,6 +622,9 @@ pub struct Engine {
     /// The stack floor of the outermost run.
     stack: usize,
     depth: usize,
+    jit_depth: usize,
+    /// Monotonic counter for per-class-evaluation private brand keys.
+    next_private: u64,
     /// Their code, for `Error.stack`.
     trace: Vec<Rc<Chunk>>,
     /// `call` and `apply`, which run without nesting.
@@ -502,6 +699,8 @@ impl Engine {
             modules_host: None,
             stack: 0,
             depth: 0,
+            jit_depth: 0,
+            next_private: 0,
             trace: Vec::new(),
             call_id: ObjId::MAX,
             apply_id: ObjId::MAX,
@@ -895,6 +1094,7 @@ impl Engine {
         let stack = self.stack_base();
         let context = crate::parser::EvalContext {
             stack,
+            strict: has("@strict"),
             new_target: has("new.target"),
             super_property: around.as_ref().is_some_and(|env| home_env(env).is_ok()),
             super_call: has("@super"),
@@ -968,6 +1168,7 @@ impl Engine {
         let module = crate::parser::parse_module(source)?;
         let links = crate::parser::Linkage {
             requests: module.requests.clone(),
+            eager: module.eager.clone(),
             is_async: module.is_async,
             imports: module.imports.clone(),
             indirect: module.indirect.clone(),
@@ -1085,7 +1286,9 @@ impl Engine {
     /// Whether the running script should stop for a collection.
     #[inline]
     fn due(&self) -> bool {
-        self.collectable && (cfg!(feature = "gc-stress") || self.heap.live_len() > self.collect_at)
+        self.collectable
+            && self.jit_depth == 0
+            && (cfg!(feature = "gc-stress") || self.heap.live_len() > self.collect_at)
     }
 
     /// Collects in the middle of a script, between two instructions.
@@ -1361,6 +1564,10 @@ impl Engine {
         out
     }
 
+    pub(crate) fn global_object_id(&self) -> ObjId {
+        self.global_object
+    }
+
     /// Register a global native function, e.g. `console.log`.
     pub fn define_native(&mut self, name: &str, function: NativeFn) {
         let id = self.heap.alloc_native(name, function);
@@ -1419,7 +1626,11 @@ impl Engine {
     /// Add a native getter for a host object property (`el.textContent`).
     pub fn define_getter(&mut self, object: &Value, name: &str, function: NativeFn) {
         if let Value::Object(id) = object {
-            let accessor = self.heap.alloc_native(name, function);
+            let label = match name.strip_prefix("@@") {
+                Some(sym) => alloc::format!("get [Symbol.{sym}]"),
+                None => alloc::format!("get {name}"),
+            };
+            let accessor = self.heap.alloc_native(&label, function);
             self.heap
                 .define_accessor(*id, name, Value::Object(accessor), true, Attr::hidden());
         }
@@ -1428,7 +1639,11 @@ impl Engine {
     /// Add a native setter for a host object property.
     pub fn define_setter(&mut self, object: &Value, name: &str, function: NativeFn) {
         if let Value::Object(id) = object {
-            let accessor = self.heap.alloc_native(name, function);
+            let label = match name.strip_prefix("@@") {
+                Some(sym) => alloc::format!("set [Symbol.{sym}]"),
+                None => alloc::format!("set {name}"),
+            };
+            let accessor = self.heap.alloc_native(&label, function);
             self.heap
                 .define_accessor(*id, name, Value::Object(accessor), false, Attr::hidden());
         }
@@ -1437,7 +1652,11 @@ impl Engine {
     /// Add a native method to a host object, e.g. `document.getElementById`.
     pub fn define_method(&mut self, object: &Value, name: &str, function: NativeFn) {
         if let Value::Object(id) = object {
-            let method = self.heap.alloc_native(name, function);
+            let label = match name.strip_prefix("@@") {
+                Some(sym) => alloc::format!("[Symbol.{sym}]"),
+                None => String::from(name),
+            };
+            let method = self.heap.alloc_native(&label, function);
             self.heap.set_property(*id, name, Value::Object(method));
             self.heap.set_attributes(*id, name, Attr::hidden());
         }
@@ -1751,8 +1970,13 @@ impl Engine {
                 // -------------------------------------------------- jumps
                 Op::Jump(offset) => {
                     self.jump(frame, offset)?;
-                    if offset < 0 && self.due() {
-                        return Ok(Exit::Safepoint);
+                    if offset < 0 {
+                        if self.due() {
+                            return Ok(Exit::Safepoint);
+                        }
+                        if let Some(exit) = crate::jit::try_osr(self, frame, frame.ip)? {
+                            return Ok(exit);
+                        }
                     }
                 }
                 Op::JumpIfFalse(offset) => {
@@ -1947,6 +2171,9 @@ impl Engine {
                 }
                 Op::Dup => frame.push(frame.top()),
                 Op::Call(count) => {
+                    if crate::jit::try_call_simple(self, frame, count, false)? {
+                        continue;
+                    }
                     if let Some(next) = self.call_simple(frame, count, false)? {
                         return Ok(Exit::Call(next));
                     }
@@ -2014,6 +2241,9 @@ impl Engine {
         count: u8,
     ) -> Result<Option<Exit>, Unwind> {
         if count <= 1 && self.dense_call(frame, count)? {
+            return Ok(None);
+        }
+        if crate::jit::try_call_simple(self, frame, count, true)? {
             return Ok(None);
         }
         if let Some(next) = self.call_simple(frame, count, true)? {
@@ -2268,6 +2498,58 @@ impl Engine {
                 let found = self.has(id, &key)?;
                 frame.push(Value::Bool(found));
             }
+            Op::ToObject => {
+                let value = frame.pop();
+                let id = crate::object::to_object(self, &value).map_err(Unwind::Error)?;
+                frame.push(Value::Object(id));
+            }
+            Op::WithHas => {
+                let (object, key) = (frame.pop(), frame.pop());
+                let Value::Object(id) = object else {
+                    return Err(type_error("with target is not an object"));
+                };
+                let key = self.key_of(&key)?;
+                let mut found = self.has(id, &key)?;
+                if found {
+                    let unscopables = self.get_property(&Value::Object(id), "@@unscopables")?;
+                    if self.is_object(&unscopables)
+                        && self.get_property(&unscopables, &key)?.truthy()
+                    {
+                        found = false;
+                    }
+                }
+                frame.push(Value::Bool(found));
+            }
+            Op::WithGet(strict) => {
+                let (key, object) = (frame.pop(), frame.pop());
+                let Value::Object(id) = object else {
+                    return Err(type_error("with target is not an object"));
+                };
+                let key = self.key_of(&key)?;
+                if !self.has(id, &key)? {
+                    if strict {
+                        return Err(reference_error(&alloc::format!("{key} is not defined")));
+                    }
+                    frame.push(Value::Undefined);
+                } else {
+                    let value = self.get_through(id, &key, &Value::Object(id))?;
+                    frame.push(value);
+                }
+            }
+            Op::WithSet(strict) => {
+                let (value, key, object) = (frame.pop(), frame.pop(), frame.pop());
+                let Value::Object(id) = object else {
+                    return Err(type_error("with target is not an object"));
+                };
+                let key = self.key_of(&key)?;
+                if !self.has(id, &key)? && strict {
+                    return Err(reference_error(&alloc::format!("{key} is not defined")));
+                }
+                if !self.set_through(id, &key, value.clone(), &Value::Object(id))? && strict {
+                    return Err(type_error("cannot assign to read-only property"));
+                }
+                frame.push(value);
+            }
             Op::NewArray => {
                 self.check_memory()?;
                 frame.push(Value::Object(self.heap.alloc_array(Vec::new())));
@@ -2296,7 +2578,11 @@ impl Engine {
                 let prototype = frame.pop();
                 let object = frame.top_object()?;
                 match prototype {
-                    Value::Object(prototype) => self.heap.set_prototype(object, prototype),
+                    Value::Object(prototype)
+                        if !matches!(self.heap.get(prototype), Some(Object::Symbol { .. })) =>
+                    {
+                        self.heap.set_prototype(object, prototype)
+                    }
                     Value::Null => self.heap.set_prototype(object, None),
                     _ => {}
                 }
@@ -2318,8 +2604,8 @@ impl Engine {
                     _ => None,
                 };
                 let name = match symbol {
-                    Some(text) if text.is_empty() => String::from(prefix),
-                    Some(text) => alloc::format!("{prefix}[{text}]"),
+                    Some(None) => String::from(prefix),
+                    Some(Some(text)) => alloc::format!("{prefix}[{text}]"),
                     None => alloc::format!("{prefix}{}", key.to_property_key(&self.heap)),
                 };
                 if let Value::Object(id) = function {
@@ -2443,6 +2729,13 @@ impl Engine {
                         .set_hidden_property(prototype, "$private", Value::Object(kept));
                 }
             }
+            Op::NewPrivate(index) => {
+                let name = text(chunk, index)?;
+                self.next_private += 1;
+                let suffix = name.strip_prefix("@@#").unwrap_or(&name);
+                let branded = alloc::format!("@@#{}:{suffix}", self.next_private);
+                frame.push(Value::str(&branded));
+            }
             Op::InitPrivate => {
                 let (_, home) = home_env(&frame.env)?;
                 self.give_private(home, &frame.top())?;
@@ -2475,23 +2768,27 @@ impl Engine {
             }
             Op::SuperGet => {
                 let (key, this) = (frame.pop(), frame.pop());
+                let (_, home) = home_env(&frame.env)?;
+                let Some(parent) = self.heap.prototype(home) else {
+                    return Err(type_error("cannot read a property of null"));
+                };
                 let key = match key {
                     Value::Str(name) => name,
                     key => Text::from(self.key_of(&key)?),
                 };
-                let (_, home) = home_env(&frame.env)?;
-                let value = match self.heap.prototype(home) {
-                    Some(parent) => self.get_through(parent, &key, &this)?,
-                    None => Value::Undefined,
-                };
+                let value = self.get_through(parent, &key, &this)?;
                 frame.push(value);
             }
-            Op::SuperSet => {
+            Op::SuperSet(strict) => {
                 let (value, key, this) = (frame.pop(), frame.pop(), frame.pop());
-                let key = self.key_of(&key)?;
                 let (_, home) = home_env(&frame.env)?;
-                let start = self.heap.prototype(home).unwrap_or(home);
-                self.set_through(start, &key, value.clone(), &this)?;
+                let Some(parent) = self.heap.prototype(home) else {
+                    return Err(type_error("cannot set a property of null"));
+                };
+                let key = self.key_of(&key)?;
+                if !self.set_through(parent, &key, value.clone(), &this)? && strict {
+                    return Err(type_error("cannot assign to read-only property"));
+                }
                 frame.push(value);
             }
 
@@ -2648,10 +2945,20 @@ impl Engine {
                 }
             }
             Op::ToKey => {
-                if matches!(frame.top(), Value::Object(_)) {
+                if let Value::Object(id) = frame.top()
+                    && !matches!(self.heap.get(id), Some(Object::Symbol { .. }))
+                {
                     let key = frame.pop();
-                    let key = self.key_of(&key)?;
-                    frame.push(Value::str(&key));
+                    let prim = self.to_primitive(&key, Hint::Text)?;
+                    let converted = match &prim {
+                        Value::Object(sym)
+                            if matches!(self.heap.get(*sym), Some(Object::Symbol { .. })) =>
+                        {
+                            prim
+                        }
+                        _ => Value::str(&prim.to_property_key(&self.heap)),
+                    };
+                    frame.push(converted);
                 }
             }
             Op::Await => {
@@ -2960,6 +3267,9 @@ impl Engine {
     ) -> Result<Value, Unwind> {
         if key == "prototype" {
             self.ensure_prototype(id);
+        }
+        if let Some(value) = crate::typed::get_element(self, id, key)? {
+            return Ok(value);
         }
         match self.heap.find(id, key) {
             Some((_, Slot::Data(value))) => Ok(value),
@@ -3502,6 +3812,310 @@ impl Engine {
         Ok(Some(frame))
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_can_nest(&self, max_jit_depth: usize) -> bool {
+        self.jit_depth < max_jit_depth && self.trace.len() + self.jit_depth < MAX_FRAMES
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_enter_call(&mut self) {
+        self.jit_depth += 1;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_leave_call(&mut self) {
+        self.jit_depth = self.jit_depth.saturating_sub(1);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_steps_left(&self) -> i64 {
+        self.limits
+            .max_steps
+            .saturating_sub(self.steps)
+            .min(i64::MAX as u64) as i64
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_sync_steps_left(&mut self, steps_left: i64) {
+        if self.limits.max_steps > i64::MAX as u64 {
+            return;
+        }
+        if steps_left <= 0 {
+            self.steps = self.limits.max_steps.saturating_add(1);
+        } else {
+            let new_steps = self.limits.max_steps.saturating_sub(steps_left as u64);
+            if new_steps > self.steps {
+                self.steps = new_steps;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_check_steps(&mut self) -> Result<(), Unwind> {
+        if self.steps > self.limits.max_steps {
+            return Err(broken("execution step limit exceeded"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_cached_global(
+        &self,
+        hit: &core::cell::Cell<crate::value::Hit>,
+    ) -> Option<&Value> {
+        self.heap
+            .cached_global(self.global_object, hit, self.lexical_stamp)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_write_global(
+        &mut self,
+        hit: &core::cell::Cell<crate::value::Hit>,
+        value: &Value,
+    ) -> bool {
+        self.heap
+            .write_global(self.global_object, hit, self.lexical_stamp, value)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_global_is_writable(&self, hit: &core::cell::Cell<crate::value::Hit>) -> bool {
+        self.heap
+            .global_slot_writable(self.global_object, hit, self.lexical_stamp)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_global_object_id(&self) -> ObjId {
+        self.global_object
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_warm_global(&mut self, chunk: &Chunk, index: u32) {
+        if let Some(Constant::Str(name)) = chunk.constants.get(index as usize)
+            && !self.lexicals.contains_key(&**name)
+        {
+            self.cache_global(chunk, index, name);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_global_this_encoded(&self) -> (u64, u8) {
+        Frame::encode_jit_value(&self.global_this)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_gc_needed(&self) -> bool {
+        self.collectable && (cfg!(feature = "gc-stress") || self.heap.live_len() > self.collect_at)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_can_alloc(&self) -> bool {
+        self.heap.live_len() < self.limits.max_memory && !self.jit_gc_needed()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_note_missing(&mut self, id: ObjId, name: Text) {
+        self.push_missing(Some(Value::Object(id)), name);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_simple_closure_raw(
+        &self,
+        id: ObjId,
+    ) -> Option<(*const crate::bytecode::FunctionProto, *const ScopeEnv)> {
+        let Some(Object::Function { proto, env, .. }) = self.heap.get(id) else {
+            return None;
+        };
+        if !proto.chunk.simple
+            || proto.is_class
+            || proto.is_async
+            || proto.is_generator
+            || proto.rest.is_some()
+            || proto.itself.is_some()
+        {
+            return None;
+        }
+        Some((
+            Rc::as_ptr(proto),
+            env.as_deref().map_or(core::ptr::null(), |e| e),
+        ))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_simple_closure(
+        &self,
+        id: ObjId,
+    ) -> Option<(
+        Rc<crate::bytecode::FunctionProto>,
+        Option<Rc<ScopeEnv>>,
+        Option<ObjId>,
+    )> {
+        let Some(Object::Function {
+            proto, env, home, ..
+        }) = self.heap.get(id)
+        else {
+            return None;
+        };
+        if !proto.chunk.simple
+            || proto.is_class
+            || proto.is_async
+            || proto.is_generator
+            || proto.rest.is_some()
+            || proto.itself.is_some()
+        {
+            return None;
+        }
+        Some((proto.clone(), env.clone(), *home))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_destructure_fast(&self, id: ObjId) -> bool {
+        let lists = Proto::ListIterator.id();
+        self.heap.get_property(lists, "next") == self.heap.get_property(lists, "$!next")
+            && matches!(self.heap.get(id), Some(Object::Array(_)))
+            && self.is_plain_list(id)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_make_closure(
+        &mut self,
+        proto: &Rc<crate::bytecode::FunctionProto>,
+        env: Rc<ScopeEnv>,
+    ) -> ObjId {
+        self.heap.alloc(Object::Function {
+            proto: proto.clone(),
+            env: Some(env),
+            home: None,
+            props: PlainObject::default(),
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_define_prop(&mut self, obj: ObjId, key: &str, value: Value) {
+        self.heap.define(obj, key, value, Attr::data());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_global_exists(&self, name: &str) -> Option<bool> {
+        if self.lexicals.contains_key(name) {
+            return Some(true);
+        }
+        if matches!(
+            self.heap.get(self.global_object),
+            Some(Object::Proxy { .. })
+        ) {
+            return None;
+        }
+        Some(self.heap.find(self.global_object, name).is_some())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_has_prop(&mut self, id: ObjId, key: &str) -> Result<bool, Unwind> {
+        let prev = self.collectable;
+        self.collectable = false;
+        let res = self.has(id, key);
+        self.collectable = prev;
+        res
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_delete_prop(&mut self, id: ObjId, key: &str) -> Result<bool, Unwind> {
+        let prev = self.collectable;
+        self.collectable = false;
+        let res = self.delete(id, key);
+        self.collectable = prev;
+        res
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_instanceof(&mut self, left: &Value, right: &Value) -> Result<bool, Unwind> {
+        let prev = self.collectable;
+        self.collectable = false;
+        let res = self.is_instance_of(left, right);
+        self.collectable = prev;
+        res
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_plain_native(&self, id: ObjId) -> Option<NativeFn> {
+        let Some(Object::Native {
+            function, props, ..
+        }) = self.heap.get(id)
+        else {
+            return None;
+        };
+        if id == self.call_id || id == self.apply_id || props.props.iter().next().is_some() {
+            return None;
+        }
+        Some(*function)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn jit_call_native(
+        &mut self,
+        function: NativeFn,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Unwind> {
+        let prev = self.collectable;
+        self.collectable = false;
+        let res = self.native(function, this, args, None);
+        self.collectable = prev;
+        res
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn jit_finish_deopt_call(
+        &mut self,
+        chunk: Rc<Chunk>,
+        parent: Option<Rc<ScopeEnv>>,
+        home: Option<ObjId>,
+        arrow: bool,
+        strict: bool,
+        this: Value,
+        args: Vec<Value>,
+        regs: &[u64],
+        tags: &[u8],
+        dirty: &[u8],
+        exit_ip: usize,
+        spilled: Vec<Value>,
+    ) -> Result<Value, Unwind> {
+        let mut frame = self.frame_for(&chunk, parent, false);
+        frame.env.home.set(home);
+        {
+            let mut values = frame.env.values.borrow_mut();
+            let first = if arrow {
+                0
+            } else {
+                if let Some(slot) = values.first_mut() {
+                    *slot = if this.is_nullish() && !strict {
+                        self.global_this.clone()
+                    } else {
+                        this
+                    };
+                }
+                3
+            };
+            for (i, arg) in args.into_iter().take(chunk.n_params as usize).enumerate() {
+                if let Some(slot) = values.get_mut(first + i) {
+                    *slot = arg;
+                }
+            }
+        }
+        self.enter_registers(&mut frame);
+        frame.jit_unpack_regs(regs, tags, dirty);
+        frame.ip = exit_ip;
+        frame.stack = spilled;
+        let prev = self.collectable;
+        self.collectable = false;
+        let run = self.run(&mut frame);
+        self.collectable = prev;
+        match run? {
+            Exit::Return(val) => self.finish(frame, val),
+            _ => Err(broken("a simple function cannot pause")),
+        }
+    }
+
     /// A frame for `chunk`, a spare one if there is any.
     #[inline(always)]
     fn frame_for(
@@ -3604,13 +4218,20 @@ impl Engine {
             };
             set(0, this);
             if proto.uses_arguments {
-                // shortcut: not linked to the parameters.
                 let list = self.heap.alloc_arguments(args.clone());
                 if proto.strict {
                     self.poison_callee(list)?;
                 } else {
                     self.heap
                         .set_hidden_property(list, "callee", Value::Object(id));
+                    if !proto.mapped_params.is_empty() {
+                        let count = args.len().min(proto.mapped_params.len());
+                        self.heap.set_arguments_map(
+                            list,
+                            env.clone(),
+                            proto.mapped_params[..count].to_vec(),
+                        );
+                    }
                 }
                 set(1, Value::Object(list));
             }
@@ -3709,10 +4330,15 @@ impl Engine {
                 frame.derived = true;
                 return Ok(Called::Frame(frame));
             }
-            let prototype = match self.get_property(&Value::Object(target), "prototype")? {
-                Value::Object(prototype) => prototype,
-                _ => Proto::Object.id(),
+            let custom_proto = match self.get_property(&Value::Object(target), "prototype")? {
+                Value::Object(prototype)
+                    if !matches!(self.heap.get(prototype), Some(Object::Symbol { .. })) =>
+                {
+                    Some(prototype)
+                }
+                _ => None,
             };
+            let prototype = custom_proto.unwrap_or_else(|| Proto::Object.id());
             let object = self.heap.alloc_plain();
             self.heap.set_prototype(object, prototype);
             let this = Value::Object(object);
@@ -3725,7 +4351,10 @@ impl Engine {
             return Ok(Called::Done(match made {
                 Value::Object(made) => {
                     // `class List extends Array`: what `Array` made is a List.
-                    if target != id && made != object {
+                    if target != id
+                        && made != object
+                        && let Some(prototype) = custom_proto
+                    {
                         self.heap.set_prototype(made, prototype);
                     }
                     Value::Object(made)
@@ -5080,7 +5709,7 @@ fn install_core(engine: &mut Engine) {
     engine
         .heap
         .set_prototype(Proto::ListIterator.id(), Proto::Iterator.id());
-    let methods: [(Proto, &str, NativeFn); 12] = [
+    let methods: [(Proto, &str, NativeFn); 11] = [
         (Proto::Function, "call", forwarded),
         (Proto::Function, "apply", forwarded),
         (Proto::Function, "bind", bind),
@@ -5092,7 +5721,6 @@ fn install_core(engine: &mut Engine) {
         (Proto::AsyncGenerator, "next", generator_next),
         (Proto::AsyncGenerator, "return", generator_return),
         (Proto::AsyncGenerator, "throw", generator_throw),
-        (Proto::AsyncGenerator, "@@asyncIterator", itself),
     ];
     for (proto, name, function) in methods {
         engine.define_method(&Value::Object(proto.id()), name, function);

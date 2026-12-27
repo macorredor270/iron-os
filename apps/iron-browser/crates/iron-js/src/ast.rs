@@ -220,6 +220,11 @@ pub enum ObjectProp {
         key: PropKey,
         value: Expr,
     },
+    /// `{ name = default }`: valid only as an assignment destructuring pattern.
+    CoverInit {
+        name: String,
+        value: Expr,
+    },
     Shorthand(String),
     Method {
         kind: MethodKind,
@@ -394,7 +399,7 @@ impl Expr {
     /// Whether the expression can be the left side of `=` without being a
     /// destructuring pattern.
     pub fn is_simple_target(&self) -> bool {
-        matches!(self, Expr::Ident(_) | Expr::Member { .. })
+        matches!(self, Expr::Ident(name) if name != "@@meta") || matches!(self, Expr::Member { .. })
     }
 
     /// Whether the expression can be destructured into a pattern.

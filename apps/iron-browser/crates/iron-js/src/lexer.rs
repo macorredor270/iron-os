@@ -375,35 +375,61 @@ pub struct Lexer<'a> {
     after_dot: bool,
     /// Line terminator seen since the last token, used for `nl_before`.
     nl_pending: bool,
+    /// True before the first token has been emitted (for line-start `-->`).
+    at_start: bool,
 }
 
 impl<'a> Lexer<'a> {
     /// A lexer that starts at byte `start`, where a token begins.
     pub fn starting_at(src: &'a str, start: usize) -> Lexer<'a> {
-        Lexer {
-            pos: start,
-            ..Lexer::new(src)
+        let mut lex = Lexer::new(src);
+        if start > 0 {
+            lex.pos = start;
+            lex.column = start as u32 + 1;
+            lex.at_start = false;
         }
+        lex
     }
 
     pub fn new(src: &'a str) -> Lexer<'a> {
+        let mut pos = 0;
+        if src.starts_with("#!") {
+            pos = 2;
+            let bytes = src.as_bytes();
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if b == b'\n' || b == b'\r' {
+                    break;
+                }
+                if b == 0xe2
+                    && pos + 2 < bytes.len()
+                    && bytes[pos + 1] == 0x80
+                    && (bytes[pos + 2] == 0xa8 || bytes[pos + 2] == 0xa9)
+                {
+                    break;
+                }
+                pos += 1;
+            }
+        }
         Lexer {
             src,
-            pos: 0,
+            pos,
             line: 1,
-            column: 1,
+            column: pos as u32 + 1,
             brace_stack: Vec::new(),
             allow_regex: true,
             paren_stack: Vec::new(),
             after_control: false,
             after_dot: false,
             nl_pending: false,
+            at_start: true,
         }
     }
 
     /// Produce the next token. Returns `Err` on malformed input; never panics.
     pub fn next_token(&mut self) -> Result<Token, JsError> {
         self.skip_trivia()?;
+        self.at_start = false;
 
         let start = self.pos;
         let line = self.line;
@@ -576,6 +602,23 @@ impl<'a> Lexer<'a> {
                 }
                 self.bump();
             } else if c == '/' && self.peek_at(1) == Some('/') {
+                while let Some(c) = self.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    self.bump();
+                }
+            } else if c == '<' && self.src[self.pos..].starts_with("<!--") {
+                while let Some(c) = self.peek() {
+                    if is_line_terminator(c) {
+                        break;
+                    }
+                    self.bump();
+                }
+            } else if c == '-'
+                && (self.nl_pending || self.at_start)
+                && self.src[self.pos..].starts_with("-->")
+            {
                 while let Some(c) = self.peek() {
                     if is_line_terminator(c) {
                         break;

@@ -84,6 +84,7 @@ const LAZY_BYTES: usize = 200;
 pub(crate) struct EvalContext {
     /// The running script's stack floor; 0 means the default.
     pub stack: usize,
+    pub strict: bool,
     pub new_target: bool,
     pub super_property: bool,
     pub super_call: bool,
@@ -96,6 +97,7 @@ pub(crate) fn parse_eval(
     declared: &dyn Fn(&str) -> bool,
 ) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
+    parser.strict = context.strict;
     parser.new_target = context.new_target;
     parser.super_property = context.super_property;
     parser.super_call = context.super_call;
@@ -160,6 +162,12 @@ pub struct Parser {
     /// Where `yield` is a keyword: in a generator, or in strict code.
     generator: bool,
     strict: bool,
+    /// Parsing an ES module (allows `import.meta`).
+    is_module: bool,
+    /// True right after `parse_primary` finished a parenthesized `(expr)`.
+    last_was_paren: bool,
+    /// True right after an array/object literal ended with a comma after `...rest`.
+    rest_trailing_comma: bool,
     /// Whether `await` is an operator or a name here.
     awaiting: Await,
 }
@@ -222,16 +230,39 @@ impl Parser {
             member: 0,
             generator: false,
             strict: false,
+            is_module: false,
+            last_was_paren: false,
+            rest_trailing_comma: false,
             awaiting: Await::TopLevel,
         };
         parser.directive(0);
         Ok(parser)
     }
 
-    /// `"use strict"` at token `at` makes what follows strict.
+    /// Scans a directive prologue starting at `self.pos + at`; an unescaped
+    /// `"use strict"` / `'use strict'` statement makes what follows strict.
     fn directive(&mut self, at: usize) {
-        if matches!(&self.at(at).kind, TokenKind::Str(text) if text == "use strict") {
-            self.strict = true;
+        let mut i = at;
+        loop {
+            let tok = self.at(i);
+            let TokenKind::Str(_) = tok.kind else {
+                break;
+            };
+            let next = self.at(i + 1);
+            let semi = matches!(next.kind, TokenKind::Punct(Punct::Semicolon));
+            let ends = semi
+                || next.is_eof()
+                || matches!(next.kind, TokenKind::Punct(Punct::RBrace))
+                || next.nl_before;
+            if !ends {
+                break;
+            }
+            let raw = &self.source[tok.span.start as usize..tok.span.end as usize];
+            if raw == "\"use strict\"" || raw == "'use strict'" {
+                self.strict = true;
+                return;
+            }
+            i += if semi { 2 } else { 1 };
         }
     }
 
@@ -589,7 +620,9 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 // `async function` declaration.
-                if name == "async"
+                let raw_stmt_ident =
+                    &self.source[self.peek().span.start as usize..self.peek().span.end as usize];
+                if raw_stmt_ident == "async"
                     && !self.at(1).nl_before
                     && matches!(&self.at(1).kind, TokenKind::Keyword(Keyword::Function))
                 {
@@ -730,12 +763,32 @@ impl Parser {
     /// The early errors of a parameter list. `unique` for arrows and methods.
     fn check_params(&self, params: &[Pattern], body: &[Stmt], unique: bool) -> Result<(), JsError> {
         let simple = params.iter().all(|p| matches!(p, Pattern::Ident(_)));
-        let directive = matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if s == "use strict");
+        let directive = crate::compiler::has_use_strict(body);
         if directive && !simple {
             return Err(self.error("\"use strict\" needs a simple parameter list"));
         }
         let mut names = Vec::new();
         params.iter().for_each(|p| bound(p, &mut names));
+        if self.strict || directive {
+            for n in &names {
+                if matches!(
+                    n.as_str(),
+                    "eval"
+                        | "arguments"
+                        | "implements"
+                        | "interface"
+                        | "let"
+                        | "package"
+                        | "private"
+                        | "protected"
+                        | "public"
+                        | "static"
+                        | "yield"
+                ) {
+                    return Err(self.error("invalid parameter name in strict mode"));
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         let repeated = !names.iter().all(|n| seen.insert(n.as_str()));
         if repeated && (unique || !simple || self.strict || directive) {
@@ -1269,7 +1322,12 @@ impl Parser {
             };
             if self.at_kw(Keyword::In) || self.at_ident("of") {
                 let of = self.at_ident("of");
-                if first_decl.init.is_some() && (of || kind != VarKind::Var) {
+                if first_decl.init.is_some()
+                    && (of
+                        || kind != VarKind::Var
+                        || self.strict
+                        || !matches!(first_decl.pattern, Pattern::Ident(_)))
+                {
                     return Err(self.error("this loop's binding takes no value"));
                 }
                 self.bump();
@@ -1520,6 +1578,7 @@ impl Parser {
         self.bump();
         self.functions += 1;
         let name = if let TokenKind::Ident(n) = self.current_kind() {
+            self.check_name(&n, true)?;
             self.bump();
             Some(n)
         } else {
@@ -1680,6 +1739,15 @@ impl Parser {
             let function = self.parse_method_function(is_async, is_generator);
             self.super_call = outer;
             let function = function?;
+            if kind == MethodKind::Get && !function.params.is_empty() {
+                return Err(self.error("getter takes no parameters"));
+            }
+            if kind == MethodKind::Set
+                && (function.params.len() != 1
+                    || matches!(function.params.first(), Some(Pattern::Rest(_))))
+            {
+                return Err(self.error("setter takes one parameter"));
+            }
             if !is_static
                 && let PropKey::Ident(ref n) = key
                 && n == "constructor"
@@ -1714,6 +1782,7 @@ impl Parser {
                 | TokenKind::Keyword(_)
                 | TokenKind::Str(_)
                 | TokenKind::Number(_)
+                | TokenKind::BigInt(_)
                 | TokenKind::Punct(Punct::LBracket)
         )
     }
@@ -1746,6 +1815,10 @@ impl Parser {
             TokenKind::Number(value) => {
                 self.bump();
                 Ok(PropKey::Number(value))
+            }
+            TokenKind::BigInt(big) => {
+                self.bump();
+                Ok(PropKey::Str(crate::bigint::to_radix(&big, 10)))
             }
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump();
@@ -1794,6 +1867,12 @@ impl Parser {
         let parts = self.function_parts(is_generator, is_async);
         self.leave_function(outer);
         let (params, body) = parts?;
+        if crate::compiler::has_use_strict(&body) {
+            let prev = core::mem::replace(&mut self.strict, true);
+            let res = self.check_name(&name, true);
+            self.strict = prev;
+            res?;
+        }
         let lazy = self.lazy_names(start);
         let body = self.shed(start, lazy.is_some(), Some(&name), body);
         Ok(Function {
@@ -1825,11 +1904,25 @@ impl Parser {
         };
         if let Some(name) = &name {
             self.check_name(name, true)?;
+            if is_generator && name == "yield" {
+                return Err(self.error("`yield` cannot name a generator"));
+            }
+            if is_async && name == "await" {
+                return Err(self.error("`await` cannot name an async function"));
+            }
         }
         let outer = self.enter_function(false);
         let parts = self.function_parts(is_generator, is_async);
         self.leave_function(outer);
         let (params, body) = parts?;
+        if let Some(name) = &name
+            && crate::compiler::has_use_strict(&body)
+        {
+            let prev = core::mem::replace(&mut self.strict, true);
+            let res = self.check_name(name, true);
+            self.strict = prev;
+            res?;
+        }
         let lazy = self.lazy_names(start);
         let body = self.shed(start, lazy.is_some(), name.as_ref(), body);
         Ok(Function {
@@ -2022,11 +2115,17 @@ impl Parser {
             // `x => …`
             if matches!(&self.at(1).kind, TokenKind::Punct(Punct::Arrow)) && !self.at(1).nl_before {
                 self.pos += 2;
+                let params = vec![Pattern::Ident(name)];
                 let body = self.parse_arrow_body(false)?;
+                if let FunctionBody::Block(stmts) = &body {
+                    self.check_params(&params, stmts, true)?;
+                } else {
+                    self.check_params(&params, &[], true)?;
+                }
                 return Ok(Some(Expr::Function(Box::new(Function {
                     span: self.span_from(start),
                     name: None,
-                    params: vec![Pattern::Ident(name)],
+                    params,
                     body,
                     is_arrow: true,
                     is_async: false,
@@ -2248,6 +2347,8 @@ impl Parser {
     }
 
     fn finish_assignment(&mut self, left: Expr) -> Result<Expr, JsError> {
+        let left_paren = self.last_was_paren;
+        let rest_comma = self.rest_trailing_comma;
         if let Some(op) = self.assign_op() {
             self.bump();
             let value = self.parse_assignment()?;
@@ -2258,7 +2359,12 @@ impl Parser {
             {
                 return Err(self.error("invalid assignment target"));
             }
+            if left.is_destructuring_target() && (left_paren || rest_comma) {
+                return Err(self.error("invalid destructuring assignment target"));
+            }
             self.check_target(&left)?;
+            self.last_was_paren = false;
+            self.rest_trailing_comma = false;
             return Ok(Expr::Assign {
                 op,
                 target: Box::new(left),
@@ -2301,7 +2407,8 @@ impl Parser {
             Expr::Object(props) => {
                 for (i, prop) in props.iter().enumerate() {
                     match prop {
-                        ObjectProp::KeyValue { value, .. } => self.check_target(value)?,
+                        ObjectProp::KeyValue { value, .. }
+                        | ObjectProp::CoverInit { value, .. } => self.check_target(value)?,
                         ObjectProp::Shorthand(name) => {
                             self.check_target(&Expr::Ident(name.clone()))?;
                         }
@@ -2422,9 +2529,34 @@ impl Parser {
 
     fn parse_binary(&mut self, min_precedence: u8) -> Result<Expr, JsError> {
         let mut left = self.parse_unary()?;
+        let mut left_paren = self.last_was_paren;
         while let Some((precedence, right_associative, op)) = self.binary_op() {
             if precedence < min_precedence {
                 break;
+            }
+            if op == BinaryOp::Nullish
+                && !left_paren
+                && matches!(
+                    left,
+                    Expr::Binary {
+                        op: BinaryOp::LogicalAnd | BinaryOp::LogicalOr,
+                        ..
+                    }
+                )
+            {
+                return Err(self.error("cannot mix `??` with `&&` or `||` without parentheses"));
+            }
+            if matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr)
+                && !left_paren
+                && matches!(
+                    left,
+                    Expr::Binary {
+                        op: BinaryOp::Nullish,
+                        ..
+                    }
+                )
+            {
+                return Err(self.error("cannot mix `??` with `&&` or `||` without parentheses"));
             }
             self.bump();
             let next_minimum = if right_associative {
@@ -2433,14 +2565,39 @@ impl Parser {
                 precedence + 1
             };
             let right = self.parse_binary(next_minimum)?;
+            let right_paren = self.last_was_paren;
+            if op == BinaryOp::Nullish
+                && !right_paren
+                && matches!(
+                    right,
+                    Expr::Binary {
+                        op: BinaryOp::LogicalAnd | BinaryOp::LogicalOr,
+                        ..
+                    }
+                )
+            {
+                return Err(self.error("cannot mix `??` with `&&` or `||` without parentheses"));
+            }
             self.link()?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
                 right: Box::new(right),
             };
+            left_paren = false;
+            self.last_was_paren = false;
         }
         Ok(left)
+    }
+
+    fn check_update_target(&self, expr: &Expr) -> Result<(), JsError> {
+        if !expr.is_simple_target() {
+            return Err(self.error("invalid left side of `++`/`--`"));
+        }
+        if self.strict && matches!(expr, Expr::Ident(n) if n == "eval" || n == "arguments") {
+            return Err(self.error("strict code cannot modify `eval` or `arguments`"));
+        }
+        Ok(())
     }
 
     fn parse_unary(&mut self) -> Result<Expr, JsError> {
@@ -2458,6 +2615,9 @@ impl Parser {
         if let Some(op) = op {
             self.bump();
             let arg = self.parse_unary()?;
+            if self.at_punct(Punct::StarStar) {
+                return Err(self.error("unary expression cannot be the base of `**`"));
+            }
             if op == UnaryOp::Delete && self.strict && matches!(arg, Expr::Ident(_)) {
                 return Err(self.error("strict code cannot delete a name"));
             }
@@ -2467,6 +2627,7 @@ impl Parser {
             {
                 return Err(self.error("a private member cannot be deleted"));
             }
+            self.last_was_paren = false;
             return Ok(Expr::Unary {
                 op,
                 arg: Box::new(arg),
@@ -2480,9 +2641,8 @@ impl Parser {
             };
             self.bump();
             let arg = self.parse_unary()?;
-            if !arg.is_simple_target() {
-                return Err(self.error("invalid left side of `++`/`--`"));
-            }
+            self.check_update_target(&arg)?;
+            self.last_was_paren = false;
             return Ok(Expr::Update {
                 op,
                 prefix: true,
@@ -2493,6 +2653,10 @@ impl Parser {
             self.bump();
             self.saw_await = true;
             let arg = self.parse_unary()?;
+            if self.at_punct(Punct::StarStar) {
+                return Err(self.error("`await` cannot be the base of `**`"));
+            }
+            self.last_was_paren = false;
             return Ok(Expr::Await(Box::new(arg)));
         }
         self.parse_postfix()
@@ -2558,16 +2722,22 @@ impl Parser {
                     };
                 }
             } else if matches!(&self.peek().kind, TokenKind::Template { head: true, .. }) {
+                if chain {
+                    return Err(self.error("tagged template cannot follow an optional chain"));
+                }
                 let template = self.parse_template()?;
+                self.last_was_paren = false;
                 expr = Expr::TaggedTemplate {
                     tag: Box::new(expr),
                     template: Box::new(template),
                 };
             } else if self.at_punct(Punct::Inc) && !self.peek().nl_before {
                 self.bump();
-                if !expr.is_simple_target() {
+                if chain {
                     return Err(self.error("invalid left side of `++`"));
                 }
+                self.check_update_target(&expr)?;
+                self.last_was_paren = false;
                 expr = Expr::Update {
                     op: UpdateOp::Inc,
                     prefix: false,
@@ -2575,9 +2745,11 @@ impl Parser {
                 };
             } else if self.at_punct(Punct::Dec) && !self.peek().nl_before {
                 self.bump();
-                if !expr.is_simple_target() {
+                if chain {
                     return Err(self.error("invalid left side of `--`"));
                 }
+                self.check_update_target(&expr)?;
+                self.last_was_paren = false;
                 expr = Expr::Update {
                     op: UpdateOp::Dec,
                     prefix: false,
@@ -2586,6 +2758,7 @@ impl Parser {
             } else {
                 break;
             }
+            self.last_was_paren = false;
         }
         self.links -= 1;
         Ok(if chain {
@@ -2615,6 +2788,8 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, JsError> {
+        self.last_was_paren = false;
+        self.rest_trailing_comma = false;
         if self.strict {
             let token = self.peek();
             let text = &self.source[token.span.start as usize..token.span.end as usize];
@@ -2665,8 +2840,11 @@ impl Parser {
                     return Err(self.error("`arguments` in a field initialiser"));
                 }
                 let line_break = self.at(1).nl_before;
+                let raw_ident =
+                    &self.source[self.peek().span.start as usize..self.peek().span.end as usize];
+                let unescaped_async = raw_ident == "async";
                 self.bump();
-                if name == "async" && !line_break && self.at_kw(Keyword::Function) {
+                if unescaped_async && !line_break && self.at_kw(Keyword::Function) {
                     let function = self.parse_function_expr(true)?;
                     return Ok(Expr::Function(Box::new(function)));
                 }
@@ -2746,32 +2924,43 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::Import) => {
                 self.bump();
-                // `import.source(…)` and `import.defer(…)`, the latter with
-                // nothing deferred: it is `import(…)`.
-                let mut source = false;
+                // `import.meta`, `import.source(…)`, `import.defer(…)`, `import(…)`.
+                let mut phase: Option<&str> = None;
                 if self.eat_punct(Punct::Dot) {
                     if self.at_ident("meta") {
+                        let raw_meta = &self.source
+                            [self.peek().span.start as usize..self.peek().span.end as usize];
+                        if raw_meta != "meta" || !self.is_module {
+                            return Err(self.error("`import.meta` is only valid in a module"));
+                        }
                         self.bump();
                         return Ok(Expr::Ident(String::from("@@meta")));
                     }
-                    source = self.at_ident("source");
-                    if !source && !self.at_ident("defer") {
+                    if self.at_ident("source") {
+                        phase = Some("source");
+                    } else if self.at_ident("defer") {
+                        phase = Some("defer");
+                    } else {
                         return Err(self.error("expected `import.meta`"));
                     }
                     self.bump();
                 }
                 self.expect_punct(Punct::LParen)?;
                 let mut args = alloc::vec![self.allowing_in(Self::parse_assignment)?];
-                if !source && self.eat_punct(Punct::Comma) && !self.at_punct(Punct::RParen) {
+                if phase != Some("source")
+                    && self.eat_punct(Punct::Comma)
+                    && !self.at_punct(Punct::RParen)
+                {
                     // The options object; the loader checks its `with`.
                     args.push(self.allowing_in(Self::parse_assignment)?);
                     self.eat_punct(Punct::Comma);
                 }
                 self.expect_punct(Punct::RParen)?;
-                if source {
-                    // A third argument, which `import()` cannot pass.
-                    args.truncate(1);
-                    args.extend([Expr::Ident(String::from("undefined")), Expr::Bool(true)]);
+                if let Some(phase) = phase {
+                    if args.len() < 2 {
+                        args.push(Expr::Ident(String::from("undefined")));
+                    }
+                    args.push(Expr::Str(String::from(phase)));
                 }
                 Ok(call("@@import", args))
             }
@@ -2782,6 +2971,8 @@ impl Parser {
                 self.bump();
                 let expr = self.allowing_in(|parser| parser.parse_expression())?;
                 self.expect_punct(Punct::RParen)?;
+                self.last_was_paren = true;
+                self.rest_trailing_comma = false;
                 Ok(expr)
             }
             TokenKind::Punct(Punct::LBracket) => {
@@ -2804,7 +2995,10 @@ impl Parser {
             return Err(self.error("`import()` cannot be constructed"));
         }
         if self.eat_punct(Punct::Dot) {
-            if self.expect_property_name()? != "target" {
+            let unescaped_target = &self.source
+                [self.peek().span.start as usize..self.peek().span.end as usize]
+                == "target";
+            if self.expect_property_name()? != "target" || !unescaped_target {
                 return Err(self.error("expected `new.target`"));
             }
             if !self.new_target {
@@ -2851,30 +3045,39 @@ impl Parser {
     fn parse_array_literal(&mut self) -> Result<Expr, JsError> {
         self.expect_punct(Punct::LBracket)?;
         let mut elements = Vec::new();
+        let mut rest_comma = false;
         while !self.at_punct(Punct::RBracket) {
             if self.at_punct(Punct::Comma) {
                 self.bump();
                 elements.push(None);
                 continue;
             }
-            if self.eat_punct(Punct::Ellipsis) {
+            let is_spread = self.eat_punct(Punct::Ellipsis);
+            if is_spread {
                 elements.push(Some(Expr::Spread(Box::new(self.parse_assignment()?))));
             } else {
                 elements.push(Some(self.parse_assignment()?));
             }
             if !self.eat_punct(Punct::Comma) {
+                rest_comma = false;
                 break;
+            }
+            if is_spread {
+                rest_comma = true;
             }
         }
         self.expect_punct(Punct::RBracket)?;
+        self.rest_trailing_comma = rest_comma;
         Ok(Expr::Array(elements))
     }
 
     fn parse_object_literal(&mut self) -> Result<Expr, JsError> {
         self.expect_punct(Punct::LBrace)?;
         let mut props = Vec::new();
+        let mut rest_comma = false;
         while !self.at_punct(Punct::RBrace) {
-            if self.eat_punct(Punct::Ellipsis) {
+            let is_spread = self.eat_punct(Punct::Ellipsis);
+            if is_spread {
                 props.push(ObjectProp::Spread(self.parse_assignment()?));
             } else {
                 self.member = self.pos;
@@ -2905,6 +3108,15 @@ impl Parser {
                 }
                 if self.at_punct(Punct::LParen) {
                     let function = self.parse_method_function(is_async, is_generator)?;
+                    if kind == MethodKind::Get && !function.params.is_empty() {
+                        return Err(self.error("getter takes no parameters"));
+                    }
+                    if kind == MethodKind::Set
+                        && (function.params.len() != 1
+                            || matches!(function.params.first(), Some(Pattern::Rest(_))))
+                    {
+                        return Err(self.error("setter takes one parameter"));
+                    }
                     props.push(ObjectProp::Method {
                         kind,
                         key,
@@ -2923,10 +3135,7 @@ impl Parser {
                         let Stmt::Expr(value) = value else {
                             return Err(self.error("expected a default value"));
                         };
-                        props.push(ObjectProp::KeyValue {
-                            key: PropKey::Ident(name),
-                            value,
-                        });
+                        props.push(ObjectProp::CoverInit { name, value });
                     } else {
                         self.check_shorthand(&name)?;
                         props.push(ObjectProp::Shorthand(name));
@@ -2936,10 +3145,15 @@ impl Parser {
                 }
             }
             if !self.eat_punct(Punct::Comma) {
+                rest_comma = false;
                 break;
+            }
+            if is_spread {
+                rest_comma = true;
             }
         }
         self.expect_punct(Punct::RBrace)?;
+        self.rest_trailing_comma = rest_comma;
         Ok(Expr::Object(props))
     }
 
@@ -2992,7 +3206,24 @@ fn bad_escape(text: &str) -> bool {
             Some('0') => chars.clone().next().is_some_and(|c| c.is_ascii_digit()),
             Some('x') => !hex(2),
             Some('u') => match chars.clone().next() {
-                Some('{') => false,
+                Some('{') => {
+                    chars.next();
+                    let mut val: u32 = 0;
+                    let mut count = 0usize;
+                    let mut closed = false;
+                    for h in chars.by_ref() {
+                        if h == '}' {
+                            closed = true;
+                            break;
+                        }
+                        let Some(d) = h.to_digit(16) else {
+                            return true;
+                        };
+                        count += 1;
+                        val = val.saturating_mul(16).saturating_add(d);
+                    }
+                    !closed || count == 0 || val > 0x10_FFFF
+                }
                 _ => !hex(4),
             },
             _ => false,
@@ -3050,9 +3281,12 @@ pub struct Module {
     pub function: Function,
     /// Specifiers, in the order they are imported.
     pub requests: Vec<String>,
+    /// Whether each request is imported eagerly (`false` = only via `import defer`).
+    pub eager: Vec<bool>,
     /// Whether it may suspend, see `Parser::saw_await`.
     pub is_async: bool,
-    /// Imported binding to (request, export name; `None` is the namespace).
+    /// Imported binding to (request, export name; `None` is the namespace,
+    /// `Some(DEFER_NS)` is a deferred namespace).
     /// The compiler reads the exporter at every use, so bindings are live.
     pub imports: BTreeMap<String, (usize, Option<String>)>,
     /// Re-exports: (export name, request, its name; `None` is the namespace).
@@ -3063,9 +3297,13 @@ pub struct Module {
     pub local: Vec<String>,
 }
 
+/// Sentinel export name for `import defer * as ns` bindings.
+pub(crate) const DEFER_NS: &str = "\0defer";
+
 /// What a [`Module`] tells its linker.
 pub(crate) struct Linkage {
     pub requests: Vec<String>,
+    pub eager: Vec<bool>,
     pub is_async: bool,
     pub imports: BTreeMap<String, (usize, Option<String>)>,
     pub indirect: Vec<(String, usize, Option<String>)>,
@@ -3076,6 +3314,7 @@ pub(crate) struct Linkage {
 #[derive(Default)]
 struct Links {
     requests: Vec<String>,
+    eager: Vec<bool>,
     imports: BTreeMap<String, (usize, Option<String>)>,
     exports: Vec<(String, Expr)>,
     stars: Vec<usize>,
@@ -3083,14 +3322,22 @@ struct Links {
 }
 
 impl Links {
-    fn request(&mut self, specifier: String) -> usize {
+    fn request_with(&mut self, specifier: String, eager: bool) -> usize {
         match self.requests.iter().position(|r| *r == specifier) {
-            Some(index) => index,
+            Some(index) => {
+                self.eager[index] |= eager;
+                index
+            }
             None => {
                 self.requests.push(specifier);
+                self.eager.push(eager);
                 self.requests.len() - 1
             }
         }
+    }
+
+    fn request(&mut self, specifier: String) -> usize {
+        self.request_with(specifier, true)
     }
 }
 
@@ -3111,6 +3358,15 @@ pub(crate) fn whole(index: usize) -> Expr {
     Expr::Member {
         object: Box::new(ident("@@m")),
         property: MemberProperty::Computed(Box::new(Expr::Number(-(index as f64) - 1.0))),
+        optional: false,
+    }
+}
+
+/// Where the factory keeps the deferred namespace object of a request.
+pub(crate) fn deferred_whole(index: usize) -> Expr {
+    Expr::Member {
+        object: Box::new(ident("@@m")),
+        property: MemberProperty::Computed(Box::new(Expr::Str(alloc::format!("d{index}")))),
         optional: false,
     }
 }
@@ -3194,7 +3450,7 @@ fn assign(target: Expr, value: Expr) -> Stmt {
 
 pub fn parse_module(src: &str) -> Result<Module, JsError> {
     let mut parser = Parser::new(src)?;
-    (parser.strict, parser.awaiting) = (true, Await::Keyword);
+    (parser.strict, parser.is_module, parser.awaiting) = (true, true, Await::Keyword);
     parser.classify();
     let mut links = Links::default();
     let mut body = Vec::new();
@@ -3289,16 +3545,33 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
         if links.imports.values().any(|i| *i == (index, None))
             || indirect.iter().any(|i| i.1 == index && i.2.is_none())
         {
-            let args = alloc::vec![Expr::Str(specifier.clone()), Expr::Bool(true)];
+            let args = alloc::vec![Expr::Str(specifier.clone()), Expr::Number(1.0)];
             prologue.push(assign(whole(index), call("__require", args)));
+        }
+        // `import defer * as` wants the deferred namespace object.
+        if links
+            .imports
+            .values()
+            .any(|i| i.0 == index && i.1.as_deref() == Some(DEFER_NS))
+            || indirect
+                .iter()
+                .any(|i| i.1 == index && i.2.as_deref() == Some(DEFER_NS))
+        {
+            let args = alloc::vec![Expr::Str(specifier.clone()), Expr::Number(2.0)];
+            prologue.push(assign(deferred_whole(index), call("__require", args)));
         }
     }
     for &index in &links.stars {
         prologue.push(Stmt::Expr(call("__star", alloc::vec![namespace(index)])));
     }
-    // Linking ends here; the registry says when evaluation may start.
-    let gate = call("__require", Vec::new());
-    prologue.push(Stmt::Expr(Expr::Await(Box::new(gate))));
+    // Linking ends here; sync modules pause via `yield;` so `import defer` can
+    // run them synchronously on first access, while TLA modules await a gate.
+    if parser.saw_await {
+        let gate = call("__require", Vec::new());
+        prologue.push(Stmt::Expr(Expr::Await(Box::new(gate))));
+    } else {
+        prologue.push(Stmt::Expr(Expr::Yield(None)));
+    }
     prologue.append(&mut body);
     let params = [
         "__export",
@@ -3319,11 +3592,12 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
                 .collect(),
             body: FunctionBody::Block(prologue),
             is_arrow: false,
-            is_async: true,
-            is_generator: false,
+            is_async: parser.saw_await,
+            is_generator: !parser.saw_await,
             lazy: None,
         },
         requests: links.requests,
+        eager: links.eager,
         is_async: parser.saw_await,
         imports: links.imports,
         indirect,
@@ -3416,6 +3690,25 @@ impl Parser {
         if matches!(self.peek().kind, TokenKind::Str(_)) {
             let specifier = self.module_specifier()?;
             links.request(specifier);
+            return self.expect_semicolon();
+        }
+        // `import defer * as ns from "..."` (no LineTerminator between `defer` and `*`).
+        if self.at_ident("defer") && matches!(self.at(1).kind, TokenKind::Punct(Punct::Star)) {
+            if self.at(1).nl_before {
+                return Err(self.error("line break after `import defer`"));
+            }
+            self.bump();
+            self.bump();
+            if !self.at_ident("as") {
+                return Err(self.error("expected `as`"));
+            }
+            self.bump();
+            let local = self.module_name()?;
+            let specifier = self.expect_from()?;
+            let index = links.request_with(specifier, false);
+            links
+                .imports
+                .insert(local, (index, Some(String::from(DEFER_NS))));
             return self.expect_semicolon();
         }
         let mut bindings = Vec::new();

@@ -509,6 +509,30 @@ const UNARY: &[(&str, NativeFn)] = unary! {
     "trunc" => math::trunc,
 };
 
+fn sum_precise(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    let items = args.first().cloned().unwrap_or(Value::Undefined);
+    if items.is_nullish() {
+        return Err(JsError::new(
+            "TypeError: Math.sumPrecise requires an iterable",
+            0,
+            0,
+        ));
+    }
+    let mut sum = math::SumPrecise::new();
+    engine.each_value(&items, |_, value| match value {
+        Value::Number(x) => {
+            sum.push(x);
+            Ok(())
+        }
+        _ => Err(JsError::new(
+            "TypeError: Math.sumPrecise requires numbers",
+            0,
+            0,
+        )),
+    })?;
+    Ok(Value::Number(sum.finish()))
+}
+
 const MATH: &[(&str, NativeFn)] = &[
     ("atan2", atan2),
     ("clz32", clz32),
@@ -518,6 +542,7 @@ const MATH: &[(&str, NativeFn)] = &[
     ("min", extreme::<false>),
     ("pow", pow),
     ("random", random),
+    ("sumPrecise", sum_precise),
 ];
 
 fn install_math(engine: &mut Engine) {

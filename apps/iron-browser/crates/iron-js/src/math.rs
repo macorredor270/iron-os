@@ -10,12 +10,18 @@ const PI: f64 = core::f64::consts::PI;
 const EXACT_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.0;
 
 pub fn abs(value: f64) -> f64 {
-    if value < 0.0 { -value } else { value }
+    if value == 0.0 {
+        0.0
+    } else if value < 0.0 {
+        -value
+    } else {
+        value
+    }
 }
 
 /// Round towards zero.
 pub fn trunc(value: f64) -> f64 {
-    if value.is_nan() || value.is_infinite() || abs(value) >= EXACT_INTEGER_LIMIT {
+    if value.is_nan() || value.is_infinite() || value == 0.0 || abs(value) >= EXACT_INTEGER_LIMIT {
         return value;
     }
     if value < 0.0 {
@@ -51,10 +57,11 @@ pub fn ceil(value: f64) -> f64 {
 
 /// `Math.round`: halves round towards positive infinity, as the language says.
 pub fn round(value: f64) -> f64 {
-    if value.is_nan() || value.is_infinite() || abs(value) >= EXACT_INTEGER_LIMIT {
+    if value.is_nan() || value.is_infinite() || value == 0.0 || abs(value) >= EXACT_INTEGER_LIMIT {
         return value;
     }
-    let result = floor(value + 0.5);
+    let f = floor(value);
+    let result = if value - f >= 0.5 { f + 1.0 } else { f };
     if result == 0.0 && value < 0.0 {
         // `-0` in JavaScript.
         -0.0
@@ -318,6 +325,9 @@ pub fn exp(value: f64) -> f64 {
 }
 
 pub fn expm1(value: f64) -> f64 {
+    if value == 0.0 {
+        return value;
+    }
     if value.is_nan() || abs(value) < 1.0e-9 {
         return value + value * value / 2.0;
     }
@@ -710,6 +720,172 @@ pub fn cbrt(value: f64) -> f64 {
     let third = ln_wide(Wide(abs(value), 0.0)).over(Wide(3.0, 0.0));
     let (result, k) = exp_wide(third);
     scale(result.round(), k).copysign(value)
+}
+
+/// Exact IEEE-754 floating-point accumulator for `Math.sumPrecise`.
+///
+/// Stores the exact mathematical sum of all finite `f64` terms as a two's
+/// complement fixed-point integer scaled by `2^-1074` (36 limbs = 2304 bits,
+/// covering `2^-1074 .. 2^1023` plus 206 guard bits so billions of `f64::MAX`
+/// terms never overflow). Rounds once to nearest-even at [`Self::finish`].
+pub struct SumPrecise {
+    acc: [u64; 36],
+    saw_nan: bool,
+    saw_pos_inf: bool,
+    saw_neg_inf: bool,
+    all_neg_zero: bool,
+}
+
+impl SumPrecise {
+    pub fn new() -> Self {
+        Self {
+            acc: [0; 36],
+            saw_nan: false,
+            saw_pos_inf: false,
+            saw_neg_inf: false,
+            all_neg_zero: true,
+        }
+    }
+
+    pub fn push(&mut self, x: f64) {
+        if x.is_nan() {
+            self.saw_nan = true;
+            return;
+        }
+        if x.is_infinite() {
+            if x.is_sign_negative() {
+                self.saw_neg_inf = true;
+            } else {
+                self.saw_pos_inf = true;
+            }
+            return;
+        }
+        if x == 0.0 {
+            if !x.is_sign_negative() {
+                self.all_neg_zero = false;
+            }
+            return;
+        }
+        self.all_neg_zero = false;
+        let bits = x.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp = ((bits >> 52) & 0x7ff) as usize;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mant, shift) = if exp == 0 {
+            (frac, 0usize)
+        } else {
+            (frac | (1u64 << 52), exp - 1)
+        };
+        let w = shift / 64;
+        let b = shift % 64;
+        let lo = mant << b;
+        let hi = if b == 0 { 0 } else { mant >> (64 - b) };
+        if !neg {
+            let (s0, c0) = self.acc[w].overflowing_add(lo);
+            self.acc[w] = s0;
+            let (s1, c1) = self.acc[w + 1].overflowing_add(hi);
+            let (s1, c2) = s1.overflowing_add(u64::from(c0));
+            self.acc[w + 1] = s1;
+            let mut carry = c1 || c2;
+            let mut i = w + 2;
+            while carry && i < self.acc.len() {
+                let (s, c) = self.acc[i].overflowing_add(1);
+                self.acc[i] = s;
+                carry = c;
+                i += 1;
+            }
+        } else {
+            let (d0, b0) = self.acc[w].overflowing_sub(lo);
+            self.acc[w] = d0;
+            let (d1, b1) = self.acc[w + 1].overflowing_sub(hi);
+            let (d1, b2) = d1.overflowing_sub(u64::from(b0));
+            self.acc[w + 1] = d1;
+            let mut borrow = b1 || b2;
+            let mut i = w + 2;
+            while borrow && i < self.acc.len() {
+                let (d, br) = self.acc[i].overflowing_sub(1);
+                self.acc[i] = d;
+                borrow = br;
+                i += 1;
+            }
+        }
+    }
+
+    pub fn finish(&self) -> f64 {
+        if self.saw_nan || (self.saw_pos_inf && self.saw_neg_inf) {
+            return f64::NAN;
+        }
+        if self.saw_pos_inf {
+            return f64::INFINITY;
+        }
+        if self.saw_neg_inf {
+            return f64::NEG_INFINITY;
+        }
+        let mut mag = self.acc;
+        let neg = (mag[mag.len() - 1] >> 63) != 0;
+        if neg {
+            let mut carry = true;
+            for limb in &mut mag {
+                let (v, c) = (!*limb).overflowing_add(u64::from(carry));
+                *limb = v;
+                carry = c;
+            }
+        }
+        let mut top_limb = mag.len();
+        while top_limb > 0 && mag[top_limb - 1] == 0 {
+            top_limb -= 1;
+        }
+        if top_limb == 0 {
+            return if self.all_neg_zero { -0.0 } else { 0.0 };
+        }
+        let lead = mag[top_limb - 1];
+        let top_bit = (top_limb - 1) * 64 + (63 - lead.leading_zeros() as usize);
+        let sign = u64::from(neg) << 63;
+
+        // Subnormal result: top_bit < 52 => exact in `mag[0]`!
+        if top_bit < 52 {
+            return f64::from_bits(sign | mag[0]);
+        }
+        // Extract 53-bit significand with MSB at bit 52 (shift = top_bit - 52).
+        let shift = top_bit - 52;
+        let sw = shift / 64;
+        let sb = shift % 64;
+        let mut sig = if sb == 0 {
+            mag[sw]
+        } else {
+            let hi = mag.get(sw + 1).copied().unwrap_or(0);
+            (mag[sw] >> sb) | (hi << (64 - sb))
+        };
+        // Round-to-nearest-even from bit `shift - 1` (round) and bits `< shift - 1` (sticky).
+        let (round, sticky) = if shift == 0 {
+            (false, false)
+        } else {
+            let rbit = shift - 1;
+            let round = ((mag[rbit / 64] >> (rbit % 64)) & 1) != 0;
+            let mut sticky = (mag[rbit / 64] & ((1u64 << (rbit % 64)) - 1)) != 0;
+            if !sticky {
+                for &limb in &mag[..rbit / 64] {
+                    if limb != 0 {
+                        sticky = true;
+                        break;
+                    }
+                }
+            }
+            (round, sticky)
+        };
+        let mut exp = shift + 1; // biased exponent (1 => 2^-1022)
+        if round && (sticky || (sig & 1) != 0) {
+            sig += 1;
+            if sig == (1u64 << 53) {
+                sig >>= 1;
+                exp += 1;
+            }
+        }
+        if exp >= 0x7ff {
+            return f64::from_bits(sign | (0x7ffu64 << 52));
+        }
+        f64::from_bits(sign | ((exp as u64) << 52) | (sig & ((1u64 << 52) - 1)))
+    }
 }
 
 #[cfg(test)]

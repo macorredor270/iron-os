@@ -4,10 +4,12 @@
 'use strict';
 (function (global) {
   function add(target, members) {
-    Object.getOwnPropertyNames(members).forEach(function (name) {
-      Object.defineProperty(target, name,
-        { value: members[name], writable: true, configurable: true });
-    });
+    Object.getOwnPropertyNames(members)
+      .concat(Object.getOwnPropertySymbols(members))
+      .forEach(function (name) {
+        Object.defineProperty(target, name,
+          { value: members[name], writable: true, configurable: true });
+      });
   }
   function tag(prototype, name) {
     Object.defineProperty(prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -66,6 +68,49 @@
   for (var name of ['dispose', 'asyncDispose']) {
     if (!Symbol[name]) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
   }
+  // %AsyncIteratorPrototype% sits between AsyncGenerator.prototype and Object.prototype.
+  (function () {
+    var asyncGenProto = Object.getPrototypeOf((async function* () {}).prototype);
+    var asyncIterProto = Object.create(Object.prototype);
+    Object.defineProperty(asyncIterProto, Symbol.asyncIterator, {
+      writable: true,
+      enumerable: false,
+      configurable: true,
+      value: { [Symbol.asyncIterator]() { return this } }[Symbol.asyncIterator],
+    });
+    Object.defineProperty(asyncIterProto, Symbol.asyncDispose, {
+      writable: true,
+      enumerable: false,
+      configurable: true,
+      value: {
+        async [Symbol.asyncDispose]() {
+          var ret = this.return;
+          if (ret !== undefined) {
+            var res = await ret.call(this);
+            if (typeof res !== 'object' || res === null) {
+              throw new TypeError('Iterator result is not an object');
+            }
+          }
+        },
+      }[Symbol.asyncDispose],
+    });
+    Object.setPrototypeOf(asyncGenProto, asyncIterProto);
+  })();
+  // Array.prototype[@@unscopables] (ECMA-262 §23.1.3.39)
+  (function () {
+    var list = Object.create(null);
+    for (var k of [
+      'at', 'copyWithin', 'entries', 'fill', 'find', 'findIndex', 'findLast',
+      'findLastIndex', 'flat', 'flatMap', 'includes', 'keys', 'toReversed',
+      'toSorted', 'toSpliced', 'values',
+    ]) list[k] = true;
+    Object.defineProperty(Array.prototype, Symbol.unscopables, {
+      value: list,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  })();
   lazily(4, [[global, ['AsyncDisposableStack', 'DisposableStack', 'SuppressedError']]],
     { global, tag });
 
@@ -102,15 +147,52 @@
   });
 
   // -------------------------------------------------------------------- weak
+  function canBeHeldWeakly(value) {
+    if (value !== null && (typeof value === 'object' || typeof value === 'function')) return true;
+    if (typeof value === 'symbol' && Symbol.keyFor(value) === undefined) return true;
+    return false;
+  }
   class WeakRef {
     #target;
-    constructor(target) { this.#target = target }
+    constructor(target) {
+      if (!canBeHeldWeakly(target)) throw new TypeError('WeakRef target cannot be held weakly');
+      this.#target = target;
+    }
     deref() { return this.#target }
   }
   class FinalizationRegistry {
-    constructor(callback) { callable(callback) }
-    register() {}
-    unregister() { return false }
+    #cells;
+    constructor(callback) {
+      callable(callback);
+      this.#cells = [];
+    }
+    register(target, heldValue, unregisterToken = undefined) {
+      var cells = this.#cells;
+      if (!canBeHeldWeakly(target)) {
+        throw new TypeError('FinalizationRegistry target cannot be held weakly');
+      }
+      if (Object.is(heldValue, target)) {
+        throw new TypeError('target and holdings must not be same');
+      }
+      if (unregisterToken !== undefined && !canBeHeldWeakly(unregisterToken)) {
+        throw new TypeError('unregisterToken cannot be held weakly');
+      }
+      cells.push({ target, heldValue, token: unregisterToken });
+    }
+    unregister(unregisterToken) {
+      var cells = this.#cells;
+      if (!canBeHeldWeakly(unregisterToken)) {
+        throw new TypeError('unregisterToken cannot be held weakly');
+      }
+      var removed = false;
+      for (var i = cells.length - 1; i >= 0; i--) {
+        if (Object.is(cells[i].token, unregisterToken)) {
+          cells.splice(i, 1);
+          removed = true;
+        }
+      }
+      return removed;
+    }
   }
   tag(WeakRef.prototype, 'WeakRef');
   tag(FinalizationRegistry.prototype, 'FinalizationRegistry');
@@ -242,7 +324,9 @@
     close(rec.it);
   }
   function* dropped(rec, left) {
-    for (; left > 0; left--) if (!step(rec)) return;
+    for (; left > 0; left--) {
+      if (object(rec.next.call(rec.it)).done) return;
+    }
     for (var item; (item = step(rec));) yield* emit(item.value, rec.it);
   }
   // Checks `this` and the argument before `next` is read.
@@ -265,9 +349,39 @@
     return false;
   }
   lazily(2, [[prototype, ['chunks', 'windows', 'includes', 'join']]], { prototype, adapt, guard, emit });
-  Iterator.prototype = prototype;
+  Object.defineProperty(Iterator, 'prototype', {
+    value: prototype,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  function setterIgnoringPrototype(thisValue, home, p, v) {
+    if (thisValue === null || (typeof thisValue !== 'object' && typeof thisValue !== 'function')) {
+      throw new TypeError('Cannot set property on non-object');
+    }
+    if (thisValue === home) {
+      throw new TypeError('Cannot set property on Iterator.prototype');
+    }
+    var desc = Object.getOwnPropertyDescriptor(thisValue, p);
+    if (desc === undefined) {
+      Object.defineProperty(thisValue, p, { value: v, writable: true, enumerable: true, configurable: true });
+    } else {
+      thisValue[p] = v;
+    }
+  }
+  Object.defineProperty(prototype, 'constructor', {
+    configurable: true,
+    enumerable: false,
+    get() { return Iterator },
+    set(v) { setterIgnoringPrototype(this, prototype, 'constructor', v) },
+  });
+  Object.defineProperty(prototype, Symbol.toStringTag, {
+    configurable: true,
+    enumerable: false,
+    get() { return 'Iterator' },
+    set(v) { setterIgnoringPrototype(this, prototype, Symbol.toStringTag, v) },
+  });
   add(prototype, {
-    constructor: Iterator,
     map(callback) { return adapt(this, mapped, callable, callback) },
     filter(callback) { return adapt(this, filtered, callable, callback) },
     flatMap(callback) { return adapt(this, flattened, callable, callback) },
@@ -374,8 +488,7 @@
 
   // The engine answers these for the objects themselves; the accessors are
   // for those who look at the prototypes.
-  [[ArrayBuffer, 'byteLength'],
-  [DataView, 'buffer', 'byteLength', 'byteOffset'],
+  [[DataView, 'buffer', 'byteLength', 'byteOffset'],
   [Object.getPrototypeOf(Uint8Array), 'buffer', 'byteLength', 'byteOffset', 'length'],
   ].forEach(function ([kind, ...names]) {
     names.forEach(function (name) {
@@ -472,7 +585,8 @@
       Object.keys(table).forEach(function (name) {
         var pair = table[name];
         // A marker is only looked for: it costs no objects of its own.
-        Object.defineProperty(scope, name, pair ? { get: pair[0], set: pair[1] } : marker);
+        Object.defineProperty(scope, name,
+          typeof pair === 'string' ? { value: pair } : pair ? { get: pair[0], set: pair[1] } : marker);
       });
       return $iron_eval_in(source, scope);
     },

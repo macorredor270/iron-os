@@ -28,6 +28,8 @@ struct Scope {
     /// Names nobody may assign after their declaration.
     consts: BTreeSet<String>,
     is_function: bool,
+    /// This scope receives `var` declarations (function scope or separate body varEnv).
+    is_var: bool,
     /// This scope is backed by a real environment at run time.
     is_env: bool,
     /// Something in this function reads its `arguments`.
@@ -43,6 +45,7 @@ impl Scope {
             lets: BTreeSet::new(),
             consts: BTreeSet::new(),
             is_function: true,
+            is_var: true,
             is_env: false,
             uses_arguments: false,
             with: None,
@@ -358,6 +361,7 @@ impl Compiler {
             lets: BTreeSet::new(),
             consts: BTreeSet::new(),
             is_function: false,
+            is_var: false,
             is_env: false,
             uses_arguments: false,
             with: None,
@@ -596,7 +600,21 @@ impl Compiler {
             lets: BTreeSet::new(),
             consts: BTreeSet::new(),
             is_function: false,
+            is_var: false,
             is_env: true,
+            uses_arguments: false,
+            with: None,
+        });
+    }
+
+    fn push_var_block(&mut self) {
+        self.scopes.push(Scope {
+            names: BTreeMap::new(),
+            lets: BTreeSet::new(),
+            consts: BTreeSet::new(),
+            is_function: false,
+            is_var: true,
+            is_env: false,
             uses_arguments: false,
             with: None,
         });
@@ -608,6 +626,7 @@ impl Compiler {
             lets: BTreeSet::new(),
             consts: BTreeSet::new(),
             is_function: true,
+            is_var: true,
             is_env: false,
             uses_arguments: false,
             with: None,
@@ -636,13 +655,13 @@ impl Compiler {
         slot
     }
 
-    /// `var` belongs to the nearest function (or the program), never to a
-    /// block such as a `for` head or a nested `{}`.
+    /// `var` belongs to the nearest function or body varEnv (or the program),
+    /// never to a block such as a `for` head or a nested `{}`.
     fn declare_var(&mut self, name: &str) -> u16 {
         let index = self
             .scopes
             .iter()
-            .rposition(|scope| scope.is_function)
+            .rposition(|scope| scope.is_var)
             .unwrap_or(0);
         self.declare_in(index, name)
     }
@@ -673,6 +692,9 @@ impl Compiler {
 
     /// Makes the object on the stack the `with` object of the current scope.
     fn enter_with(&mut self, is_eval: bool) {
+        if !is_eval {
+            self.chunk.push(Op::ToObject);
+        }
         let variable = alloc::format!(" with{}", self.scopes.len());
         let slot = self.declare(&variable);
         self.chunk.push(Op::SetLocal(slot));
@@ -734,7 +756,6 @@ impl Compiler {
 
     /// Emits `hit` for the first `with` object that has `name`, or else `miss`.
     /// Both leave one value more or the same on the stack.
-    // shortcut: no `Symbol.unscopables`; add it if a page uses `with` on arrays.
     fn through_withs(
         &mut self,
         name: &str,
@@ -746,7 +767,8 @@ impl Compiler {
             let key = self.chunk.string(name);
             self.chunk.push(Op::Const(key));
             self.load_with(&with);
-            self.chunk.push(Op::In);
+            self.chunk
+                .push(if with.is_eval { Op::In } else { Op::WithHas });
             let next = self.chunk.emit_jump(Op::JumpIfFalse(0));
             self.chunk.push(Op::Pop);
             hit(self, &with, key);
@@ -801,7 +823,11 @@ impl Compiler {
             self.chunk.push(Op::Dup);
         }
         self.chunk.push(Op::Const(key));
-        self.chunk.push(Op::GetProp);
+        self.chunk.push(if with.is_eval {
+            Op::GetProp
+        } else {
+            Op::WithGet(self.strict)
+        });
     }
 
     /// `eval(…)`, whose code sees the names around the call: each one goes with
@@ -841,12 +867,6 @@ impl Compiler {
                 source.push_str(marker);
             }
         }
-        for scope in &self.scopes {
-            for name in scope.names.keys().filter(|name| name.starts_with("@@#")) {
-                // A "@@" key would be a symbol.
-                source.push_str(&alloc::format!("'@private{}':0,", &name[2..]));
-            }
-        }
         // Innermost first: that one takes the new names.
         let vars: Vec<&str> = self
             .scopes
@@ -872,6 +892,19 @@ impl Compiler {
         self.chunk.push(Op::GetGlobal(index));
         if let Some(Stmt::Expr(table)) = table.body.first() {
             self.expression(table)?;
+        }
+        let private_names: Vec<String> = self
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.names.keys())
+            .filter(|name| name.starts_with("@@#"))
+            .cloned()
+            .collect();
+        for name in private_names {
+            let marker = self.chunk.string(&alloc::format!("@private{}", &name[2..]));
+            self.chunk.push(Op::Const(marker));
+            self.push_private_key(&name);
+            self.chunk.push(Op::ObjectSet);
         }
         let count = self.arguments(args)?.unwrap_or(1);
         self.chunk.push(Op::Call(count + 1));
@@ -1031,25 +1064,12 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Expr(expr) => {
-                // The value of a script, which `eval` returns.
-                // shortcut: a statement inside a loop does not count.
-                let completes = self.env_layers == 0
-                    && self.loops.is_empty()
-                    && !self.scopes[1..].iter().any(|scope| scope.is_function);
-                if !completes {
+                // The value of a script or `eval` (ECMA-262 completion value).
+                if !self.in_script_completion() {
                     return self.effect(expr);
                 }
                 self.expression(expr)?;
-                let slot = match self.program_result {
-                    Some(slot) => slot,
-                    None => {
-                        let slot = self.temporary();
-                        self.program_result = Some(slot);
-                        slot
-                    }
-                };
-                self.chunk.push(Op::SetLocal(slot));
-                self.chunk.push(Op::Pop);
+                self.store_completion();
                 Ok(())
             }
             Stmt::Var(declaration) => self.var_declaration(declaration),
@@ -1076,6 +1096,7 @@ impl Compiler {
             }
             Stmt::If { .. } => self.if_chain(statement),
             Stmt::While { test, body } => {
+                self.reset_completion();
                 let start = self.chunk.len();
                 self.expression(test)?;
                 let exit = self.chunk.emit_jump(Op::JumpIfFalse(0));
@@ -1097,6 +1118,7 @@ impl Compiler {
                 self.close_loop(exit, true)
             }
             Stmt::DoWhile { body, test } => {
+                self.reset_completion();
                 let start = self.chunk.len();
                 self.loops.push(LoopContext {
                     label: self.pending_label.take(),
@@ -1128,6 +1150,7 @@ impl Compiler {
                 body,
                 closures,
             } => {
+                self.reset_completion();
                 let let_head = *closures
                     && matches!(init.as_deref(), Some(ForInit::Var(declaration)) if declaration.kind != VarKind::Var);
                 if let_head {
@@ -1194,6 +1217,7 @@ impl Compiler {
                 body,
                 closures,
             } => {
+                self.reset_completion();
                 if *closures
                     && let ForInit::Var(declaration) = &**left
                     && declaration.kind != VarKind::Var
@@ -1295,6 +1319,7 @@ impl Compiler {
             }
             Stmt::With { object, body } => {
                 self.expression(object)?;
+                self.reset_completion();
                 self.push_block();
                 self.enter_with(false);
                 self.statement(body)?;
@@ -1565,7 +1590,11 @@ impl Compiler {
         self.load_with(with);
         self.chunk.push(Op::Const(key));
         self.chunk.push(Op::GetLocal(value));
-        self.chunk.push(self.set_prop_op());
+        self.chunk.push(if with.is_eval {
+            self.set_prop_op()
+        } else {
+            Op::WithSet(self.strict)
+        });
     }
 
     fn bind(&mut self, name: &str) {
@@ -1970,7 +1999,9 @@ impl Compiler {
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
                 self.chunk.push(Op::GetLocal(source));
-                let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                let set = member_ops(object, self.strict)
+                    .1
+                    .unwrap_or(self.set_prop_op());
                 self.chunk.push(set);
                 self.chunk.push(Op::Pop);
                 Ok(())
@@ -2016,6 +2047,11 @@ impl Compiler {
                             // The key comes before the target's reference.
                             self.reference_first(value)?
                         }
+                        ObjectProp::CoverInit { name, value } => {
+                            let key = self.chunk.string(name);
+                            self.chunk.push(Op::Const(key));
+                            self.reference_first(value)?
+                        }
                         ObjectProp::Shorthand(name) => {
                             let key = self.chunk.string(name);
                             self.chunk.push(Op::Const(key));
@@ -2030,7 +2066,8 @@ impl Compiler {
                                 self.chunk.push(Op::Dup);
                                 match taken {
                                     ObjectProp::KeyValue { key, .. } => self.push_prop_key(key)?,
-                                    ObjectProp::Shorthand(name) => {
+                                    ObjectProp::Shorthand(name)
+                                    | ObjectProp::CoverInit { name, .. } => {
                                         let key = self.chunk.string(name);
                                         self.chunk.push(Op::Const(key));
                                     }
@@ -2177,6 +2214,7 @@ impl Compiler {
         handler: &Option<CatchHandler>,
         finalizer: &Option<Vec<Stmt>>,
     ) -> Result<(), JsError> {
+        self.reset_completion();
         if finalizer.is_none() {
             let catch_position = self.chunk.push(Op::PushHandler(0));
             self.handler_depth += 1;
@@ -2191,6 +2229,7 @@ impl Compiler {
                 *operand = catch_start as u32;
             }
             if let Some(handler) = handler {
+                self.reset_completion();
                 self.push_block();
                 match &handler.param {
                     Some(pattern) => {
@@ -2243,6 +2282,7 @@ impl Compiler {
             *operand = catch_start as u32;
         }
         if let Some(handler) = handler {
+            self.reset_completion();
             self.push_block();
             match &handler.param {
                 Some(pattern) => {
@@ -2270,9 +2310,11 @@ impl Compiler {
         self.finalizers.pop();
         self.chunk.push(Op::FinallyBegin);
         if let Some(finalizer) = finalizer {
+            let saved = self.save_completion();
             self.push_block();
             self.statements(finalizer)?;
             self.pop_scope();
+            self.restore_completion(saved);
         }
         self.chunk.push(Op::FinallyComplete);
         self.handler_depth -= 1;
@@ -2284,6 +2326,7 @@ impl Compiler {
         discriminant: &Expr,
         cases: &[SwitchCase],
     ) -> Result<(), JsError> {
+        self.reset_completion();
         self.push_block();
         let value = self.temporary();
         self.expression(discriminant)?;
@@ -2348,7 +2391,63 @@ impl Compiler {
         Ok(())
     }
 
+    fn in_script_completion(&self) -> bool {
+        !self.scopes[1..].iter().any(|scope| scope.is_function)
+    }
+
+    fn completion_slot(&mut self) -> u16 {
+        match self.program_result {
+            Some(slot) => slot,
+            None => {
+                let slot = self.temporary();
+                self.program_result = Some(slot);
+                slot
+            }
+        }
+    }
+
+    fn store_completion(&mut self) {
+        let slot = self.completion_slot();
+        if self.env_layers == 0 {
+            self.chunk.push(Op::SetLocal(slot));
+        } else {
+            self.chunk.push(Op::SetOuter(self.env_layers, slot));
+        }
+        self.chunk.push(Op::Pop);
+    }
+
+    fn reset_completion(&mut self) {
+        if self.in_script_completion() {
+            self.chunk.push(Op::Undefined);
+            self.store_completion();
+        }
+    }
+
+    fn save_completion(&mut self) -> Option<u16> {
+        if !self.in_script_completion() {
+            return None;
+        }
+        let slot = self.completion_slot();
+        let saved = self.temporary();
+        if self.env_layers == 0 {
+            self.chunk.push(Op::GetLocal(slot));
+        } else {
+            self.chunk.push(Op::GetOuter(self.env_layers, slot));
+        }
+        self.chunk.push(Op::SetLocal(saved));
+        self.chunk.push(Op::Pop);
+        Some(saved)
+    }
+
+    fn restore_completion(&mut self, saved: Option<u16>) {
+        if let Some(saved) = saved {
+            self.chunk.push(Op::GetLocal(saved));
+            self.store_completion();
+        }
+    }
+
     fn if_chain(&mut self, mut statement: &Stmt) -> Result<(), JsError> {
+        self.reset_completion();
         let mut ends = Vec::new();
         while let Stmt::If {
             test,
@@ -2469,13 +2568,16 @@ impl Compiler {
                     let resolved = self.resolve(name);
                     match self.imports.get(name) {
                         Some((index, export)) if matches!(resolved, Resolved::Global) => {
-                            let mut value = match export {
-                                Some(_) => crate::parser::namespace(*index),
+                            let value = match export.as_deref() {
                                 None => crate::parser::whole(*index),
+                                Some(crate::parser::DEFER_NS) => {
+                                    crate::parser::deferred_whole(*index)
+                                }
+                                Some(export) => crate::parser::property(
+                                    crate::parser::namespace(*index),
+                                    export,
+                                ),
                             };
-                            if let Some(export) = export {
-                                value = crate::parser::property(value, export);
-                            }
                             self.expression(&value)?;
                         }
                         _ => self.load_resolved(&resolved, name),
@@ -2540,6 +2642,7 @@ impl Compiler {
             }
             Expr::Object(props) => {
                 self.chunk.push(Op::NewObject);
+                let mut seen_proto = false;
                 for prop in props {
                     match prop {
                         ObjectProp::KeyValue { key, value } => {
@@ -2548,6 +2651,14 @@ impl Compiler {
                                 _ => None,
                             };
                             if name.is_some_and(|name| name == "__proto__") {
+                                if seen_proto {
+                                    return Err(JsError::new(
+                                        "duplicate __proto__ property in object literal",
+                                        0,
+                                        0,
+                                    ));
+                                }
+                                seen_proto = true;
                                 self.expression(value)?;
                                 self.chunk.push(Op::ObjectProto);
                                 continue;
@@ -2563,6 +2674,9 @@ impl Compiler {
                                 }
                             }
                             self.chunk.push(Op::ObjectSet);
+                        }
+                        ObjectProp::CoverInit { .. } => {
+                            return Err(JsError::new("unexpected `=` in object literal", 0, 0));
                         }
                         ObjectProp::Shorthand(name) => {
                             let index = self.chunk.string(name);
@@ -2656,7 +2770,14 @@ impl Compiler {
                     spine.push((*op, right));
                     first = left;
                 }
-                self.expression(first)?;
+                if spine.last().is_some_and(|(op, _)| *op == BinaryOp::In)
+                    && let Expr::Str(name) = first
+                    && name.starts_with("@@#")
+                {
+                    self.push_private_key(name);
+                } else {
+                    self.expression(first)?;
+                }
                 while let Some((op, right)) = spine.pop() {
                     self.binary_tail(op, right)?;
                 }
@@ -2693,7 +2814,7 @@ impl Compiler {
                 self.expression(object)?;
                 self.leave_chain(*optional, 0)?;
                 self.push_key(property)?;
-                self.chunk.push(member_ops(object).0);
+                self.chunk.push(member_ops(object, self.strict).0);
             }
             Expr::Sequence(items) => {
                 if items.is_empty() {
@@ -2772,9 +2893,30 @@ impl Compiler {
     }
 
     /// The constant of a key written out, which `SetField` takes.
+    fn push_private_key(&mut self, name: &str) {
+        let resolved = self.resolve(name);
+        if !matches!(resolved, Resolved::Global) {
+            self.load_plain(&resolved, name);
+            return;
+        }
+        if self.eval
+            && let Some(with) = self.scopes.first().and_then(|s| s.with.clone())
+        {
+            self.load_with(&with);
+            let marker = self.chunk.string(&alloc::format!("@private{}", &name[2..]));
+            self.chunk.push(Op::Const(marker));
+            self.chunk.push(Op::GetProp);
+            return;
+        }
+        let index = self.chunk.string(name);
+        self.chunk.push(Op::Const(index));
+    }
+
     fn field_name(&mut self, object: &Expr, property: &MemberProperty) -> Option<u32> {
         match property {
-            MemberProperty::Named(name) if member_ops(object).1.is_none() => {
+            MemberProperty::Named(name)
+                if !name.starts_with("@@#") && member_ops(object, self.strict).1.is_none() =>
+            {
                 Some(self.chunk.string(name))
             }
             _ => None,
@@ -2784,10 +2926,22 @@ impl Compiler {
     fn push_key(&mut self, property: &MemberProperty) -> Result<(), JsError> {
         match property {
             MemberProperty::Named(name) => {
-                let index = self.chunk.string(name);
-                self.chunk.push(Op::Const(index));
+                if name.starts_with("@@#") {
+                    self.push_private_key(name);
+                } else {
+                    let index = self.chunk.string(name);
+                    self.chunk.push(Op::Const(index));
+                }
             }
-            MemberProperty::Computed(expr) => self.expression(expr)?,
+            MemberProperty::Computed(expr) => match &**expr {
+                Expr::Str(name)
+                    if name.starts_with("@@#")
+                        && (!matches!(self.resolve(name), Resolved::Global) || self.eval) =>
+                {
+                    self.push_private_key(name);
+                }
+                _ => self.expression(expr)?,
+            },
         }
         Ok(())
     }
@@ -2795,14 +2949,21 @@ impl Compiler {
     fn push_prop_key(&mut self, key: &PropKey) -> Result<(), JsError> {
         match key {
             PropKey::Ident(name) | PropKey::Str(name) => {
-                let index = self.chunk.string(name);
-                self.chunk.push(Op::Const(index));
+                if name.starts_with("@@#") {
+                    self.push_private_key(name);
+                } else {
+                    let index = self.chunk.string(name);
+                    self.chunk.push(Op::Const(index));
+                }
             }
             PropKey::Number(number) => {
                 let index = self.chunk.number(*number);
                 self.chunk.push(Op::Const(index));
             }
-            PropKey::Computed(expr) => self.expression(expr)?,
+            PropKey::Computed(expr) => {
+                self.expression(expr)?;
+                self.chunk.push(Op::ToKey);
+            }
         }
         Ok(())
     }
@@ -2882,7 +3043,7 @@ impl Compiler {
         self.leave_chain(*optional, 0)?;
         self.chunk.push(Op::Dup);
         self.push_key(property)?;
-        self.chunk.push(member_ops(object).0);
+        self.chunk.push(member_ops(object, self.strict).0);
         Ok(true)
     }
 
@@ -3067,12 +3228,18 @@ impl Compiler {
         self.push_block();
         let own_slot = class.name.as_ref().map(|name| self.declare(name));
 
-        // A direct `eval` asks which private names it may use.
+        // Each class evaluation creates fresh private keys/brands for its members.
+        let mut private_seen = BTreeSet::new();
         for member in &class.members {
             if let PropKey::Ident(name) | PropKey::Str(name) = &member.key
                 && name.starts_with("@@#")
+                && private_seen.insert(name.clone())
             {
-                self.declare(name);
+                let slot = self.declare(name);
+                let index = self.chunk.string(name);
+                self.chunk.push(Op::NewPrivate(index));
+                self.chunk.push(Op::SetLocal(slot));
+                self.chunk.push(Op::Pop);
             }
         }
 
@@ -3181,6 +3348,53 @@ impl Compiler {
         };
         if let Expr::Ident(name) = arg {
             let resolved = self.resolve(name);
+            if !self.withs(name).is_empty() {
+                let old_slot = self.temporary();
+                let new_slot = self.temporary();
+                self.through_withs(
+                    name,
+                    |this, with, key| {
+                        this.load_with(with);
+                        this.chunk.push(Op::Dup);
+                        this.chunk.push(Op::Const(key));
+                        this.chunk.push(if with.is_eval {
+                            Op::GetProp
+                        } else {
+                            Op::WithGet(this.strict)
+                        });
+                        this.chunk.push(Op::ToNumeric);
+                        this.chunk.push(Op::SetLocal(old_slot));
+                        this.chunk.push(Op::Pop);
+                        this.chunk.push(Op::GetLocal(old_slot));
+                        this.chunk.push(step);
+                        this.chunk.push(Op::SetLocal(new_slot));
+                        this.chunk.push(Op::Pop);
+                        this.chunk.push(Op::Const(key));
+                        this.chunk.push(Op::GetLocal(new_slot));
+                        this.chunk.push(if with.is_eval {
+                            this.set_prop_op()
+                        } else {
+                            Op::WithSet(this.strict)
+                        });
+                        this.chunk.push(Op::Pop);
+                        this.chunk
+                            .push(Op::GetLocal(if prefix { new_slot } else { old_slot }));
+                    },
+                    |this| {
+                        this.load_plain(&resolved, name);
+                        this.chunk.push(Op::ToNumeric);
+                        if !prefix {
+                            this.chunk.push(Op::Dup);
+                        }
+                        this.chunk.push(step);
+                        this.store_plain(&resolved, name);
+                        if !prefix {
+                            this.chunk.push(Op::Pop);
+                        }
+                    },
+                );
+                return Ok(());
+            }
             self.load_resolved(&resolved, name);
             self.chunk.push(Op::ToNumeric);
             if !prefix {
@@ -3204,7 +3418,7 @@ impl Compiler {
 
         // The object and the key run once, however often they are used.
         let (object_slot, key_slot) = (self.temporary(), self.temporary());
-        let (get, set) = member_ops(object);
+        let (get, set) = member_ops(object, self.strict);
         self.expression(object)?;
         self.chunk.push(Op::SetLocal(object_slot));
         self.chunk.push(Op::Pop);
@@ -3310,12 +3524,67 @@ impl Compiler {
         if op == AssignOp::Assign {
             match target {
                 Expr::Ident(name) => {
+                    let resolved = self.resolve(name);
+                    let withs = self.withs(name);
+                    if !withs.is_empty() && withs.iter().any(|w| !w.is_eval) {
+                        // Resolve target `with` object once (O(n) linear: RHS compiled once!).
+                        let target_slot = self.temporary();
+                        let eval_slot = self.temporary();
+                        self.through_withs(
+                            name,
+                            |this, with, _| {
+                                this.load_with(with);
+                                this.chunk.push(Op::SetLocal(target_slot));
+                                this.chunk.push(Op::Pop);
+                                this.chunk
+                                    .push(if with.is_eval { Op::True } else { Op::False });
+                                this.chunk.push(Op::SetLocal(eval_slot));
+                                this.chunk.push(Op::Pop);
+                            },
+                            |this| {
+                                this.chunk.push(Op::Undefined);
+                                this.chunk.push(Op::SetLocal(target_slot));
+                                this.chunk.push(Op::Pop);
+                            },
+                        );
+                        let val_slot = self.temporary();
+                        self.named(value, name)?;
+                        self.chunk.push(Op::SetLocal(val_slot));
+                        self.chunk.push(Op::Pop);
+
+                        self.chunk.push(Op::GetLocal(target_slot));
+                        let miss = self.chunk.emit_jump(Op::JumpIfNullish(0));
+                        self.chunk.push(Op::Pop);
+                        let key = self.chunk.string(name);
+                        self.chunk.push(Op::GetLocal(eval_slot));
+                        let not_eval = self.chunk.emit_jump(Op::JumpIfFalse(0));
+                        self.chunk.push(Op::Pop);
+                        self.chunk.push(Op::GetLocal(target_slot));
+                        self.chunk.push(Op::Const(key));
+                        self.chunk.push(Op::GetLocal(val_slot));
+                        self.chunk.push(self.set_prop_op());
+                        let done1 = self.chunk.emit_jump(Op::Jump(0));
+                        self.chunk.patch_jump(not_eval);
+                        self.chunk.push(Op::Pop);
+                        self.chunk.push(Op::GetLocal(target_slot));
+                        self.chunk.push(Op::Const(key));
+                        self.chunk.push(Op::GetLocal(val_slot));
+                        self.chunk.push(Op::WithSet(self.strict));
+                        let done2 = self.chunk.emit_jump(Op::Jump(0));
+                        self.chunk.patch_jump(miss);
+                        self.chunk.push(Op::Pop);
+                        self.chunk.push(Op::GetLocal(val_slot));
+                        self.store_plain(&resolved, name);
+                        self.chunk.patch_jump(done1);
+                        self.chunk.patch_jump(done2);
+                        return Ok(());
+                    }
                     // The reference is resolved before the value runs; a
                     // literal or a function cannot change the answer.
                     let early = (self.strict
-                        && matches!(self.resolve(name), Resolved::Global)
+                        && matches!(resolved, Resolved::Global)
                         && !self.imports.contains_key(name)
-                        && self.withs(name).is_empty()
+                        && withs.is_empty()
                         && !matches!(
                             value,
                             Expr::Number(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Function(_)
@@ -3328,7 +3597,6 @@ impl Compiler {
                     if let Some(index) = early {
                         self.chunk.push(Op::CheckResolved(index));
                     }
-                    let resolved = self.resolve(name);
                     self.store_resolved(&resolved, name);
                 }
                 Expr::Member {
@@ -3345,7 +3613,9 @@ impl Compiler {
                         self.push_key(property)?;
                     }
                     self.expression(value)?;
-                    let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                    let set = member_ops(object, self.strict)
+                        .1
+                        .unwrap_or(self.set_prop_op());
                     self.chunk.push(match named {
                         Some(name) => Op::SetField(name, self.strict),
                         None => set,
@@ -3407,7 +3677,11 @@ impl Compiler {
                         this.load_with(with);
                         this.chunk.push(Op::Dup);
                         this.chunk.push(Op::Const(key));
-                        this.chunk.push(Op::GetProp);
+                        this.chunk.push(if with.is_eval {
+                            Op::GetProp
+                        } else {
+                            Op::WithGet(this.strict)
+                        });
                         if let Err(error) = this.expression(value) {
                             failed = Err(error);
                         }
@@ -3416,14 +3690,18 @@ impl Compiler {
                         this.chunk.push(Op::Pop);
                         this.chunk.push(Op::Const(key));
                         this.chunk.push(Op::GetLocal(result_slot));
-                        this.chunk.push(this.set_prop_op());
+                        this.chunk.push(if with.is_eval {
+                            this.set_prop_op()
+                        } else {
+                            Op::WithSet(this.strict)
+                        });
                     },
                     |this| {
                         let resolved = this.resolve(name);
-                        this.load_resolved(&resolved, name);
+                        this.load_plain(&resolved, name);
                         let done = this.expression(value);
                         this.chunk.push(binary);
-                        this.store_resolved(&resolved, name);
+                        this.store_plain(&resolved, name);
                         if let Err(error) = done {
                             result = Err(error);
                         }
@@ -3454,7 +3732,7 @@ impl Compiler {
                     Some(name) => Op::Const(name),
                     None => Op::GetLocal(key_slot),
                 });
-                self.chunk.push(member_ops(object).0);
+                self.chunk.push(member_ops(object, self.strict).0);
                 self.expression(value)?;
                 self.chunk.push(binary);
                 self.chunk.push(Op::SetLocal(result_slot));
@@ -3464,7 +3742,9 @@ impl Compiler {
                     self.chunk.push(Op::GetLocal(key_slot));
                 }
                 self.chunk.push(Op::GetLocal(result_slot));
-                let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                let set = member_ops(object, self.strict)
+                    .1
+                    .unwrap_or(self.set_prop_op());
                 self.chunk.push(match named {
                     Some(name) => Op::SetField(name, self.strict),
                     None => set,
@@ -3478,8 +3758,7 @@ impl Compiler {
     /// Throws a `TypeError` unless the object on top has the private member.
     fn private_check(&mut self, name: &str) {
         self.chunk.push(Op::Dup);
-        let key = self.chunk.string(name);
-        self.chunk.push(Op::Const(key));
+        self.push_private_key(name);
         self.chunk.push(Op::Swap);
         self.chunk.push(Op::In);
         let there = self.chunk.emit_jump(Op::JumpIfTrue(0));
@@ -3535,7 +3814,7 @@ impl Compiler {
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
-                self.chunk.push(member_ops(object).0);
+                self.chunk.push(member_ops(object, self.strict).0);
                 self.chunk.push(Op::Dup);
                 let assign = self.chunk.emit_jump(test);
                 self.chunk.push(Op::Pop);
@@ -3546,7 +3825,9 @@ impl Compiler {
                 self.chunk.push(Op::GetLocal(object_slot));
                 self.chunk.push(Op::GetLocal(key_slot));
                 self.expression(value)?;
-                let set = member_ops(object).1.unwrap_or(self.set_prop_op());
+                let set = member_ops(object, self.strict)
+                    .1
+                    .unwrap_or(self.set_prop_op());
                 self.chunk.push(set);
                 self.chunk.patch_jump(end);
             }
@@ -3563,7 +3844,9 @@ impl Compiler {
         if self.eval
             || self.fields_first
             || !self.imports.is_empty()
-            || self.scopes.iter().any(|scope| scope.with.is_some())
+            || self.scopes.iter().any(|scope| {
+                scope.with.is_some() || scope.names.keys().any(|k| k.starts_with("@@#"))
+            })
             || matches!(function.name.as_deref(), Some("yield" | "await"))
         {
             return None;
@@ -3624,6 +3907,7 @@ impl Compiler {
             length: length as u16,
             rest: None,
             itself: None,
+            mapped_params: Vec::new(),
             lazy: Some(Rc::new(Lazy {
                 names: captured,
                 is_declaration,
@@ -3778,8 +4062,11 @@ impl Compiler {
         if fields_first {
             self.create_fields()?;
         }
-        // Parameters own their slots first; hoisted `var`s come after them.
-        if let FunctionBody::Block(body) = &function.body {
+        // Separate body varEnv when formal parameters contain expressions
+        // (ECMA-262 §10.2.11 step 27): parameter closures must not see body `var`s.
+        let separate_body = matches!(&function.body, FunctionBody::Block(_))
+            && function.params.iter().any(pattern_has_expr);
+        if !separate_body && let FunctionBody::Block(body) = &function.body {
             let strict = self.strict;
             self.strict = strict || has_use_strict(body);
             let mut params = Vec::new();
@@ -3807,6 +4094,35 @@ impl Compiler {
             }
         }
 
+        if separate_body && let FunctionBody::Block(body) = &function.body {
+            let strict = self.strict;
+            self.strict = strict || has_use_strict(body);
+            let param_slots = self
+                .scopes
+                .last()
+                .map(|s| s.names.clone())
+                .unwrap_or_default();
+            self.push_var_block();
+            self.hoist_vars(body, Vec::new());
+            let body_vars: Vec<(String, u16)> = self
+                .scopes
+                .last()
+                .map(|s| s.names.iter().map(|(k, &v)| (k.clone(), v)).collect())
+                .unwrap_or_default();
+            for (var_name, body_slot) in body_vars {
+                if let Some(&param_slot) = param_slots.get(&var_name) {
+                    self.chunk.push(Op::GetLocal(param_slot));
+                    self.chunk.push(Op::SetLocal(body_slot));
+                    self.chunk.push(Op::Pop);
+                }
+            }
+            let sloppy = !self.strict;
+            self.strict = strict;
+            if sloppy && self.evals.iter().any(|at| function.span.contains(at)) {
+                self.eval_vars()?;
+            }
+        }
+
         let outer_strict = self.strict;
         match &function.body {
             FunctionBody::Block(body) => {
@@ -3821,6 +4137,9 @@ impl Compiler {
             }
         }
 
+        if separate_body {
+            self.pop_scope();
+        }
         let strict = core::mem::replace(&mut self.strict, outer_strict);
         let uses_arguments = self.scopes.last().is_some_and(|scope| scope.uses_arguments);
         let mut chunk = core::mem::replace(&mut self.chunk, outer_chunk);
@@ -3835,13 +4154,32 @@ impl Compiler {
         self.slot_count = outer_slots;
         self.pop_scope();
 
+        let simple_params = function
+            .params
+            .iter()
+            .all(|p| matches!(p, Pattern::Ident(_)));
+        let mapped_params: Vec<Option<u16>> =
+            if !strict && uses_arguments && !function.is_arrow && simple_params {
+                let mut seen = BTreeSet::new();
+                let mut slots = alloc::vec![None; function.params.len()];
+                for (i, p) in function.params.iter().enumerate().rev() {
+                    if let Pattern::Ident(name) = p
+                        && seen.insert(name.as_str())
+                    {
+                        slots[i] = Some(3 + i as u16);
+                    }
+                }
+                slots
+            } else {
+                Vec::new()
+            };
         chunk.n_locals = locals;
         chunk.let_slots = core::mem::take(&mut self.let_slots);
         self.let_slots = outer_lets;
         chunk.n_params = function.params.len() as u16;
         chunk.name = name;
         chunk.at = function.span.start;
-        chunk.allocate_registers();
+        chunk.allocate_registers(&mapped_params);
         chunk.fuse();
         chunk.simple = !(function.is_generator || function.is_async || uses_arguments);
         Ok(FunctionProto {
@@ -3858,6 +4196,7 @@ impl Compiler {
             length: length.unwrap_or(function.params.len() as u16),
             rest,
             itself,
+            mapped_params,
             lazy: None,
         })
     }
@@ -3871,9 +4210,9 @@ impl Default for Compiler {
 
 /// The instructions that read and write a member of `object`; `None` for the
 /// ordinary write of the current mode.
-fn member_ops(object: &Expr) -> (Op, Option<Op>) {
+fn member_ops(object: &Expr, strict: bool) -> (Op, Option<Op>) {
     match object {
-        Expr::Super => (Op::SuperGet, Some(Op::SuperSet)),
+        Expr::Super => (Op::SuperGet, Some(Op::SuperSet(strict))),
         _ => (Op::GetProp, None),
     }
 }
@@ -3904,6 +4243,22 @@ fn binary_op(op: BinaryOp) -> Op {
         BinaryOp::Instanceof => Op::Instanceof,
         // Handled with jumps in `expression`.
         BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish => Op::Add,
+    }
+}
+
+fn pattern_has_expr(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Ident(_) => false,
+        Pattern::Rest(inner) => pattern_has_expr(inner),
+        Pattern::Default { .. } => true,
+        Pattern::Array(items) => items.iter().flatten().any(pattern_has_expr),
+        Pattern::Object(props) => props.iter().any(|p| match p {
+            ObjectPatternProp::Key { key, value } => {
+                matches!(key, PropKey::Computed(_)) || pattern_has_expr(value)
+            }
+            ObjectPatternProp::Shorthand { default, .. } => default.is_some(),
+            ObjectPatternProp::Rest(_) => false,
+        }),
     }
 }
 

@@ -1,0 +1,336 @@
+//! Targeted tests for the native x86-64 baseline JIT: OSR loops, direct calls,
+//! inline `idiv` remainder edges, NaN/Inf/`-0` semantics, bitwise `ToInt32`,
+//! dense & typed arrays, object fields, `this` in methods, mid-loop
+//! deoptimization, side-effect non-duplication, TDZ, and resource limits.
+
+use iron_js::{Engine, Limits, Value};
+
+fn eval(source: &str) -> String {
+    let mut engine = Engine::new(Limits {
+        max_steps: 5_000_000,
+        max_memory: 200_000,
+        ..Limits::default()
+    });
+    match engine.eval(source) {
+        Ok(value) => value.to_js_string(engine.heap()),
+        Err(err) => format!("ERR: {}", err.message),
+    }
+}
+
+#[test]
+fn osr_numeric_loops_top_level_and_local() {
+    let mut expected = 0i64;
+    for i in 0..5000 {
+        expected = (expected + i * 3) % 1_000_003;
+    }
+    assert_eq!(
+        eval("var s = 0; for (var i = 0; i < 5000; i++) s = (s + i * 3) % 1000003; s"),
+        expected.to_string()
+    );
+    assert_eq!(
+        eval(
+            "(function(){ var s = 0; for (var i = 0; i < 5000; i++) s = (s + i * 3) % 1000003; return s; })()"
+        ),
+        expected.to_string()
+    );
+}
+
+#[test]
+fn mod_idiv_preserves_negative_zero_nan_and_fractions() {
+    assert_eq!(
+        eval(
+            "(function() {
+                function rem(a, b) { return a % b; }
+                for (var i = 0; i < 40; i++) rem(i + 1, 7);
+                return [
+                    Object.is(rem(-4, 2), -0),
+                    Object.is(rem(-0, 2), -0),
+                    Object.is(rem(0, -2), 0),
+                    rem(-7, 4),
+                    rem(7, -4),
+                    rem(5.5, 2),
+                    Number.isNaN(rem(5, 0)),
+                    Number.isNaN(rem(NaN, 3)),
+                    Object.is(rem(-2147483648, -1), -0),
+                    rem(4294967297, 3)
+                ].join(',');
+            })()"
+        ),
+        "true,true,true,-3,3,1.5,true,true,true,2"
+    );
+}
+
+#[test]
+fn bitwise_ops_and_int32_overflow_in_jit() {
+    let mut expected = 0i64;
+    for i in 0..100i32 {
+        let a = i;
+        let b = i * 3 + 1;
+        let v = i64::from((a & b) | (a ^ b))
+            + i64::from(a << 2)
+            + i64::from(a >> 1)
+            + i64::from((b as u32) >> 1)
+            + i64::from(!a);
+        expected += v;
+    }
+    assert_eq!(
+        eval(
+            "(function() {
+                function mix(a, b) {
+                    return ((a & b) | (a ^ b)) + (a << 2) + (a >> 1) + (b >>> 1) + (~a);
+                }
+                var s = 0;
+                for (var i = 0; i < 100; i++) s += mix(i, i * 3 + 1);
+                var edge = ((-1) >>> 0) + ',' + ((2147483648 | 0)) + ',' + ((4294967297 | 0)) + ',' + ((NaN | 0)) + ',' + ((Infinity | 0));
+                return s + '|' + edge;
+            })()"
+        ),
+        format!("{expected}|4294967295,-2147483648,1,0,0")
+    );
+}
+
+#[test]
+fn comparisons_with_nan_neg_zero_and_equality() {
+    assert_eq!(
+        eval(
+            "(function() {
+                function cmp(a, b) {
+                    return [a < b, a <= b, a > b, a >= b, a === b, a !== b, a == b, a != b].join('');
+                }
+                for (var i = 0; i < 40; i++) cmp(i, i + 1);
+                return [
+                    cmp(NaN, 1),
+                    cmp(1, NaN),
+                    cmp(NaN, NaN),
+                    cmp(-0, 0),
+                    cmp(null, undefined)
+                ].join('|');
+            })()"
+        ),
+        "falsefalsefalsefalsefalsetruefalsetrue|falsefalsefalsefalsefalsetruefalsetrue|falsefalsefalsefalsefalsetruefalsetrue|falsetruefalsetruetruefalsetruefalse|falsefalsefalsefalsefalsetruetruefalse"
+    );
+}
+
+#[test]
+fn recursive_and_method_calls_in_jit() {
+    assert_eq!(
+        eval(
+            "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+             fib(22)"
+        ),
+        "17711"
+    );
+    assert_eq!(
+        eval(
+            "function Counter(v) { this.v = v; }
+             Counter.prototype.add = function(x) { this.v = this.v + x; return this.v; };
+             var c = new Counter(0), last = 0;
+             for (var i = 1; i <= 200; i++) last = c.add(i);
+             last"
+        ),
+        "20100"
+    );
+}
+
+#[test]
+fn dense_arrays_typed_arrays_and_hole_setter_deopt() {
+    let mut expected = 0i64;
+    for k in 0..40i64 {
+        for i in 0..128i64 {
+            expected += i * k + 512;
+        }
+    }
+    assert_eq!(
+        eval(
+            "var t = new Int32Array(128), s = 0;
+             for (var k = 0; k < 40; k++) {
+                 for (var i = 0; i < t.length; i++) {
+                     t[i] = (i * k) | 0;
+                     s += t[i] + t.byteLength;
+                 }
+             }
+             s"
+        ),
+        expected.to_string()
+    );
+    // Holey array with a prototype setter must NOT bypass the setter in JIT.
+    assert_eq!(
+        eval(
+            "var log = 0;
+             Object.defineProperty(Array.prototype, 2, {
+                 set: function(v) { log += v; },
+                 configurable: true
+             });
+             var a = [1, 2, , 4];
+             for (var i = 0; i < 40; i++) {
+                 a[i & 3] = i;
+             }
+             delete Array.prototype[2];
+             log"
+        ),
+        "200"
+    );
+}
+
+#[test]
+fn mid_loop_type_change_deopt_and_no_double_side_effects() {
+    // Variable changes from Number to String halfway through a JITted loop.
+    assert_eq!(
+        eval(
+            "(function() {
+                var x = 0;
+                for (var i = 0; i < 100; i++) {
+                    if (i === 50) x = 'hi';
+                    x = x + 1;
+                }
+                return x.slice(0, 5) + ':' + x.length;
+            })()"
+        ),
+        "hi111:52"
+    );
+    // Side effect in callee that deopts midway must run exactly once per call!
+    assert_eq!(
+        eval(
+            "var hits = 0;
+             function step(n) {
+                 hits = hits + 1;
+                 if (n === 30) return 'mid';
+                 return n * 2;
+             }
+             var out = '';
+             for (var i = 0; i < 60; i++) {
+                 var r = step(i);
+                 if (i === 30) out = r;
+             }
+             hits + ':' + out"
+        ),
+        "60:mid"
+    );
+}
+
+#[test]
+fn global_this_aliasing_guard_and_step_limit() {
+    assert_eq!(
+        eval(
+            "var x = 0;
+             for (var i = 0; i < 50; i++) {
+                 x = x + 1;
+                 if (i === 30) globalThis.x = 1000;
+             }
+             x"
+        ),
+        "1019"
+    );
+    let mut engine = Engine::new(Limits {
+        max_steps: 50_000,
+        max_memory: 100_000,
+        ..Limits::default()
+    });
+    let err = engine
+        .eval("(function(){ var i = 0; while (true) { i++; } })()")
+        .unwrap_err();
+    assert!(
+        err.message.contains("step limit"),
+        "expected step limit, got {:?}",
+        err.message
+    );
+    let _ = Value::Undefined;
+}
+
+#[test]
+fn const_divisor_mod_and_object_destructuring_in_jit() {
+    // Constant-divisor mul64 fast path + negative/zero/fractional/NaN slow fallback.
+    let expected_sum: i64 = (0..200i64).map(|i| (i * 12345) % 1_000_003).sum();
+    let expected_max = 2_147_483_647i64 % 1_000_003;
+    let expected_over = 2_147_483_648i64 % 1_000_003;
+    assert_eq!(
+        eval(
+            "(function() {
+                function m(x) { return x % 1000003; }
+                var sum = 0;
+                for (var i = 0; i < 200; i++) sum += m(i * 12345);
+                return [
+                    sum,
+                    Object.is(m(-0), -0),
+                    Object.is(m(-1000003), -0),
+                    m(-7),
+                    m(5.5),
+                    Number.isNaN(m(NaN)),
+                    Number.isNaN(m(Infinity)),
+                    m(2147483647),
+                    m(2147483648)
+                ].join(',');
+            })()"
+        ),
+        format!("{expected_sum},true,true,-7,5.5,true,true,{expected_max},{expected_over}")
+    );
+
+    // Object literals, __proto__, holes, array destructuring & rest in JIT loops.
+    assert_eq!(
+        eval(
+            "var proto = { tag: 7 };
+             var p = [10, 20, 30, 40];
+             var s = 0;
+             for (var i = 0; i < 60; i++) {
+                 var [a, b, ...rest] = p;
+                 var o = { __proto__: proto, x: a + i, y: b };
+                 var h = [1, , 3];
+                 if ('x' in o && !('z' in o) && (o instanceof Object)) {
+                     s += o.x + o.y + o.tag + rest.length + h.length;
+                     delete o.y;
+                     if (!('y' in o)) s += 1;
+                 }
+             }
+             s"
+        ),
+        "4350"
+    );
+
+    // Closures created inside OSR loops & captured outer variables.
+    assert_eq!(
+        eval(
+            "(function() {
+                var fns = [];
+                for (var i = 0; i < 40; i++) {
+                    var k = i;
+                    fns.push(function(x) { return x + k; });
+                }
+                var sum = 0;
+                for (var j = 0; j < fns.length; j++) sum += fns[j](j);
+                return sum;
+            })()"
+        ),
+        "2340"
+    );
+}
+
+#[test]
+fn strict_resolve_and_immutable_typed_array_in_jit() {
+    // Strict mode ResolveGlobal + CheckResolved throws ReferenceError on undeclared write.
+    assert_eq!(
+        eval(
+            "'use strict';
+             var ok = 0;
+             for (var i = 0; i < 40; i++) {
+                 if (i === 30) {
+                     try { undeclared_jit_var = 1; } catch (e) { ok = e.name === 'ReferenceError' ? 1 : 0; }
+                 }
+             }
+             ok"
+        ),
+        "1"
+    );
+    // Immutable ArrayBuffer write inside JIT loop MUST throw TypeError (never bypass guard!).
+    assert_eq!(
+        eval(
+            "var ab = new ArrayBuffer(16).transferToImmutable();
+             var view = new Int32Array(ab);
+             var caught = 0;
+             for (var i = 0; i < 40; i++) {
+                 try { view[i & 3] = i; } catch (e) { if (e instanceof TypeError) caught++; }
+             }
+             caught + ':' + view[0]"
+        ),
+        "40:0"
+    );
+}

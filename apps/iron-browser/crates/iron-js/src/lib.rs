@@ -23,6 +23,7 @@ mod collections;
 pub mod compiler;
 mod date;
 mod intl;
+mod jit;
 mod json;
 pub mod lexer;
 pub mod math;

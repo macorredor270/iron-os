@@ -1181,7 +1181,7 @@ fn make(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         None => Value::str(""),
         Some(Value::Object(id)) if !wrapped => match engine.heap().get(*id) {
             Some(Object::Symbol { description, .. }) => {
-                Value::str(&format!("Symbol({description})"))
+                Value::str(&format!("Symbol({})", description.as_deref().unwrap_or("")))
             }
             _ => Value::str(&engine.text_of(&args[0])?),
         },

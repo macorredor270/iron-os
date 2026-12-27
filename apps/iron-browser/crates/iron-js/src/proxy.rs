@@ -79,7 +79,7 @@ impl Engine {
         let count = self.heap().len() as ObjId;
         let id = (0..count).find(|&id| is(id, self.heap()));
         let id = id.unwrap_or_else(|| {
-            let (key, description) = (key.into(), "".into());
+            let (key, description) = (key.into(), Some(String::new()));
             self.heap_mut().alloc(Object::Symbol { key, description })
         });
         self.heap_mut().symbols.insert(key.into(), id);
@@ -233,6 +233,11 @@ impl Engine {
                 Ok(None) => {}
                 Err(error) => return Err(error.into()),
             }
+            let mapped_idx =
+                crate::value::array_index(key).filter(|&i| self.heap().mapped_get(id, i).is_some());
+            if let Some(idx) = mapped_idx {
+                self.heap_mut().mapped_sync_slot(id, key, idx);
+            }
             let current = self.heap().attributes(id, key);
             let exists = current.is_some();
             let was_accessor = self.heap().is_accessor(id, key);
@@ -304,10 +309,22 @@ impl Engine {
             }
             if installed || (was_accessor && desc.value.is_none() && desc.writable.is_none()) {
                 self.heap_mut().set_attributes(id, key, attr);
+                if let Some(idx) = mapped_idx {
+                    self.heap_mut().mapped_unmap(id, idx);
+                }
                 return Ok(true);
             }
+            let has_array_storage = matches!(self.heap().get(id), Some(Object::Array(_)));
             if let Some(value) = desc.value {
+                if let Some(idx) = mapped_idx {
+                    self.heap_mut().mapped_set(id, idx, value.clone());
+                }
                 self.heap_mut().define(id, key, value, attr);
+                if let Some(idx) = mapped_idx
+                    && !attr.writable
+                {
+                    self.heap_mut().mapped_unmap(id, idx);
+                }
                 if key == "length" && !attr.writable && array {
                     self.heap_mut().fix_length(id);
                 }
@@ -321,10 +338,18 @@ impl Engine {
             } else if !exists || was_accessor {
                 self.heap_mut().define(id, key, Value::Undefined, attr);
             } else {
-                // An array element has no attributes until it is kept by name.
-                if !self.heap_mut().set_attributes(id, key, attr) && array && key != "length" {
+                // An array or `arguments` element has no attributes until it is kept by name.
+                if !self.heap_mut().set_attributes(id, key, attr)
+                    && has_array_storage
+                    && key != "length"
+                {
                     let value = self.heap().get_property(id, key);
                     self.heap_mut().define(id, key, value, attr);
+                }
+                if let Some(idx) = mapped_idx
+                    && !attr.writable
+                {
+                    self.heap_mut().mapped_unmap(id, idx);
                 }
                 if key == "length" && !attr.writable && array {
                     self.heap_mut().fix_length(id);
@@ -540,11 +565,18 @@ impl Engine {
             if self.prototype_of(id)? == proto {
                 return Ok(true);
             }
+            if id == crate::value::Proto::Object.id() {
+                return Ok(false);
+            }
             if !self.extensible(id)? {
                 return Ok(false);
             }
             let next = match proto {
-                Value::Object(next) => Some(next),
+                Value::Object(next)
+                    if !matches!(self.heap().get(next), Some(Object::Symbol { .. })) =>
+                {
+                    Some(next)
+                }
                 Value::Null => None,
                 _ => return Err(type_error("a prototype is an object or null")),
             };
@@ -631,7 +663,11 @@ impl Engine {
         let list = self.array(args);
         let call = alloc::vec![Value::Object(target), list, Value::Object(new_target)];
         match self.call_value(trap, handler, call)? {
-            object @ Value::Object(_) => Ok(object),
+            object @ Value::Object(id)
+                if !matches!(self.heap().get(id), Some(Object::Symbol { .. })) =>
+            {
+                Ok(object)
+            }
             _ => Err(broken("construct")),
         }
     }
@@ -929,6 +965,7 @@ fn lock(engine: &mut Engine, value: Value, freeze: bool) -> Res<Value> {
     }
     // shortcut: the elements of a sealed array can still be deleted.
     if freeze && matches!(engine.heap().get(id), Some(Object::Array(_))) {
+        engine.heap_mut().mapped_sync_and_unmap_all(id);
         engine.heap_mut().freeze_array(id);
     }
     Ok(value)

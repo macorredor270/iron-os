@@ -71,10 +71,18 @@ pub enum Op {
     /// current environment.
     MakeClosure(u32),
     This,
-    /// `[obj, key] -> [value]`
+    /// `[object, key] -> [value]`
     GetProp,
-    /// `[obj, key, value] -> [value]`
+    /// `[object, key, value] -> [value]`
     SetProp,
+    /// Converts top of stack via `ToObject` (for `with`).
+    ToObject,
+    /// `[key, object] -> [bool]`: `HasBinding` for a `with` object (checks `@@unscopables`).
+    WithHas,
+    /// `[object, key] -> [value]`: `GetBindingValue` for a `with` object (flag = strict).
+    WithGet(bool),
+    /// `[object, key, value] -> [value]`: `SetMutableBinding` for a `with` object (flag = strict).
+    WithSet(bool),
     /// Push a new empty array.
     NewArray,
     /// `[array, value] -> [array]`
@@ -127,8 +135,8 @@ pub enum Op {
     LoopExit,
     /// `[this, key] -> [value]`: read `super[key]` for the method being run.
     SuperGet,
-    /// `[this, key, value] -> [value]`: `super[key] = value`.
-    SuperSet,
+    /// `[this, key, value] -> [value]`: `super[key] = value` (flag = strict).
+    SuperSet(bool),
     /// Push the constructor `super(…)` calls.
     SuperCtor,
     /// `[constructor, arguments] -> [this]`: run `super(…)`.
@@ -144,6 +152,8 @@ pub enum Op {
     /// Take the private methods of the class on top off its prototype, to be
     /// given to each object instead.
     HidePrivate,
+    /// Allocate a fresh per-class-evaluation private key string `"@@#<id>:<name>"`.
+    NewPrivate(u32),
     /// Push the strings of a tagged template and jump over their creation, if
     /// this one ran before.
     TagCached(i32),
@@ -338,6 +348,8 @@ pub struct FunctionProto {
     pub rest: Option<u16>,
     /// The slot that holds the function itself, for its own name.
     pub itself: Option<u16>,
+    /// Mapped parameter slots for sloppy `arguments` (`None` = shadowed duplicate).
+    pub mapped_params: Vec<Option<u16>>,
     /// Set while the body is not compiled: `chunk` then only says which names
     /// around it the body may reach.
     pub lazy: Option<Rc<Lazy>>,
@@ -387,6 +399,8 @@ pub struct Chunk {
     pub registers: Vec<u16>,
     /// Where each constant, as a property name, was last found.
     pub(crate) hits: Vec<Site>,
+    /// Native x86-64 baseline JIT cache and hotness counter.
+    pub(crate) jit: crate::jit::JitSlot,
     /// Where each string constant is.
     strings: BTreeMap<String, u32>,
     /// Where each number constant is, by its bits: `-0` is not `0`.
@@ -409,7 +423,7 @@ impl Chunk {
     /// Turns the locals of a function that only its own code reads into
     /// registers. The first three slots stay where they are, and so does whatever a nested
     /// function, a loop environment or an iterator instruction names.
-    pub fn allocate_registers(&mut self) {
+    pub fn allocate_registers(&mut self, mapped_params: &[Option<u16>]) {
         let mut captured = vec![false; self.n_locals as usize];
         let mut keep = |slot: u16| {
             if let Some(flag) = captured.get_mut(slot as usize) {
@@ -418,6 +432,9 @@ impl Chunk {
         };
         // `this` and `new.target`, which `super` reads from the environment.
         (0..3).for_each(&mut keep);
+        for slot in mapped_params.iter().flatten() {
+            keep(*slot);
+        }
         for spec in &self.loop_envs {
             (spec.start..spec.end).for_each(&mut keep);
             for (new, old) in &spec.copy {
@@ -432,7 +449,8 @@ impl Chunk {
                 | Op::IterClose(_, slot)
                 | Op::IterNext(slot, _)
                 | Op::IterAbort(slot)
-                | Op::ForInNext(slot, _) => keep(slot),
+                | Op::ForInNext(slot, _)
+                | Op::ToKeyFor(slot) => keep(slot),
                 _ => {}
             }
         }

@@ -758,7 +758,7 @@ pub enum Object {
     /// `Symbol.for`.
     Symbol {
         key: String,
-        description: String,
+        description: Option<String>,
     },
     /// `new Proxy(target, handler)`; a revoked one has no handler.
     Proxy {
@@ -875,7 +875,11 @@ fn native_length(name: &str) -> usize {
         | "f16round"
         | "resize"
         | "rawJSON"
-        | "isRawJSON" => 1,
+        | "isRawJSON"
+        | "sumPrecise"
+        | "[Symbol.toPrimitive]"
+        | "[Symbol.hasInstance]"
+        | "set __proto__" => 1,
         "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt" | "ceil"
         | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "log" | "log10"
         | "log1p" | "log2" | "round" | "sign" | "sin" | "sinh" | "sqrt" | "tan" | "tanh"
@@ -1003,6 +1007,8 @@ pub struct Heap {
     pub(crate) objects: Vec<Option<Object>>,
     /// Named properties of arrays, dates and the like, which seldom have any.
     extras: BTreeMap<ObjId, PlainObject>,
+    /// Sloppy mapped `arguments` objects: maps element index -> parameter slot in `ScopeEnv`.
+    mapped_args: BTreeMap<ObjId, (Rc<ScopeEnv>, Vec<Option<u16>>)>,
     /// What the host put behind an object, such as which node it stands for.
     /// Apart from the properties: page code cannot reach or forge it.
     pub(crate) handles: BTreeMap<ObjId, u64>,
@@ -1037,6 +1043,7 @@ impl Heap {
             buffer_bytes: 0,
             objects: Vec::new(),
             extras: BTreeMap::new(),
+            mapped_args: BTreeMap::new(),
             handles: BTreeMap::new(),
             internals: BTreeMap::new(),
             intrinsics: Vec::new(),
@@ -1050,10 +1057,21 @@ impl Heap {
                 .collect(),
         };
         for id in 0..=ALL {
-            heap.alloc(Object::Plain(PlainObject {
-                prototype: (id != Proto::Object.id()).then_some(Proto::Object.id()),
-                ..PlainObject::default()
-            }));
+            if id == Proto::Function.id() {
+                heap.alloc(Object::Native {
+                    name: String::new(),
+                    function: |_, _, _| Ok(Value::Undefined),
+                    props: PlainObject {
+                        prototype: Some(Proto::Object.id()),
+                        ..PlainObject::default()
+                    },
+                });
+            } else {
+                heap.alloc(Object::Plain(PlainObject {
+                    prototype: (id != Proto::Object.id()).then_some(Proto::Object.id()),
+                    ..PlainObject::default()
+                }));
+            }
         }
         heap
     }
@@ -1206,6 +1224,9 @@ impl Heap {
                     }
                     work.extend(fields.prototype);
                 }
+                if let Some((env, _)) = self.mapped_args.get(&id) {
+                    envs.push(env.clone());
+                }
                 match &self.objects[index] {
                     Some(Object::Array(elements)) => {
                         elements.iter().for_each(|value| push(&mut work, value));
@@ -1316,6 +1337,7 @@ impl Heap {
             }
         }
         self.extras.retain(|id, _| marks[*id as usize]);
+        self.mapped_args.retain(|id, _| marks[*id as usize]);
         self.internals.retain(|id, _| marks[*id as usize]);
         self.root.prune();
         collected
@@ -1746,6 +1768,25 @@ impl Heap {
         hit.stamp == stamp && self.write_slot(id, &hit, value)
     }
 
+    /// Whether a cached global slot can be safely promoted for writable JIT access.
+    #[inline]
+    pub(crate) fn global_slot_writable(&self, id: ObjId, site: &Cell<Hit>, stamp: u32) -> bool {
+        let hit = site.get();
+        if hit.stamp != stamp || hit.depth != 0 {
+            return false;
+        }
+        let Some(fields) = self.plain(id) else {
+            return false;
+        };
+        let Some(shape) = &fields.props.shape else {
+            return false;
+        };
+        let slot = hit.slot as usize;
+        shape.id == hit.shape
+            && shape.keys.get(slot).is_some_and(|k| k.1.writable)
+            && !matches!(fields.props.values.get(slot), Some(Value::Tdz) | None)
+    }
+
     /// Remembers an own property of the global object, for a name that no
     /// `let` or `const` hides.
     pub(crate) fn learn_global(&self, id: ObjId, key: &str, site: &Cell<Hit>, stamp: u32) {
@@ -1829,6 +1870,9 @@ impl Heap {
         let plain = attr.writable && !matches!(slot, Value::Tdz);
         if plain {
             *slot = value.clone();
+            if let Some(index) = array_index(key) {
+                self.mapped_set(id, index, value.clone());
+            }
         }
         plain
     }
@@ -1933,9 +1977,10 @@ impl Heap {
                 "name" => (Value::str(name), NAME),
                 _ => return None,
             },
-            Object::Symbol { description, .. } if key == "description" => {
-                (Value::str(description), FIXED)
-            }
+            Object::Symbol { description, .. } if key == "description" => (
+                description.as_deref().map_or(Value::Undefined, Value::str),
+                FIXED,
+            ),
             Object::RegExp {
                 last_index, fixed, ..
             } => match key {
@@ -1956,6 +2001,11 @@ impl Heap {
     }
 
     pub(crate) fn own(&self, id: ObjId, key: &str) -> Option<Slot> {
+        if let Some(index) = array_index(key)
+            && let Some(val) = self.mapped_get(id, index)
+        {
+            return Some(Slot::Data(val));
+        }
         if let Some(fields) = self.fields(id)
             && let Some((_, value, _)) = fields.props.get(key)
         {
@@ -1977,6 +2027,7 @@ impl Heap {
             } else {
                 Proto::GeneratorFunction.id()
             }),
+            Object::Native { .. } if id == Proto::Function.id() => None,
             Object::Function { .. } | Object::Native { .. } => Some(Proto::Function.id()),
             Object::Date { .. } => Some(Proto::Date.id()),
             Object::RegExp { .. } => Some(Proto::RegExp.id()),
@@ -2215,7 +2266,10 @@ impl Heap {
         }
         match self.get_mut(id) {
             Some(Object::Array(elements)) => match array_index(key) {
-                Some(index) if index < elements.len() => elements[index] = value.clone(),
+                Some(index) if index < elements.len() => {
+                    elements[index] = value.clone();
+                    self.mapped_set(id, index, value.clone());
+                }
                 Some(index) if index < MAX_ARRAY => {
                     elements.resize(index, Value::Tdz);
                     elements.push(value.clone());
@@ -2294,7 +2348,10 @@ impl Heap {
             match fields.props.get_mut(key) {
                 Some((slot, attr)) => {
                     if attr.writable && !matches!(slot, Value::Tdz) {
-                        *slot = value;
+                        *slot = value.clone();
+                        if let Some(index) = array_index(key) {
+                            self.mapped_set(id, index, value);
+                        }
                     }
                 }
                 None if fixed => {}
@@ -2311,6 +2368,81 @@ impl Heap {
         let iterate = self.get_property(Proto::Array.id(), "values");
         self.set_hidden_property(id, "@@iterator", iterate);
         id
+    }
+
+    pub(crate) fn set_arguments_map(
+        &mut self,
+        id: ObjId,
+        env: Rc<ScopeEnv>,
+        slots: Vec<Option<u16>>,
+    ) {
+        if slots.iter().any(Option::is_some) {
+            self.mapped_args.insert(id, (env, slots));
+        }
+    }
+
+    pub(crate) fn mapped_get(&self, id: ObjId, index: usize) -> Option<Value> {
+        let (env, slots) = self.mapped_args.get(&id)?;
+        let slot = (*slots.get(index)?)?;
+        Some(env.get(slot))
+    }
+
+    pub(crate) fn mapped_set(&self, id: ObjId, index: usize, value: Value) -> bool {
+        let Some((env, slots)) = self.mapped_args.get(&id) else {
+            return false;
+        };
+        let Some(Some(slot)) = slots.get(index) else {
+            return false;
+        };
+        env.set(*slot, value);
+        true
+    }
+
+    pub(crate) fn mapped_unmap(&mut self, id: ObjId, index: usize) {
+        if let Some((_, slots)) = self.mapped_args.get_mut(&id)
+            && let Some(slot) = slots.get_mut(index)
+        {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn mapped_sync_and_unmap_all(&mut self, id: ObjId) {
+        let Some((env, slots)) = self.mapped_args.remove(&id) else {
+            return;
+        };
+        for (index, slot) in slots.into_iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            let val = env.get(slot);
+            let key = index.to_string();
+            if let Some(fields) = self.extras.get_mut(&id)
+                && let Some((stored, _)) = fields.props.get_mut(&key)
+                && !matches!(stored, Value::Tdz)
+            {
+                *stored = val;
+            } else if let Some(Object::Array(elements)) = self.get_mut(id)
+                && let Some(elem) = elements.get_mut(index)
+                && !matches!(elem, Value::Tdz)
+            {
+                *elem = val;
+            }
+        }
+    }
+
+    pub(crate) fn mapped_sync_slot(&mut self, id: ObjId, key: &str, index: usize) {
+        let Some(val) = self.mapped_get(id, index) else {
+            return;
+        };
+        if let Some(fields) = self.extras.get_mut(&id)
+            && let Some((stored, _)) = fields.props.get_mut(key)
+            && !matches!(stored, Value::Tdz)
+        {
+            *stored = val;
+        } else if let Some(Object::Array(elements)) = self.get_mut(id)
+            && let Some(elem) = elements.get_mut(index)
+            && !matches!(elem, Value::Tdz)
+        {
+            *elem = val;
+        }
     }
 
     pub(crate) fn is_arguments(&self, id: ObjId) -> bool {
@@ -2414,6 +2546,7 @@ impl Heap {
             if let Some(fields) = self.extras.get_mut(&id) {
                 fields.remove(key);
             }
+            self.mapped_unmap(id, index);
         } else {
             let function = matches!(
                 self.get(id),
@@ -2625,7 +2758,7 @@ impl Value {
             Value::Str(value) => value.to_string(),
             Value::Object(id) => match heap.get(*id) {
                 Some(Object::Symbol { description, .. }) => {
-                    alloc::format!("Symbol({description})")
+                    alloc::format!("Symbol({})", description.as_deref().unwrap_or(""))
                 }
                 Some(Object::RegExp { regex, .. }) => {
                     crate::regex::describe(regex.source(), regex.flags())

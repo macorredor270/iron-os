@@ -63,7 +63,11 @@ fn resize<T>(
 }
 
 /// The longest array-like there is: 2^53 - 1.
-const LONGEST: usize = 9_007_199_254_740_991;
+const LONGEST: usize = if usize::BITS > 32 {
+    9_007_199_254_740_991_u64 as usize
+} else {
+    usize::MAX
+};
 
 /// [`long_length`] for those that build something of that size.
 pub(crate) fn length_of(engine: &mut Engine, this: &Value) -> Result<usize, JsError> {
@@ -1052,6 +1056,9 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     // Set by the typed array method this is running for.
     let every = engine.typed_this.is_some();
     let length = long_length(engine, &this)?;
+    if length == 0 {
+        return Ok(Value::Number(-1.0));
+    }
     let start = position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
     let mut bare = None;
@@ -1069,6 +1076,9 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     // Set by the typed array method this is running for.
     let every = engine.typed_this.is_some();
     let length = long_length(engine, &this)?;
+    if length == 0 {
+        return Ok(Value::Number(-1.0));
+    }
     let last = match args.len() {
         0 | 1 => length as f64 - 1.0,
         _ => integer(engine, args, 1, 0.0)?,
@@ -1093,6 +1103,9 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let length = long_length(engine, &this)?;
+    if length == 0 {
+        return Ok(Value::Bool(false));
+    }
     let start = position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
     for index in start..length {
@@ -1104,8 +1117,8 @@ fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn at(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let index = integer(engine, args, 0, 0.0)?;
     let length = long_length(engine, &this)? as f64;
+    let index = integer(engine, args, 0, 0.0)?;
     let index = if index < 0.0 { index + length } else { index };
     if (0.0..length).contains(&index) {
         item(engine, &this, index as usize)

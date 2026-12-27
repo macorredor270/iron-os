@@ -159,6 +159,7 @@ pub struct Typed {
     pub fixed: Option<usize>,
     pub buffer: ObjId,
     pub proto: ObjId,
+    pub immutable: bool,
 }
 
 impl Typed {
@@ -191,6 +192,9 @@ impl Typed {
         heap: &crate::value::Heap,
     ) -> Result<(), JsError> {
         let raw = self.kind.encode(value, heap)?;
+        if self.immutable {
+            return Err(type_error("ArrayBuffer is immutable"));
+        }
         let size = self.kind.size();
         if index < self.len {
             let start = self.offset + index * size;
@@ -346,6 +350,7 @@ fn alloc_view(
         .find(|k| k.0 == kind)
         .map_or("DataView", |k| k.1);
     let proto = prototype(engine, name)?;
+    let immutable = is_immutable(engine, buffer);
     let id = engine
         .heap_mut()
         .alloc(Object::Typed(alloc::boxed::Box::new(Typed {
@@ -356,6 +361,7 @@ fn alloc_view(
             fixed: Some(len),
             buffer,
             proto,
+            immutable,
         })));
     Ok(Value::Object(id))
 }
@@ -498,6 +504,10 @@ pub(crate) fn is_shared(e: &Engine, buffer: ObjId) -> bool {
     e.heap().get_property(buffer, "$shared") != Value::Undefined
 }
 
+pub(crate) fn is_immutable(e: &Engine, buffer: ObjId) -> bool {
+    e.heap().get_property(buffer, "$immutable") != Value::Undefined
+}
+
 fn detached(e: &Engine, buffer: ObjId) -> bool {
     e.heap().get_property(buffer, "$detached") != Value::Undefined
 }
@@ -539,6 +549,9 @@ pub(crate) fn refit(e: &mut Engine, buffer: ObjId) {
 
 pub(crate) fn resize(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let (id, data) = buffer_of(e, &this)?;
+    if is_immutable(e, id) {
+        return Err(type_error("cannot resize an immutable ArrayBuffer"));
+    }
     let max = max_of(e, id).ok_or_else(|| type_error("the ArrayBuffer is not resizable"))?;
     let len = index_of(e, &argument(args, 0))?;
     attached(e, id)?;
@@ -571,6 +584,9 @@ pub(crate) fn transfer<const FIXED: bool>(
         value => index_of(e, &value)?,
     };
     attached(e, id)?;
+    if is_immutable(e, id) {
+        return Err(type_error("cannot transfer an immutable ArrayBuffer"));
+    }
     let max = max_of(e, id).filter(|_| !FIXED);
     if max.is_some_and(|max| len > max) {
         return Err(range_error("larger than maxByteLength"));
@@ -590,6 +606,51 @@ pub(crate) fn transfer<const FIXED: bool>(
         .set_hidden_property(id, "$detached", Value::Bool(true));
     refit(e, id);
     Ok(Value::Object(made))
+}
+
+pub(crate) fn transfer_immutable(
+    e: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (id, data) = buffer_of(e, &this)?;
+    let len = match argument(args, 0) {
+        Value::Undefined => data.borrow().len(),
+        value => index_of(e, &value)?,
+    };
+    attached(e, id)?;
+    if is_immutable(e, id) {
+        return Err(type_error("cannot transfer an immutable ArrayBuffer"));
+    }
+    if e.heap().get_property(id, "$wasm") != Value::Undefined {
+        return Err(type_error("cannot transfer a WebAssembly memory"));
+    }
+    let mut bytes = zeros(len)?;
+    let kept = len.min(data.borrow().len());
+    bytes[..kept].copy_from_slice(&data.borrow()[..kept]);
+    let (made, _) = new_buffer(e, bytes)?;
+    e.heap_mut()
+        .set_hidden_property(made, "$immutable", Value::Bool(true));
+    *data.borrow_mut() = Vec::new();
+    e.heap_mut()
+        .set_hidden_property(id, "$detached", Value::Bool(true));
+    refit(e, id);
+    Ok(Value::Object(made))
+}
+
+pub(crate) fn byte_length(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let (id, data) = buffer_of(e, &this)?;
+    let len = if detached(e, id) {
+        0
+    } else {
+        data.borrow().len()
+    };
+    Ok(Value::Number(len as f64))
+}
+
+pub(crate) fn immutable(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let (id, _) = buffer_of(e, &this)?;
+    Ok(Value::Bool(is_immutable(e, id)))
 }
 
 pub(crate) fn is_detached(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
@@ -614,16 +675,66 @@ pub(crate) fn is_view(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value,
 }
 
 pub(crate) fn buffer_slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let Value::Object(id) = this else {
-        return Err(type_error("not an ArrayBuffer"));
+    let (id, data) = buffer_of(e, &this)?;
+    attached(e, id)?;
+    let len = data.borrow().len();
+    let start = bound(e, &argument(args, 0), len, 0)?;
+    let end = bound(e, &argument(args, 1), len, len)?;
+    let new_len = end.saturating_sub(start);
+
+    // SpeciesConstructor(this, %ArrayBuffer%)
+    let constructor = e.read(&this, "constructor")?;
+    let chosen = match constructor {
+        Value::Undefined => None,
+        _ if e.is_object(&constructor) => match e.read(&constructor, "@@species")? {
+            Value::Undefined | Value::Null => None,
+            species => Some(species),
+        },
+        _ => return Err(type_error("constructor is not an object")),
     };
-    let Some(Object::Buffer { data, .. }) = e.heap().get(id) else {
-        return Err(type_error("not an ArrayBuffer"));
-    };
-    let data = data.clone();
-    if is_shared(e, id) {
-        return Err(type_error("not an ArrayBuffer"));
+    let built_in = e.global_value("ArrayBuffer");
+    if let Some(species) = chosen.filter(|s| s != &built_in) {
+        let made = match e.construct(species, alloc::vec![Value::Number(new_len as f64)]) {
+            Ok(v) => v,
+            Err(unwind) => return Err(e.js_error(unwind)),
+        };
+        let (new_id, new_data) = buffer_of(e, &made)?;
+        if is_immutable(e, new_id) {
+            return Err(type_error("species returned an immutable ArrayBuffer"));
+        }
+        attached(e, new_id)?;
+        if new_id == id {
+            return Err(type_error("species returned the same ArrayBuffer"));
+        }
+        if new_data.borrow().len() < new_len {
+            return Err(type_error("species returned a smaller ArrayBuffer"));
+        }
+        attached(e, id)?;
+        let actual_end = (start + new_len).min(data.borrow().len());
+        let count = actual_end.saturating_sub(start);
+        if count > 0 {
+            let src = data.borrow()[start..start + count].to_vec();
+            new_data.borrow_mut()[..count].copy_from_slice(&src);
+        }
+        return Ok(made);
     }
+
+    attached(e, id)?;
+    let actual_end = (start + new_len).min(data.borrow().len());
+    let mut copy = zeros(new_len)?;
+    let count = actual_end.saturating_sub(start);
+    if count > 0 {
+        copy[..count].copy_from_slice(&data.borrow()[start..start + count]);
+    }
+    new_buffer(e, copy).map(|(id, _)| Value::Object(id))
+}
+
+pub(crate) fn slice_immutable(
+    e: &mut Engine,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let (id, data) = buffer_of(e, &this)?;
     attached(e, id)?;
     let len = data.borrow().len();
     let start = bound(e, &argument(args, 0), len, 0)?;
@@ -631,7 +742,10 @@ pub(crate) fn buffer_slice(e: &mut Engine, this: Value, args: &[Value]) -> Resul
     attached(e, id)?;
     let end = end.min(data.borrow().len());
     let copy = data.borrow()[start.min(end)..end].to_vec();
-    new_buffer(e, copy).map(|(id, _)| Value::Object(id))
+    let (made, _) = new_buffer(e, copy)?;
+    e.heap_mut()
+        .set_hidden_property(made, "$immutable", Value::Bool(true));
+    Ok(Value::Object(made))
 }
 
 pub(crate) fn data_view(e: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
@@ -685,7 +799,14 @@ fn view_get(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<V
 }
 
 fn view_set(e: &mut Engine, this: Value, args: &[Value], kind: Kind) -> Result<Value, JsError> {
-    let (view, at) = view_at(e, &this, &argument(args, 0))?;
+    let view = typed(e, &this)?;
+    if view.kind != Kind::View {
+        return Err(type_error("not a DataView"));
+    }
+    if view.immutable {
+        return Err(type_error("ArrayBuffer is immutable"));
+    }
+    let at = index_of(e, &argument(args, 0))?;
     let value = element(e, kind, &argument(args, 1))?;
     let range = view_range(e, &this, at, kind.size())?;
     let mut raw = kind.encode(&value, e.heap())?;
@@ -761,7 +882,11 @@ fn set(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
 }
 
 fn copy_within(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    let len = attached_view(e, &this)?.len;
+    let view = attached_view(e, &this)?;
+    if view.immutable {
+        return Err(type_error("ArrayBuffer is immutable"));
+    }
+    let len = view.len;
     let target = bound(e, &argument(args, 0), len, 0)?;
     let start = bound(e, &argument(args, 1), len, 0)?;
     let end = bound(e, &argument(args, 2), len, len)?;
@@ -871,6 +996,9 @@ fn slice(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> 
 
 fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
+    if view.immutable {
+        return Err(type_error("ArrayBuffer is immutable"));
+    }
     let start = bound(e, &argument(args, 1), view.len, 0)?;
     let end = bound(e, &argument(args, 2), view.len, view.len)?;
     let value = argument(args, 0);
@@ -884,6 +1012,9 @@ fn fill(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
 
 fn reverse(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
+    if view.immutable {
+        return Err(type_error("ArrayBuffer is immutable"));
+    }
     for (index, value) in view.values().iter().rev().enumerate() {
         view.set(index, value, e.heap())?;
     }
@@ -892,6 +1023,9 @@ fn reverse(e: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
 
 fn sort(e: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
     let view = attached_view(e, &this)?;
+    if view.immutable {
+        return Err(type_error("ArrayBuffer is immutable"));
+    }
     let mut values = view.values();
     let compare = argument(args, 0);
     if compare != Value::Undefined && !crate::stdlib::is_callable(e, &compare) {
@@ -1021,6 +1155,21 @@ pub(crate) fn define_element(
 
 /// `[[HasProperty]]` for a key that reads as a number: the prototypes are not
 /// asked. `None` for every other key and object.
+/// `[[Get]]` for a canonical numeric index on a typed array; `None` for ordinary lookup.
+pub(crate) fn get_element(e: &Engine, id: ObjId, key: &str) -> Result<Option<Value>, JsError> {
+    let Some(Object::Typed(view)) = e.heap().get(id) else {
+        return Ok(None);
+    };
+    if view.kind == Kind::View || !canonical(e, key)? {
+        return Ok(None);
+    }
+    let value = attached_view(e, &Value::Object(id))
+        .ok()
+        .and_then(|view| crate::value::array_index(key).and_then(|i| view.get(i)))
+        .unwrap_or(Value::Undefined);
+    Ok(Some(value))
+}
+
 pub(crate) fn has_element(e: &Engine, id: ObjId, key: &str) -> Result<Option<bool>, JsError> {
     let Some(Object::Typed(view)) = e.heap().get(id) else {
         return Ok(None);
