@@ -1543,7 +1543,12 @@ fn file_mmap_does_not_adopt_a_range_another_thread_took() {
     let fd = call(&mut p, &mut user, Sys::Openat, [CWD, path, 0, 0, 0, 0]);
     let taken = p.mmap_top - 4096;
     user.raced = Some(taken);
-    let address = call(&mut p, &mut user, Sys::Mmap, [0, 4096, 1, 0x02, fd as u64, 0]);
+    let address = call(
+        &mut p,
+        &mut user,
+        Sys::Mmap,
+        [0, 4096, 1, 0x02, fd as u64, 0],
+    );
     assert!(address > 0 && address as u64 != taken);
     assert_eq!(user.pages[&taken], [7; 4096]);
 }

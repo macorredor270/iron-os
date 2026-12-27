@@ -214,9 +214,10 @@ impl ProcTable {
     /// after `exit_group` from another thread recorded the group's status (the
     /// parent may even have reaped it already). It must die.
     fn outlived_exit(&self, pid: u32) -> bool {
-        !self.entries.iter().any(|entry| {
-            entry.pid == pid && !matches!(entry.state, ProcState::Zombie { .. })
-        })
+        !self
+            .entries
+            .iter()
+            .any(|entry| entry.pid == pid && !matches!(entry.state, ProcState::Zombie { .. }))
     }
 
     /// Queues SIGKILL to every live thread of `tgid`, as `exit_group` and a
