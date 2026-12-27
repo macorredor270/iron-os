@@ -475,3 +475,29 @@ fn a_strict_callee_throws() {
         "TypeError,true,true,true,0,0,false"
     );
 }
+
+#[test]
+fn instanceof_asks_has_instance() {
+    assert_eq!(
+        text(
+            "const even = { [Symbol.hasInstance]: (n) => n % 2 === 0 }; class A {} \
+             const B = A.bind().bind(); \
+             [2 instanceof even, new A() instanceof B, A[Symbol.hasInstance](new A()), \
+              ({}) instanceof A, Function.prototype[Symbol.hasInstance].call({}, {})].join()"
+        ),
+        "true,true,true,false,false"
+    );
+}
+
+#[test]
+fn concat_keeps_holes_and_filter_reads_live() {
+    assert_eq!(
+        text(
+            "const c = [0].concat({ length: 2, 1: 'b', [Symbol.isConcatSpreadable]: true }); \
+             const t = new Uint8Array([1, 2]); \
+             const f = t.filter((x, i) => { t[1] = 9; return true }); \
+             [c.length, 1 in c, c[2], Array.prototype.concat.call(true)[0] instanceof Boolean, f].join('|')"
+        ),
+        "3|false|b|true|1,9"
+    );
+}

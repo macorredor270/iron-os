@@ -798,13 +798,34 @@ fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
 }
 
 fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    let this = boxed(engine, &this)?;
     let species = species(engine, &this)?;
     let mut values = Vec::new();
     for value in core::iter::once(&this).chain(args) {
-        if spreads(engine, value)? {
-            values.extend(raw_list(engine, value)?);
-        } else {
+        if !spreads(engine, value)? {
             values.push(value.clone());
+        } else if let Value::Object(id) = value
+            && let Some(Object::Array(items)) = engine.heap().get(*id)
+            && !engine.heap().has_extras(*id)
+            && engine.heap().bare_prototypes(*id)
+        {
+            values.extend_from_slice(items);
+        } else {
+            let length = long_length(engine, value)?;
+            if length > LONGEST - values.len() {
+                return fail("TypeError: the array would be too long");
+            }
+            // One by one: a getter may throw long before the end.
+            for index in 0..length {
+                if values.len() >= MAX_LENGTH {
+                    return fail("RangeError: Invalid array length");
+                }
+                values.push(if exists(engine, value, index)? {
+                    engine.read(value, &format!("{index}"))?
+                } else {
+                    Value::Tdz
+                });
+            }
         }
     }
     built(engine, species, 0, values, true)
