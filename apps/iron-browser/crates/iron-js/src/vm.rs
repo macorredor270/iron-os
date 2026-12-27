@@ -5196,7 +5196,7 @@ impl Engine {
         Err(type_error("cannot convert object to primitive value"))
     }
 
-    fn is_symbol(&self, value: &Value) -> bool {
+    pub(crate) fn is_symbol(&self, value: &Value) -> bool {
         matches!(value, Value::Object(id)
             if matches!(self.heap.get(*id), Some(Object::Symbol { .. })))
     }

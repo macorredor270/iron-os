@@ -993,17 +993,20 @@ fn is_locked(engine: &mut Engine, value: &Value, frozen: bool) -> Res<bool> {
 
 /// Defines on `id` the descriptors found in `source`.
 fn define_each(engine: &mut Engine, id: ObjId, source: &Value) -> Res<()> {
-    let &Value::Object(from) = source else {
-        return Err(type_error("expected an object with descriptors"));
-    };
+    let from = crate::object::to_object(engine, source)?;
+    let source = &Value::Object(from);
     for key in engine.all_keys(from)? {
         let listed = engine.own_descriptor(from, &key)?;
         if listed.is_none_or(|desc| desc.enumerable != Some(true)) {
             continue;
         }
-        let Value::Object(attributes) = engine.get_property(source, &key)? else {
+        let found = engine.get_property(source, &key)?;
+        let Value::Object(attributes) = found else {
             return Err(type_error("a property descriptor is an object"));
         };
+        if engine.is_symbol(&found) {
+            return Err(type_error("a property descriptor is an object"));
+        }
         if !engine.define(id, &key, attributes)? {
             return Err(type_error(&alloc::format!("cannot redefine `{key}`")));
         }
