@@ -62,6 +62,11 @@ cp "$OUT/provision-libs" "$OUT/iso/boot/provision-libs"
 
 # Every shared library Node links against, by base name.
 libs="$(ldd "$node_bin" | awk '/=>/ { print $3 } /^\// { print $1 }' | sort -u)"
+# Native npm addons also link the glibc stubs that Node itself no longer needs.
+for name in libdl.so.2 libpthread.so.0 librt.so.1; do
+    libs="$libs $(gcc -print-file-name="$name")"
+done
+libs="$(printf '%s\n' $libs | awk -F/ '!seen[$NF]++')"
 for lib in $libs; do
     [ -f "$lib" ] || continue
     cp "$lib" "$OUT/iso/boot/$(basename "$lib")"
