@@ -66,3 +66,31 @@ opt-level = 3
 # Every pixel of a WebGL frame goes through this crate.
 [profile.release.package.iron-gl]
 opt-level = 3
+
+# Hot rendering, layout, styling, text, image and desktop compositor paths.
+[profile.release.package.iron-paint]
+opt-level = 3
+
+[profile.release.package.iron-layout]
+opt-level = 3
+
+[profile.release.package.iron-css]
+opt-level = 3
+
+[profile.release.package.iron-font]
+opt-level = 3
+
+[profile.release.package.iron-image]
+opt-level = 3
+
+[profile.release.package.iron-html]
+opt-level = 3
+
+[profile.release.package.iron-dom]
+opt-level = 3
+
+[profile.release.package.iron-desktop]
+opt-level = 3
+
+[profile.release.package.iron-browser-core]
+opt-level = 3

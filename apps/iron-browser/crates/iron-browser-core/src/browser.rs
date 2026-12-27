@@ -2686,7 +2686,8 @@ impl Browser {
         loader: &mut dyn Loader,
     ) -> bool {
         if let Some(error) = errors.first() {
-            self.message = error.chars().take(120).collect();
+            let line: String = error.chars().take(120).collect();
+            self.message = format!("script: {line}");
         }
         if let Some(pushed) = &asked.pushed {
             self.push_url(pushed);

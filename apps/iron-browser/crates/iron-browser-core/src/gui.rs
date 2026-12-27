@@ -1475,8 +1475,11 @@ impl Gui {
         if let Some(link) = link.filter(|l| !l.href.starts_with(crate::forms::SCHEME)) {
             return link.href.clone();
         }
-        // The padlock already says that the connection is safe.
-        if self.browser.message == self.browser.security {
+        // The padlock already says that the connection is safe; uncaught page
+        // script errors stay in the script report instead of covering the page.
+        if self.browser.message == self.browser.security
+            || self.browser.message.starts_with("script: ")
+        {
             return String::new();
         }
         self.browser.message.clone()
