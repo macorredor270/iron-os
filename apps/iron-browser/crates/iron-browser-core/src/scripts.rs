@@ -129,8 +129,17 @@ fn call(engine: &mut Engine, name: &str, args: Vec<Value>, errors: &mut Vec<Stri
     let result = engine.call_function(function, Value::Undefined, args);
     // A task ends with its microtasks, also one that failed.
     let after = engine.run_microtasks();
+    ended(
+        engine,
+        result.and_then(|value| after.map(|()| value)),
+        errors,
+    )
+}
+
+/// What a task gave back, its failures noted.
+fn ended(engine: &mut Engine, result: Result<Value, JsError>, errors: &mut Vec<String>) -> Value {
     report_rejections(engine, errors);
-    match result.and_then(|value| after.map(|()| value)) {
+    match result {
         Ok(value) => value,
         Err(error) => {
             errors.push(describe(engine, &error));
@@ -1001,7 +1010,10 @@ fn run_timers(
             Value::Bool(first),
             Value::Bool(late()),
         ];
-        let Value::Object(result) = call(engine, "$iron_timers", args, errors) else {
+        // The page's timers allocate the most: this task collects as it goes.
+        let timers = engine.global_value("$iron_timers");
+        let called = engine.call_task(timers, args);
+        let Value::Object(result) = ended(engine, called, errors) else {
             // Look again soon: the wait is unknown after a failure.
             return (ran, Some(4));
         };

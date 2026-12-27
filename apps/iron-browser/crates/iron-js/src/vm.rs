@@ -653,6 +653,19 @@ impl Engine {
             .map_err(|unwind| self.js_error(unwind))
     }
 
+    /// A whole task of the host's: the call and then its microtasks, collecting
+    /// as it goes. The caller must hold no object the engine cannot reach.
+    pub fn call_task(&mut self, callee: Value, args: Vec<Value>) -> Result<Value, JsError> {
+        self.safe = self.depth == 0 && self.plain_closure(&callee);
+        let called = self.call_function(callee, Value::Undefined, args);
+        self.safe = false;
+        let held = self.job.len();
+        self.job.extend(called.as_ref().ok().cloned());
+        let after = self.run_microtasks();
+        self.job.truncate(held);
+        called.and_then(|value| after.map(|()| value))
+    }
+
     pub(crate) fn js_error(&self, unwind: Unwind) -> JsError {
         match unwind {
             Unwind::Throw(value) => JsError {

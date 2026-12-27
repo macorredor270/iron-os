@@ -927,7 +927,10 @@ impl Gui {
                 self.set_zoom(zoom);
             }
             Shortcut::Bookmark => {
-                let (url, title) = (self.browser.url.clone(), crate::text::document_title(self.browser.dom()));
+                let (url, title) = (
+                    self.browser.url.clone(),
+                    crate::text::document_title(self.browser.dom()),
+                );
                 let mut places = self.browser.places.borrow_mut();
                 places.toggle_mark(&url, &title);
                 loader.store(&crate::settings::save(&places));

@@ -1000,3 +1000,30 @@ fn a_symbol_held_only_as_a_key_survives_a_collection() {
         .map(|value| value.to_js_string(engine.heap()));
     assert_eq!(value.as_deref(), Ok("kept"));
 }
+
+#[test]
+fn a_task_of_the_host_keeps_what_it_returns() {
+    let mut engine = Engine::new(Limits::default());
+    engine
+        .eval(
+            "function churn() { for (var i = 0; i < 300; i++) ({}) }
+             function task() {
+                 var kept = [];
+                 for (var i = 0; i < 300; i++) kept.push({});
+                 Promise.resolve().then(churn);
+                 return { n: kept.length };
+             }",
+        )
+        .unwrap();
+    let task = engine.global_value("task");
+    let Ok(Value::Object(result)) = engine.call_task(task, Vec::new()) else {
+        panic!("no result");
+    };
+    assert_eq!(
+        engine
+            .heap()
+            .get_property(result, "n")
+            .to_js_string(engine.heap()),
+        "300"
+    );
+}
