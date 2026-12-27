@@ -81,6 +81,8 @@ pub enum PseudoClass {
 /// Pseudo-classes about what an element is or how it is being used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    PopoverOpen,
+    Modal,
     Defined,
     Link,
     Checked,
@@ -485,6 +487,9 @@ fn state_matches(state: State, e: &ElementData) -> bool {
         State::PlaceholderShown => has("placeholder") && e.attr("value").is_none_or(str::is_empty),
         // Set by the browser on the control being typed into.
         State::Focus => has("iron-focus"),
+        // Set by `showPopover()` and `showModal()`.
+        State::PopoverOpen => has("iron-popover-open"),
+        State::Modal => has("iron-modal"),
         State::Open => matches!(tag, "details" | "dialog" | "select") && has("open"),
         State::Always | State::Defined => true,
         State::Never => false,
@@ -747,6 +752,8 @@ fn parse_pseudo(name: &str, argument: Option<&str>, cx: &Context) -> Option<Vec<
             "read-write" => state(State::ReadWrite),
             "placeholder-shown" => state(State::PlaceholderShown),
             "open" => state(State::Open),
+            "popover-open" => state(State::PopoverOpen),
+            "modal" => state(State::Modal),
             "defined" => state(State::Defined),
             "valid" => state(State::Always),
             "focus" | "focus-visible" => state(State::Focus),
@@ -768,8 +775,6 @@ fn parse_pseudo(name: &str, argument: Option<&str>, cx: &Context) -> Option<Vec<
             | "out-of-range"
             | "indeterminate"
             | "default"
-            | "modal"
-            | "popover-open"
             | "picture-in-picture"
             | "playing"
             | "paused"

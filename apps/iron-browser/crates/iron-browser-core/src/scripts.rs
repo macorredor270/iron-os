@@ -2090,17 +2090,35 @@ mod tests {
     }
 
     #[test]
-    fn a_popover_is_hidden_until_it_is_shown() {
+    fn a_dialog_asked_to_close_can_refuse() {
+        let source = "<body><dialog id='d'></dialog><p id='a'></p><script>\
+            var d=document.getElementById('d'),keep=true;d.addEventListener('cancel',function(e){if(keep)e.preventDefault()});\
+            d.showModal();d.requestClose('no');var one=d.open;keep=false;d.requestClose('yes');\
+            document.getElementById('a').textContent=[one,d.open,d.returnValue].join()</script></body>";
+        let mut dom = iron_html::parse(source).unwrap();
+        run_inline(&mut dom, "iron://test", View::default());
+        let a = element_with_id(&dom, "a");
+        assert_eq!(dom.text_content(a), "true,false,yes");
+    }
+
+    #[test]
+    fn a_popover_opens_above_the_page_and_closes_by_itself() {
         let source = "<body><button id='b' popovertarget='p'>x</button><div id='p' popover>m</div>\
-            <p id='a'></p><script>var p=document.getElementById('p'),seen=[];\
-            var shown=function(){seen.push(p.getBoundingClientRect().height>0)};shown();\
-            document.getElementById('b').click();shown();p.hidePopover();shown();\
-            document.getElementById('a').textContent=seen.join(' ');</script></body>";
+            <div id='q' popover>n</div><dialog id='d'>d</dialog><p id='a'></p><script>\
+            var g=function(i){return document.getElementById(i)},p=g('p'),q=g('q'),d=g('d'),seen=[];\
+            var is=function(){seen.push([p,q].map(function(e){return +e.matches(':popover-open')}).join(''))};\
+            p.addEventListener('toggle',function(e){g('a').textContent+=' '+e.newState});\
+            try{is();g('b').click();is();var r=p.getBoundingClientRect();seen.push(r.height>0&&r.width<200);\
+            q.showPopover();is();q.togglePopover();is();p.showPopover();\
+            window.$iron_fire(document.body,'keydown','Escape');is();\
+            d.showModal();seen.push(d.matches(':modal'));\
+            window.$iron_fire(document.body,'keydown','Escape');seen.push(d.open);\
+            g('a').textContent=seen.join(' ')+g('a').textContent}catch(e){g('a').textContent=seen.join(' ')+' '+e+e.stack};</script></body>";
         let mut dom = iron_html::parse(source).unwrap();
         run_inline(&mut dom, "iron://test", View::default());
         assert_eq!(
             dom.text_content(element_with_id(&dom, "a")),
-            "false true false"
+            "00 10 true 01 00 00 true false open closed open closed"
         );
     }
 
