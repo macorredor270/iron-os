@@ -57,6 +57,9 @@ struct Has {
     any: bool,
     /// It looks at siblings, so the subject may come before the change.
     sideways: bool,
+    /// Set when each element the argument is about is named and judged by
+    /// itself: a change of attributes elsewhere changes no match.
+    only: Option<Vec<(u8, String)>>,
 }
 
 fn lower(name: &str) -> String {
@@ -181,6 +184,7 @@ impl Deps {
                                 }),
                                 any: sideways,
                                 sideways,
+                                only: local_names(inner),
                             };
                             has.look_at(inner);
                             self.has.insert(has);
@@ -195,6 +199,17 @@ impl Deps {
             }
         }
     }
+}
+
+/// A name per compound of `s`, when whether an element matches one depends on
+/// that element alone.
+fn local_names(s: &Selector) -> Option<Vec<(u8, String)>> {
+    let alone = |p: &PseudoClass| {
+        matches!(p, PseudoClass::Not(_) | PseudoClass::Is { .. })
+            && (nested(p).iter()).all(|s| s.parts.len() == 1 && s.parts[0].1.pseudos.is_empty())
+    };
+    let name = |c: &Compound| key(c).filter(|_| c.pseudos.iter().all(alone));
+    s.parts.iter().map(|(_, c)| name(c)).collect()
 }
 
 /// Whether what `c` matches depends on the siblings after it.
@@ -485,7 +500,12 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
             // The parts of a table read its attributes.
             deep[node.0] |= !names.is_disjoint(&deps.above)
                 || matches!(is.tag.as_str(), "table" | "colgroup" | "col" | "tr");
-            let hit = |h: &Has| !names.is_disjoint(&h.names);
+            let (was, is) = (own_names(was), own_names(is));
+            let hit = |h: &Has| {
+                let named = |n| was.contains(n) || is.contains(n);
+                !names.is_disjoint(&h.names)
+                    && (h.only.as_ref()).is_none_or(|only| only.iter().any(named))
+            };
             if !mark_subjects(new, node, deps, &mut deep, hit) {
                 return None;
             }
@@ -691,7 +711,8 @@ mod tests {
             "div:has(> :first-child){width:8px} p:has(+ .a){color:red} \
              ol{counter-reset:n} li{counter-increment:n} li::after{content:counter(n)}",
             "div{container-type:inline-size} .a{width:10cqw} @container (min-width:300px){.b{color:red}}",
-            ".a:has(.e){border:2px solid} ul:not(:has(> li)) p{width:2px} .d:has(~ .b) span{color:red} \
+            ":root:has(.a[data-k='1']) p{width:4px} :has(> .b:not([lang=es]) span.c){height:5px} \
+             :has(> [data-k]:not(.d) .e) p{margin-left:6px} .a:has(.e){border:2px solid} ul:not(:has(> li)) p{width:2px} .d:has(~ .b) span{color:red} \
              p:is(.c:has(span)){height:3px} .b:has(:empty) + p{width:9px} \
              .c > :has(.e){margin-top:2px} #x :has(~ span) p{height:6px} \
              :has(> [data-k='1']) > .d{height:7px} [lang=es] ~ p{width:6px}",
