@@ -210,6 +210,15 @@ impl ProcTable {
         entry.pid == entry.tgid
     }
 
+    /// A thread still running although its entry says it exited: the leader,
+    /// after `exit_group` from another thread recorded the group's status (the
+    /// parent may even have reaped it already). It must die.
+    fn outlived_exit(&self, pid: u32) -> bool {
+        !self.entries.iter().any(|entry| {
+            entry.pid == pid && !matches!(entry.state, ProcState::Zombie { .. })
+        })
+    }
+
     /// Queues SIGKILL to every live thread of `tgid`, as `exit_group` and a
     /// fatal signal do. Returns their scheduler thread IDs to wake.
     pub(super) fn terminate_group(&mut self, tgid: u32, sender_pid: u32) -> Vec<ThreadId> {
@@ -576,6 +585,15 @@ impl ProcTable {
         pid: u32,
         blocked: u64,
     ) -> Vec<(u32, linux::SignalInfo)> {
+        if self.outlived_exit(pid) {
+            let kill = linux::SignalInfo {
+                signal: 9,
+                code: -6, // SI_TKILL
+                pid,
+                uid: 0,
+            };
+            return alloc::vec![(9, kill)];
+        }
         let Some(entry) = self
             .entries
             .iter_mut()
@@ -597,6 +615,9 @@ impl ProcTable {
 
     pub(super) fn has_unblocked_signals(&self, pid: u32, blocked: u64, ignored: u64) -> bool {
         const UNBLOCKABLE: u64 = (1 << (9 - 1)) | (1 << (19 - 1));
+        if self.outlived_exit(pid) {
+            return true;
+        }
         self.entries
             .iter()
             .find(|entry| entry.pid == pid && matches!(entry.state, ProcState::Running))
