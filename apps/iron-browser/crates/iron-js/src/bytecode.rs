@@ -114,6 +114,8 @@ pub enum Op {
     /// Throw a `ReferenceError` if the value on top is an uninitialised
     /// `let`/`const` slot; the operand is the name for the message.
     TdzCheck(u32),
+    /// Pushes the mark of a binding not initialised yet.
+    Uninit,
     /// An assignment to a `const`: throws.
     ConstAssign,
     /// Suspend the running generator, yielding the value on top.
@@ -224,6 +226,8 @@ pub enum Op {
     New(u8),
     NewSpread,
     Return,
+    /// `return f()` in strict code: the call may take this frame's place.
+    TailReturn,
     Throw,
 
     // ---- control flow

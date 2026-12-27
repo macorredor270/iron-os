@@ -467,7 +467,7 @@
         throw new SyntaxError_('no source phase for this module');
       }
       const isDefer = phase === 'defer';
-      pThen.call(
+      const linked = pThen.call(
         pResolve(),
         () => {
           const found = load(wanted, referrer);
@@ -478,8 +478,9 @@
             fail,
           );
         },
-        fail,
       );
+      // Loading or linking may throw inside the job above.
+      pThen.call(linked, undefined, fail);
     });
   }
 

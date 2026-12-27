@@ -8,7 +8,7 @@ use alloc::{format, vec};
 
 use crate::JsError;
 use crate::value::{Object, Value};
-use crate::vm::{Engine, NativeFn};
+use crate::vm::{Engine, Hint, NativeFn};
 
 const DAY: f64 = 86_400_000.0;
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -513,11 +513,17 @@ fn to_iso_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Va
     Ok(Value::str(&to_iso(time)))
 }
 
-fn to_json(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, JsError> {
-    if time_of(engine, &this)?.is_nan() {
+/// Generic: any object with a `toISOString`.
+fn to_json(engine: &mut Engine, this: Value, _: &[Value]) -> Result<Value, JsError> {
+    let object = Value::Object(crate::object::to_object(engine, &this)?);
+    let time = engine
+        .to_primitive(&object, Hint::Number)
+        .map_err(|unwind| engine.js_error(unwind))?;
+    if matches!(time, Value::Number(time) if !time.is_finite()) {
         return Ok(Value::Null);
     }
-    to_iso_string(engine, this, args)
+    let method = engine.read(&object, "toISOString")?;
+    engine.call_function(method, object, Vec::new())
 }
 
 fn locale<const SHOW: u8>(

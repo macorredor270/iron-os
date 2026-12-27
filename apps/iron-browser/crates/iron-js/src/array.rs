@@ -1188,7 +1188,14 @@ fn to_locale_string(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
-    joined(engine, &this, ",")
+    let array = boxed(engine, &this)?;
+    let join = engine.read(&array, "join")?;
+    if crate::stdlib::is_callable(engine, &join) {
+        return engine.call_function(join, array, Vec::new());
+    }
+    let prototype = Value::Object(Proto::Object.id());
+    let plain = engine.read(&prototype, "toString")?;
+    engine.call_function(plain, array, Vec::new())
 }
 
 fn keys(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {

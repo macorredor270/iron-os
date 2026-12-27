@@ -882,6 +882,21 @@ impl Compiler {
         if self.binds_arguments {
             source.push_str("'@arguments':0,");
         }
+        // A sloppy eval's `var` may not redeclare a lexical name on its way out.
+        for scope in self.scopes.iter().rev() {
+            for (name, slot) in &scope.names {
+                // `lets` forgets a name once it is initialised; its slot is kept.
+                if scope.lets.contains(name)
+                    || scope.consts.contains(name)
+                    || self.let_slots.contains(slot)
+                {
+                    source.push_str(&alloc::format!("'@lex {name}':0,"));
+                }
+            }
+            if scope.is_function || scope.is_var {
+                break;
+            }
+        }
         source.push_str("})");
         let context = crate::parser::EvalContext {
             new_target: true,
@@ -931,6 +946,12 @@ impl Compiler {
                 .consts
                 .extend(crate::parser::declared_names(statement));
         }
+    }
+
+    fn push_return(&mut self, tail: bool) {
+        let tail = tail && self.strict && self.finalizers.is_empty();
+        self.chunk
+            .push(if tail { Op::TailReturn } else { Op::Return });
     }
 
     fn statements(&mut self, body: &[Stmt]) -> Result<(), JsError> {
@@ -1241,7 +1262,8 @@ impl Compiler {
                     }
                 }
                 self.leave(0, 0, 0)?;
-                self.chunk.push(Op::Return);
+                let tail = argument.as_ref().is_some_and(calls_last) && self.handler_depth == 0;
+                self.push_return(tail);
                 Ok(())
             }
             Stmt::Throw(argument) => {
@@ -2234,7 +2256,13 @@ impl Compiler {
                 match &handler.param {
                     Some(pattern) => {
                         let thrown = self.temporary();
-                        self.declare_pattern_lets(pattern);
+                        // A plain catch parameter is not lexical to a sloppy `eval`.
+                        match pattern {
+                            Pattern::Ident(name) => {
+                                self.declare(name);
+                            }
+                            _ => self.declare_pattern_lets(pattern),
+                        }
                         self.chunk.push(Op::SetLocal(thrown));
                         self.chunk.push(Op::Pop);
                         self.destructure(pattern, thrown)?;
@@ -2287,7 +2315,13 @@ impl Compiler {
             match &handler.param {
                 Some(pattern) => {
                     let thrown = self.temporary();
-                    self.declare_pattern_lets(pattern);
+                    // A plain catch parameter is not lexical to a sloppy `eval`.
+                    match pattern {
+                        Pattern::Ident(name) => {
+                            self.declare(name);
+                        }
+                        _ => self.declare_pattern_lets(pattern),
+                    }
                     self.chunk.push(Op::SetLocal(thrown));
                     self.chunk.push(Op::Pop);
                     self.destructure(pattern, thrown)?;
@@ -4015,6 +4049,10 @@ impl Compiler {
         let mut patterns: Vec<(u16, &Pattern)> = Vec::new();
         let mut rest = None;
         let mut length = None;
+        // From the first default on, a parameter is uninitialised until its
+        // turn: its argument waits in a temporary.
+        let first_expr = function.params.iter().position(pattern_has_expr);
+        let mut waiting: Vec<u16> = Vec::new();
         for (index, parameter) in function.params.iter().enumerate() {
             let (name, unpacks) = match parameter {
                 Pattern::Ident(name) => (Some(name), false),
@@ -4045,12 +4083,49 @@ impl Compiler {
                 }
                 None => self.temporary(),
             };
-            if unpacks {
+            if first_expr.is_some_and(|first| index >= first) {
+                waiting.push(slot);
+                patterns.push((slot, parameter));
+            } else if unpacks {
                 patterns.push((slot, parameter));
             }
         }
         for (_, pattern) in &patterns {
             self.declare_var_pattern(pattern);
+        }
+        if first_expr.is_some() {
+            // Only now: parameters own the first slots, in order.
+            for (source, _) in &mut patterns {
+                if waiting.contains(source) {
+                    let argument = self.temporary();
+                    self.chunk.push(Op::GetLocal(*source));
+                    self.chunk.push(Op::SetLocal(argument));
+                    self.chunk.push(Op::Pop);
+                    *source = argument;
+                }
+            }
+            let mut names = Vec::new();
+            for parameter in &function.params {
+                crate::parser::bound(parameter, &mut names);
+            }
+            let mut later = Vec::new();
+            for parameter in &function.params[first_expr.unwrap_or(0)..] {
+                crate::parser::bound(parameter, &mut later);
+            }
+            waiting.extend(later.iter().filter_map(|name| match self.resolve_here(name) {
+                Some(Resolved::Local(slot)) => Some(slot),
+                _ => None,
+            }));
+            waiting.sort_unstable();
+            waiting.dedup();
+            for slot in waiting {
+                self.chunk.push(Op::Uninit);
+                self.chunk.push(Op::SetLocal(slot));
+                self.chunk.push(Op::Pop);
+            }
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.lets.extend(names);
+            }
         }
         let mut itself = None;
         if sees_itself
@@ -4087,6 +4162,11 @@ impl Compiler {
             self.destructure(pattern, slot)?;
         }
         self.binds_arguments = outer_binds;
+        if first_expr.is_some()
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.lets.clear();
+        }
         // A generator runs its parameters when called, and stops before the body.
         if function.is_generator {
             for op in [Op::Undefined, Op::Yield, Op::Pop] {
@@ -4133,7 +4213,7 @@ impl Compiler {
             }
             FunctionBody::Expr(expr) => {
                 self.expression(expr)?;
-                self.chunk.push(Op::Return);
+                self.push_return(calls_last(expr));
             }
         }
 
@@ -4284,6 +4364,25 @@ fn early(mut error: JsError) -> JsError {
 pub(crate) fn has_use_strict(body: &[Stmt]) -> bool {
     match body.first() {
         Some(Stmt::Expr(Expr::Str(text))) => text == "use strict",
+        _ => false,
+    }
+}
+
+/// Whether the value of `expr` can be the value of a call, unchanged.
+fn calls_last(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } | Expr::TaggedTemplate { .. } => true,
+        Expr::Conditional {
+            consequent,
+            alternate,
+            ..
+        } => calls_last(consequent) || calls_last(alternate),
+        Expr::Binary {
+            op: BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish,
+            right,
+            ..
+        } => calls_last(right),
+        Expr::Sequence(list) => list.last().is_some_and(calls_last),
         _ => false,
     }
 }

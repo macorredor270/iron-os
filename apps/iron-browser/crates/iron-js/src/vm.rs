@@ -195,6 +195,17 @@ impl Frame {
     }
 
     /// What the call results in when the body returned `value`.
+    /// Does the value of the call it is making go straight back to its caller?
+    fn returns_at_once(&self) -> bool {
+        let mut ip = self.ip;
+        while let Some(&Op::Jump(offset)) = self.chunk.code.get(ip) {
+            ip = (ip + 1).wrapping_add_signed(offset as isize);
+        }
+        matches!(self.chunk.code.get(ip), Some(Op::TailReturn))
+            && self.construct.is_none()
+            && self.handlers.is_empty()
+    }
+
     fn finish(&self, value: Value) -> Result<Value, Unwind> {
         match &self.construct {
             Some(_) if self.derived && !matches!(value, Value::Object(_) | Value::Undefined) => {
@@ -1113,11 +1124,18 @@ impl Engine {
             stack,
             outer_vars,
         )?;
-        let names = if outer_vars {
-            crate::compiler::Compiler::var_names_of(&program)
-        } else {
+        let mut names = if strict {
             Vec::new()
+        } else {
+            crate::compiler::Compiler::var_names_of(&program)
         };
+        if names.iter().any(|name| has(&alloc::format!("@lex {name}"))) {
+            let message = "SyntaxError: eval cannot redeclare a lexical name";
+            return Err(JsError::new(String::from(message), 0, 0));
+        }
+        if !outer_vars {
+            names.clear();
+        }
         drop(program);
         if has("@vars") {
             self.eval_vars(&scope, names)
@@ -1148,7 +1166,18 @@ impl Engine {
     /// [`crate::parser::Module`]) and list what it imports. The factory is not
     /// rooted: store it before the next `eval`.
     pub fn compile_module(&mut self, source: &str) -> Result<(Value, Vec<String>, bool), JsError> {
-        let (factory, links) = self.compile_linked(source)?;
+        let (mut factory, links) = self.compile_linked(source)?;
+        // A module that never waits is a generator, for `import defer`. A
+        // host's linker gets the promise it expects.
+        if !links.is_async {
+            self.pin(factory.clone());
+            let adapt = "(function (f) { return async function (e, r, s, m, i, x) {\
+                         const g = f(e, r, s, m, i, x); g.next(); await r(); g.next() } })";
+            let adapter = self
+                .run_global(adapt)
+                .map_err(|unwind| self.js_error(unwind))?;
+            factory = self.call_function(adapter, Value::Undefined, alloc::vec![factory])?;
+        }
         Ok((factory, links.requests, links.is_async))
     }
 
@@ -1806,6 +1835,13 @@ impl Engine {
             let frame = calls.last_mut().map_or(&mut *base, |frame| &mut **frame);
             let unwind = match self.dispatch(frame) {
                 Ok(Exit::Call(next)) => {
+                    // A proper tail call: its caller has nothing left to do.
+                    if calls.last().is_some_and(|caller| caller.returns_at_once()) {
+                        self.trace.pop();
+                        if let Some(done) = calls.pop() {
+                            let _ = self.finish(done, Value::Undefined);
+                        }
+                    }
                     if self.trace.len() < MAX_FRAMES {
                         self.trace.push(next.chunk.clone());
                         calls.push(next);
@@ -2190,7 +2226,7 @@ impl Engine {
                         return Ok(call);
                     }
                 }
-                Op::Return => return Ok(Exit::Return(frame.pop())),
+                Op::Return | Op::TailReturn => return Ok(Exit::Return(frame.pop())),
                 _ => match self.rare(&chunk, frame, at)? {
                     // Forgetting a unit variant skips the call that would drop it.
                     next @ Exit::Next => core::mem::forget(next),
@@ -2420,6 +2456,7 @@ impl Engine {
             }
 
             // ------------------------------------------------- variables
+            Op::Uninit => frame.stack.push(Value::Tdz),
             Op::TdzCheck(index) => {
                 if matches!(frame.stack.last(), Some(Value::Tdz)) {
                     return Err(uninitialised(&text(chunk, index)?));
@@ -5177,7 +5214,7 @@ impl Engine {
         Err(type_error("cannot convert object to primitive value"))
     }
 
-    fn is_symbol(&self, value: &Value) -> bool {
+    pub(crate) fn is_symbol(&self, value: &Value) -> bool {
         matches!(value, Value::Object(id)
             if matches!(self.heap.get(*id), Some(Object::Symbol { .. })))
     }

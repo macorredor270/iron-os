@@ -110,6 +110,8 @@ impl Test<'_> {
         let phase = self.field("phase:");
         // A script that must not parse would say so if it ran.
         let early = exact && negative && phase == "parse" && !module;
+        // Nothing may go before a raw script: it would end its directive prologue.
+        let guard = early && !self.has("raw");
         let mut harness = String::new();
         if !self.has("raw") {
             harness.push_str("function print(s) { console.log(s) }\n");
@@ -152,7 +154,7 @@ impl Test<'_> {
             if strict {
                 code.push_str("\"use strict\";\n");
             }
-            if early {
+            if guard {
                 code.push_str("throw '$DONOTEVALUATE';\n");
             } else {
                 code.push_str(&harness);
