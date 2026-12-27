@@ -4051,7 +4051,13 @@ impl Compiler {
         let mut length = None;
         // From the first default on, a parameter is uninitialised until its
         // turn: its argument waits in a temporary.
-        let first_expr = function.params.iter().position(pattern_has_expr);
+        // Unless no default can tell the difference, which costs less.
+        let first_expr = function.params.iter().enumerate().position(|(index, p)| {
+            pattern_has_expr(p)
+                && !matches!(p, Pattern::Default { target, value }
+                    if matches!(**target, Pattern::Ident(_))
+                        && blind(value, &function.params[index..]))
+        });
         let mut waiting: Vec<u16> = Vec::new();
         for (index, parameter) in function.params.iter().enumerate() {
             let (name, unpacks) = match parameter {
@@ -4364,6 +4370,34 @@ fn early(mut error: JsError) -> JsError {
 pub(crate) fn has_use_strict(body: &[Stmt]) -> bool {
     match body.first() {
         Some(Stmt::Expr(Expr::Str(text))) => text == "use strict",
+        _ => false,
+    }
+}
+
+/// Whether evaluating `expr` cannot see the parameters `later`: it names none
+/// of them and makes no closure or `eval` that could. `false` when unsure.
+fn blind(expr: &Expr, later: &[Pattern]) -> bool {
+    let blind = |expr| blind(expr, later);
+    match expr {
+        Expr::Number(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null => true,
+        Expr::Ident(name) => {
+            let mut names = Vec::new();
+            for pattern in later {
+                crate::parser::bound(pattern, &mut names);
+            }
+            !names.contains(name)
+        }
+        Expr::Binary { left, right, .. } => blind(left) && blind(right),
+        Expr::Member {
+            object,
+            property: MemberProperty::Named(_),
+            ..
+        } => blind(object),
+        Expr::Call { callee, args, .. } => {
+            !matches!(&**callee, Expr::Ident(name) if name == "eval")
+                && blind(callee)
+                && args.iter().all(|a| matches!(a, Argument::Expr(a) if blind(a)))
+        }
         _ => false,
     }
 }

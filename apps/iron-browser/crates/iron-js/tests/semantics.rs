@@ -1027,3 +1027,17 @@ fn a_task_of_the_host_keeps_what_it_returns() {
         "300"
     );
 }
+
+/// Parameters from the first default that could look ahead are uninitialised.
+#[test]
+fn parameter_defaults_cannot_read_later_parameters() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let value = engine
+        .eval(
+            "const fails = f => { try { f(); return 0 } catch (e) { return e.name === 'ReferenceError' ? 1 : 0 } };
+             [fails((x = y, y) => x), fails((x = x) => x), fails((x = Math.abs(y), y) => x),
+              fails((x = () => y, y = x()) => x), ((a, b = a * 2) => b)(4)].join()",
+        )
+        .unwrap();
+    assert_eq!(value.to_js_string(engine.heap()), "1,1,1,1,8");
+}

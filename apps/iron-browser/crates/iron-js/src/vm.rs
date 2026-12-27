@@ -273,6 +273,7 @@ impl Frame {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn encode_jit_value(value: &Value) -> (u64, u8) {
         #[cfg(target_arch = "x86_64")]
         {
@@ -292,6 +293,7 @@ impl Frame {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn decode_jit_value(chunk: &Chunk, bits: u64, tag: u8) -> Value {
         #[cfg(target_arch = "x86_64")]
         {
