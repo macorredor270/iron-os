@@ -201,6 +201,7 @@ fn function_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
         && let Some(Object::Function { proto, .. }) = engine.heap().get(*id)
         && let Some(text) = proto.source.get(proto.span.clone())
         && !text.is_empty()
+        && !crate::builtin::is_own_source(&proto.source)
     {
         return Ok(Value::str(text));
     }

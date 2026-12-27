@@ -212,21 +212,27 @@ pub(crate) fn invoke(engine: &mut Engine, value: &Value, name: &str, args: Vec<V
     engine.call_function(method, value.clone(), args)
 }
 
+const SECTIONS: [&str; 10] = [
+    include_str!("prelude/promise.js"),
+    include_str!("prelude/set.js"),
+    include_str!("prelude/chunks.js"),
+    include_str!("prelude/zip.js"),
+    include_str!("prelude/resources.js"),
+    include_str!("prelude/bytes.js"),
+    include_str!("prelude/legacy.js"),
+    include_str!("prelude/console.js"),
+    include_str!("prelude/collections.js"),
+    include_str!("prelude/regexp.js"),
+];
+
+/// Whether `source` is the engine's own script: its functions are built-ins.
+pub(crate) fn is_own_source(source: &str) -> bool {
+    source == include_str!("prelude.js") || SECTIONS.contains(&source)
+}
+
 /// What `lazily` in prelude.js asks for: the source of a section by number, or
 /// to have a getter that loads one marked like the other lazy ones.
 fn section(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
-    const SECTIONS: [&str; 10] = [
-        include_str!("prelude/promise.js"),
-        include_str!("prelude/set.js"),
-        include_str!("prelude/chunks.js"),
-        include_str!("prelude/zip.js"),
-        include_str!("prelude/resources.js"),
-        include_str!("prelude/bytes.js"),
-        include_str!("prelude/legacy.js"),
-        include_str!("prelude/console.js"),
-        include_str!("prelude/collections.js"),
-        include_str!("prelude/regexp.js"),
-    ];
     match args.first() {
         Some(Value::Number(index)) => Ok(SECTIONS
             .get(*index as usize)
