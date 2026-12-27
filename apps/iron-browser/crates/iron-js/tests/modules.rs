@@ -629,3 +629,19 @@ fn private_methods_are_each_objects_own() {
         if (!threw) throw new Error('twice');";
     Engine::new(Limits::default()).eval(source).unwrap();
 }
+
+#[test]
+fn delete_of_a_name() {
+    let source = "var kept = 1; implicit = 2;
+        const o = { p: 1 };
+        with (o) { if (!delete p) throw new Error('with') }
+        const got = [delete kept, delete implicit, delete missing, 'p' in o, (function (a) { return delete a })(1)];
+        eval('var made = 1'); got.push(delete made, typeof made);
+        if (got.join() !== 'false,true,true,false,false,true,undefined') throw new Error(got.join());";
+    Engine::new(Limits::default()).eval(source).unwrap();
+    assert!(
+        Engine::new(Limits::default())
+            .eval("'use strict'; var x; delete x;")
+            .is_err()
+    );
+}

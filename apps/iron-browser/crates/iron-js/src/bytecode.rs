@@ -62,8 +62,9 @@ pub enum Op {
     /// Drops that answer from under the value, or throws if it was no.
     CheckResolved(u32),
     DefineGlobal(u32),
-    /// A script-level `var`: exists as `undefined` until it gets a value.
-    DeclareGlobal(u32),
+    /// A script-level `var`: exists as `undefined` until it gets a value;
+    /// one from `eval` can be deleted.
+    DeclareGlobal(u32, bool),
 
     // ---- functions and objects
     /// Build a closure from a function prototype constant, capturing the
@@ -113,6 +114,9 @@ pub enum Op {
     AsyncYieldStar,
     /// An object used as a key becomes its string.
     ToKey,
+    /// `ToKey` for a member whose object is in that local: `null` and
+    /// `undefined` are refused before the key is converted.
+    ToKeyFor(u16),
     /// `await`: unwrap a promise (its value, or its rejection as a throw).
     Await,
     /// Enter the iteration environment described by the constant table.

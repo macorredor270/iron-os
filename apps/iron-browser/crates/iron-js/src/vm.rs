@@ -2208,14 +2208,18 @@ impl Engine {
                     .entry(String::from(&*text(chunk, index)?))
                     .or_insert(Value::Tdz);
             }
-            Op::DeclareGlobal(index) => {
+            Op::DeclareGlobal(index, from_eval) => {
                 let name = text(chunk, index)?;
                 let global = self.global_object;
                 if !self.lexicals.contains_key(&*name)
                     && self.heap.attributes(global, &name).is_none()
                 {
-                    self.heap
-                        .define(global, &name, Value::Undefined, Attr::data());
+                    // A `var` of a script cannot be deleted.
+                    let attr = Attr {
+                        configurable: from_eval,
+                        ..Attr::data()
+                    };
+                    self.heap.define(global, &name, Value::Undefined, attr);
                 }
             }
             Op::LoopEnter(index) => {
@@ -2632,6 +2636,16 @@ impl Engine {
                     self.call_value(next.clone(), iterator.clone(), vec![Value::Undefined])?;
                 frame.delegate = Some((iterator, next, Wait::Next));
                 return Ok(Exit::Await(self.promise_of(result)));
+            }
+            Op::ToKeyFor(slot) => {
+                if matches!(frame.top(), Value::Object(_)) {
+                    if frame.env.get(slot).is_nullish() {
+                        return Err(type_error("cannot read a property of null or undefined"));
+                    }
+                    let key = frame.pop();
+                    let key = self.key_of(&key)?;
+                    frame.push(Value::str(&key));
+                }
             }
             Op::ToKey => {
                 if matches!(frame.top(), Value::Object(_)) {

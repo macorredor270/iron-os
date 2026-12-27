@@ -319,7 +319,9 @@ impl Compiler {
             for (_, name) in declared.drain(..) {
                 if !outer_vars {
                     let index = compiler.chunk.string(&name);
-                    compiler.chunk.push(Op::DeclareGlobal(index));
+                    compiler
+                        .chunk
+                        .push(Op::DeclareGlobal(index, eval_vars.is_some()));
                 }
             }
         }
@@ -756,6 +758,32 @@ impl Compiler {
         for end in ends {
             self.chunk.patch_jump(end);
         }
+    }
+
+    /// `delete name`: a binding stays, a property of a `with` object or of the
+    /// global one goes if it may.
+    fn delete_name(&mut self, name: &str) {
+        self.through_withs(
+            name,
+            |this, with, key| {
+                this.load_with(with);
+                this.chunk.push(Op::Const(key));
+                this.chunk.push(Op::Delete(false));
+            },
+            |this| {
+                if this.imports.contains_key(name)
+                    || !matches!(this.resolve(name), Resolved::Global)
+                {
+                    this.chunk.push(Op::False);
+                    return;
+                }
+                let global = this.chunk.string("globalThis");
+                let key = this.chunk.string(name);
+                this.chunk.push(Op::GetGlobalOrUndefined(global));
+                this.chunk.push(Op::Const(key));
+                this.chunk.push(Op::Delete(false));
+            },
+        );
     }
 
     fn load_with(&mut self, with: &With) {
@@ -2582,6 +2610,7 @@ impl Compiler {
                         arg: inner.clone(),
                     })))?;
                 }
+                Expr::Ident(name) => self.delete_name(name),
                 other => {
                     self.expression(other)?;
                     self.chunk.push(Op::Pop);
@@ -3181,7 +3210,7 @@ impl Compiler {
         self.chunk.push(Op::Pop);
         self.push_key(property)?;
         if matches!(property, MemberProperty::Computed(_)) {
-            self.chunk.push(Op::ToKey);
+            self.chunk.push(Op::ToKeyFor(object_slot));
         }
         self.chunk.push(Op::SetLocal(key_slot));
         self.chunk.push(Op::Pop);
@@ -3365,12 +3394,42 @@ impl Compiler {
 
         match target {
             Expr::Ident(name) => {
-                let resolved = self.resolve(name);
-                self.load_resolved(&resolved, name);
-                self.expression(value)?;
-                self.chunk.push(binary);
-                self.store_resolved(&resolved, name);
-                Ok(())
+                // Inside `with`, one object is chosen for both the read and
+                // the write.
+                let result_slot = (!self.withs(name).is_empty()).then(|| self.temporary());
+                let (mut failed, mut result) = (Ok(()), Ok(()));
+                self.through_withs(
+                    name,
+                    |this, with, key| {
+                        let Some(result_slot) = result_slot else {
+                            return;
+                        };
+                        this.load_with(with);
+                        this.chunk.push(Op::Dup);
+                        this.chunk.push(Op::Const(key));
+                        this.chunk.push(Op::GetProp);
+                        if let Err(error) = this.expression(value) {
+                            failed = Err(error);
+                        }
+                        this.chunk.push(binary);
+                        this.chunk.push(Op::SetLocal(result_slot));
+                        this.chunk.push(Op::Pop);
+                        this.chunk.push(Op::Const(key));
+                        this.chunk.push(Op::GetLocal(result_slot));
+                        this.chunk.push(this.set_prop_op());
+                    },
+                    |this| {
+                        let resolved = this.resolve(name);
+                        this.load_resolved(&resolved, name);
+                        let done = this.expression(value);
+                        this.chunk.push(binary);
+                        this.store_resolved(&resolved, name);
+                        if let Err(error) = done {
+                            result = Err(error);
+                        }
+                    },
+                );
+                failed.and(result)
             }
             Expr::Member {
                 object, property, ..
@@ -3385,7 +3444,7 @@ impl Compiler {
                 if named.is_none() {
                     self.push_key(property)?;
                     if matches!(property, MemberProperty::Computed(_)) {
-                        self.chunk.push(Op::ToKey);
+                        self.chunk.push(Op::ToKeyFor(object_slot));
                     }
                     self.chunk.push(Op::SetLocal(key_slot));
                     self.chunk.push(Op::Pop);
@@ -3470,7 +3529,7 @@ impl Compiler {
                 self.chunk.push(Op::Pop);
                 self.push_key(property)?;
                 if matches!(property, MemberProperty::Computed(_)) {
-                    self.chunk.push(Op::ToKey);
+                    self.chunk.push(Op::ToKeyFor(object_slot));
                 }
                 self.chunk.push(Op::SetLocal(key_slot));
                 self.chunk.push(Op::Pop);
