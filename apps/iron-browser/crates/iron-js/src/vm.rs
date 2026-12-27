@@ -2420,6 +2420,7 @@ impl Engine {
             }
 
             // ------------------------------------------------- variables
+            Op::Uninit => frame.stack.push(Value::Tdz),
             Op::TdzCheck(index) => {
                 if matches!(frame.stack.last(), Some(Value::Tdz)) {
                     return Err(uninitialised(&text(chunk, index)?));
