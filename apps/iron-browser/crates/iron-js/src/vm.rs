@@ -1148,7 +1148,18 @@ impl Engine {
     /// [`crate::parser::Module`]) and list what it imports. The factory is not
     /// rooted: store it before the next `eval`.
     pub fn compile_module(&mut self, source: &str) -> Result<(Value, Vec<String>, bool), JsError> {
-        let (factory, links) = self.compile_linked(source)?;
+        let (mut factory, links) = self.compile_linked(source)?;
+        // A module that never waits is a generator, for `import defer`. A
+        // host's linker gets the promise it expects.
+        if !links.is_async {
+            self.pin(factory.clone());
+            let adapt = "(function (f) { return async function (e, r, s, m, i, x) {\
+                         const g = f(e, r, s, m, i, x); g.next(); await r(); g.next() } })";
+            let adapter = self
+                .run_global(adapt)
+                .map_err(|unwind| self.js_error(unwind))?;
+            factory = self.call_function(adapter, Value::Undefined, alloc::vec![factory])?;
+        }
         Ok((factory, links.requests, links.is_async))
     }
 

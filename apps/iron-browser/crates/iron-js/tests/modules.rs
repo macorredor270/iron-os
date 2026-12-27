@@ -645,3 +645,26 @@ fn delete_of_a_name() {
             .is_err()
     );
 }
+
+/// The contract a host with its own linker relies on: the factory runs the
+/// linking prologue at once and returns a promise that waits for the gate.
+#[test]
+fn compile_module_factory_returns_a_promise() {
+    let mut engine = Engine::new(Limits::default());
+    let (factory, _, is_async) = engine
+        .compile_module("export let a = 1; globalThis.ran = true;")
+        .unwrap();
+    assert!(!is_async);
+    engine.set_global_value("factory", factory);
+    let value = engine
+        .eval(
+            "let log = [];
+             const done = factory((name) => log.push(name), () => Promise.resolve(), () => {},
+                                  {}, () => {}, []);
+             done.then(() => log.push(globalThis.ran));
+             log",
+        )
+        .unwrap();
+    engine.run_microtasks().unwrap();
+    assert_eq!(value.to_js_string(engine.heap()), "a,true");
+}
