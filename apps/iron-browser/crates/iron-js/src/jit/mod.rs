@@ -162,6 +162,7 @@ pub(crate) struct JitHelpers {
     pub object_set: extern "C" fn(*mut JitContext, *const JitVal) -> u32,
     pub object_proto: extern "C" fn(*mut JitContext, *const JitVal) -> u32,
     pub destructure_open: extern "C" fn(*mut JitContext, *const JitVal, *mut u64) -> u32,
+    pub iter_close: extern "C" fn(*mut JitContext, u32, u32) -> u32,
     pub iter_step: extern "C" fn(*mut JitContext, *const JitVal, u32, *mut u64) -> u32,
     pub iter_rest: extern "C" fn(*mut JitContext, *const JitVal, u32, *mut u64) -> u32,
     pub in_op: extern "C" fn(*mut JitContext, *const JitVal) -> u32,
@@ -192,6 +193,7 @@ static HELPERS: JitHelpers = JitHelpers {
     object_set: helper_object_set,
     object_proto: helper_object_proto,
     destructure_open: helper_destructure_open,
+    iter_close: helper_iter_close,
     iter_step: helper_iter_step,
     iter_rest: helper_iter_rest,
     in_op: helper_in_op,
@@ -715,6 +717,31 @@ extern "C" fn helper_destructure_open(
         return u32::from(TAG_OBJ);
     }
     0
+}
+
+/// Nothing to close unless the slot holds a real iterator: an array walked in
+/// place has no `return`. Answers 0 to leave it to the interpreter.
+#[cfg(target_arch = "x86_64")]
+extern "C" fn helper_iter_close(ctx: *mut JitContext, hops: u32, slot: u32) -> u32 {
+    let ctx = unsafe { &mut *ctx };
+    if ctx.env.is_null() || hops < ctx.hops_bias {
+        return 0;
+    }
+    let mut cur = unsafe { &*ctx.env };
+    for _ in 0..(hops - ctx.hops_bias) {
+        let Some(parent) = cur.parent.as_deref() else {
+            return 0;
+        };
+        cur = parent;
+    }
+    let engine = unsafe { &*ctx.engine };
+    match cur.get(slot as u16) {
+        crate::value::Value::Object(id) => u32::from(!matches!(
+            engine.heap.get(id),
+            Some(crate::value::Object::Iterator(_))
+        )),
+        _ => 1,
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

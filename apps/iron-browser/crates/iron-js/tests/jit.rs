@@ -334,3 +334,23 @@ fn strict_resolve_and_immutable_typed_array_in_jit() {
         "40:0"
     );
 }
+
+/// Closing what destructuring opened stays compiled for arrays, and still
+/// calls `return` on a real iterator.
+#[test]
+fn destructuring_closes_iterators_in_hot_loops() {
+    assert_eq!(
+        eval(
+            "var closed = 0, s = 0, pair = [1, 2];
+             var other = { [Symbol.iterator]() {
+                 return { next: () => ({ value: 3, done: false }),
+                          return: () => (closed++, {}) } } };
+             for (var i = 0; i < 4000; i++) {
+                 var [a, b] = i % 100 == 99 ? other : pair;
+                 s += a + b;
+             }
+             s + ':' + closed"
+        ),
+        "12120:40"
+    );
+}

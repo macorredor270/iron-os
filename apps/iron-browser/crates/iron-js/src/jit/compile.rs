@@ -212,7 +212,8 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                     | Op::GlobalTdz(_)
                     | Op::TdzCheck(_)
                     | Op::PopHandler
-                    | Op::PopHandlers(_) => {
+                    | Op::PopHandlers(_)
+                    | Op::IterClose(_, _) => {
                         ip += 1;
                     }
                     Op::CheckResolved(_) => {
@@ -2050,6 +2051,16 @@ impl<'a> Compiler<'a> {
                     self.asm.test32_rr(Reg::Rax, Reg::Rax);
                     self.asm.jcc(Cond::E, fail);
                     self.slot_tag_known[d - 1] = 0;
+                    ip += 1;
+                }
+                Op::IterClose(hops, slot) => {
+                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.asm.mov32_r_imm(Reg::Rsi, u32::from(hops));
+                    self.asm.mov32_r_imm(Reg::Rdx, u32::from(slot));
+                    self.call_helper(offset_of!(JitHelpers, iter_close) as i32);
+                    self.asm.test32_rr(Reg::Rax, Reg::Rax);
+                    self.asm.jcc(Cond::E, fail);
                     ip += 1;
                 }
                 Op::DestructureOpen => {
