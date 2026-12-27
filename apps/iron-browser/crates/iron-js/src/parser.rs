@@ -33,6 +33,7 @@ pub(crate) fn parse_from(src: &str, stack: usize) -> Result<Program, JsError> {
     let mut parser = Parser::new(src)?;
     parser.stack = stack;
     parser.shed = Some(usize::MAX);
+    parser.directive(0);
     let program = parser.parse_program()?;
     if !parser.private_uses.is_empty() {
         return Err(parser.error("this private name is not declared"));
@@ -105,6 +106,7 @@ pub(crate) fn parse_eval(
     if context.stack != 0 {
         parser.stack = context.stack;
     }
+    parser.directive(0);
     let program = parser.parse_program()?;
     if !parser.private_uses.iter().all(|name| declared(name)) {
         return Err(parser.error("this private name is not declared"));

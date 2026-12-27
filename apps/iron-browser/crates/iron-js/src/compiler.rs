@@ -882,6 +882,15 @@ impl Compiler {
         if self.binds_arguments {
             source.push_str("'@arguments':0,");
         }
+        // A sloppy eval's `var` may not redeclare a lexical name on its way out.
+        for scope in self.scopes.iter().rev() {
+            for name in scope.lets.iter().chain(&scope.consts) {
+                source.push_str(&alloc::format!("'@lex {name}':0,"));
+            }
+            if scope.is_function || scope.is_var {
+                break;
+            }
+        }
         source.push_str("})");
         let context = crate::parser::EvalContext {
             new_target: true,
@@ -4071,10 +4080,14 @@ impl Compiler {
                 }
             }
             let mut names = Vec::new();
-            for parameter in &function.params[first_expr.unwrap_or(0)..] {
+            for parameter in &function.params {
                 crate::parser::bound(parameter, &mut names);
             }
-            waiting.extend(names.iter().filter_map(|name| match self.resolve_here(name) {
+            let mut later = Vec::new();
+            for parameter in &function.params[first_expr.unwrap_or(0)..] {
+                crate::parser::bound(parameter, &mut later);
+            }
+            waiting.extend(later.iter().filter_map(|name| match self.resolve_here(name) {
                 Some(Resolved::Local(slot)) => Some(slot),
                 _ => None,
             }));

@@ -1113,11 +1113,18 @@ impl Engine {
             stack,
             outer_vars,
         )?;
-        let names = if outer_vars {
-            crate::compiler::Compiler::var_names_of(&program)
-        } else {
+        let mut names = if strict {
             Vec::new()
+        } else {
+            crate::compiler::Compiler::var_names_of(&program)
         };
+        if names.iter().any(|name| has(&alloc::format!("@lex {name}"))) {
+            let message = "SyntaxError: eval cannot redeclare a lexical name";
+            return Err(JsError::new(String::from(message), 0, 0));
+        }
+        if !outer_vars {
+            names.clear();
+        }
         drop(program);
         if has("@vars") {
             self.eval_vars(&scope, names)
