@@ -2,7 +2,7 @@
 //! per-iteration environments, symbols, iteration of `Map`/`Set`, regular
 //! expressions, `finally` around abrupt completions, generators and dates.
 
-use iron_js::{Engine, Limits};
+use iron_js::{Engine, Limits, Value};
 
 fn eval(source: &str) -> String {
     let mut engine = Engine::new(Limits {
