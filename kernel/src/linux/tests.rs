@@ -14,6 +14,8 @@ struct Fake {
     pages: BTreeMap<u64, [u8; 4096]>,
     console: Vec<u8>,
     word: usize,
+    /// A page another thread takes between the free-range check and the claim.
+    raced: Option<u64>,
 }
 
 impl Fake {
@@ -50,15 +52,20 @@ impl UserSpace for Fake {
         true
     }
     fn map_anonymous(&mut self, address: u64, length: u64, _: bool, _: bool) -> bool {
+        // Like the kernel: pages that are already mapped stay as they are.
         for page in (address..address + length).step_by(4096) {
-            if self.pages.insert(page, [0; 4096]).is_some() {
-                return false;
-            }
+            self.pages.entry(page).or_insert([0; 4096]);
         }
         true
     }
     fn reserve_anonymous(&mut self, address: u64, length: u64, _: bool, _: bool, _: bool) -> bool {
-        self.map_anonymous(address, length, true, false)
+        if let Some(page) = self.raced.take() {
+            self.pages.insert(page, [7; 4096]);
+        }
+        let taken = (address..address + length)
+            .step_by(4096)
+            .any(|page| self.pages.contains_key(&page));
+        !taken && self.map_anonymous(address, length, true, false)
     }
     fn unmap(&mut self, address: u64, length: u64) {
         for page in (address..address + length).step_by(4096) {
@@ -1524,6 +1531,21 @@ fn file_setup(word: usize) -> (Fake, Process) {
     let mut user = Fake::new(word);
     user.map_anonymous(0x40_0000, 0x4000, true, false);
     (user, process())
+}
+
+#[test]
+fn file_mmap_does_not_adopt_a_range_another_thread_took() {
+    let (mut user, mut p) = file_setup(8);
+    crate::vfs::with(|fs| fs.write_file("/raced.so", b"ELF", 0o755))
+        .unwrap()
+        .unwrap();
+    let path = put_path(&mut user, 0x40_0000, "/raced.so");
+    let fd = call(&mut p, &mut user, Sys::Openat, [CWD, path, 0, 0, 0, 0]);
+    let taken = p.mmap_top - 4096;
+    user.raced = Some(taken);
+    let address = call(&mut p, &mut user, Sys::Mmap, [0, 4096, 1, 0x02, fd as u64, 0]);
+    assert!(address > 0 && address as u64 != taken);
+    assert_eq!(user.pages[&taken], [7; 4096]);
 }
 
 #[test]

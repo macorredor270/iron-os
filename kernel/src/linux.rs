@@ -815,20 +815,22 @@ fn mmap_inner(
             process.mmap_top = start;
             start
         };
-        if !anonymous {
-            break target;
-        }
         // Reserve address space without physical frames: V8 and other runtimes
         // reserve hundreds of MiB before committing a single page. Pages turn
         // present on first touch (`process::handle_user_fault`).
+        // A file mapping claims its range the same way before it is filled:
+        // syscalls are preemptible, and another thread must not be given it.
         if user.reserve_anonymous(
             target,
             length,
-            protection & PROT_READ != 0,
-            protection & PROT_WRITE != 0,
-            protection & PROT_EXEC != 0,
+            !anonymous || protection & PROT_READ != 0,
+            !anonymous || protection & PROT_WRITE != 0,
+            anonymous && protection & PROT_EXEC != 0,
         ) {
-            return target as i64;
+            if anonymous {
+                return target as i64;
+            }
+            break target;
         }
         if flags & MAP_FIXED != 0 || attempt == 3 {
             if flags & MAP_FIXED == 0 {
