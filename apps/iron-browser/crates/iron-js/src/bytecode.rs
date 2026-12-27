@@ -226,6 +226,8 @@ pub enum Op {
     New(u8),
     NewSpread,
     Return,
+    /// `return f()` in strict code: the call may take this frame's place.
+    TailReturn,
     Throw,
 
     // ---- control flow

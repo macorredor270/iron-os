@@ -948,6 +948,12 @@ impl Compiler {
         }
     }
 
+    fn push_return(&mut self, tail: bool) {
+        let tail = tail && self.strict && self.finalizers.is_empty();
+        self.chunk
+            .push(if tail { Op::TailReturn } else { Op::Return });
+    }
+
     fn statements(&mut self, body: &[Stmt]) -> Result<(), JsError> {
         // Declarations exist before the first statement: `var` initialised,
         // `let`, `const` and `class` in the TDZ.
@@ -1256,7 +1262,8 @@ impl Compiler {
                     }
                 }
                 self.leave(0, 0, 0)?;
-                self.chunk.push(Op::Return);
+                let tail = argument.as_ref().is_some_and(calls_last) && self.handler_depth == 0;
+                self.push_return(tail);
                 Ok(())
             }
             Stmt::Throw(argument) => {
@@ -4206,7 +4213,7 @@ impl Compiler {
             }
             FunctionBody::Expr(expr) => {
                 self.expression(expr)?;
-                self.chunk.push(Op::Return);
+                self.push_return(calls_last(expr));
             }
         }
 
@@ -4357,6 +4364,25 @@ fn early(mut error: JsError) -> JsError {
 pub(crate) fn has_use_strict(body: &[Stmt]) -> bool {
     match body.first() {
         Some(Stmt::Expr(Expr::Str(text))) => text == "use strict",
+        _ => false,
+    }
+}
+
+/// Whether the value of `expr` can be the value of a call, unchanged.
+fn calls_last(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } | Expr::TaggedTemplate { .. } => true,
+        Expr::Conditional {
+            consequent,
+            alternate,
+            ..
+        } => calls_last(consequent) || calls_last(alternate),
+        Expr::Binary {
+            op: BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish,
+            right,
+            ..
+        } => calls_last(right),
+        Expr::Sequence(list) => list.last().is_some_and(calls_last),
         _ => false,
     }
 }

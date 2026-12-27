@@ -422,7 +422,7 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         worklist.push((t, d));
                         ip += 1;
                     }
-                    Op::Return => {
+                    Op::Return | Op::TailReturn => {
                         if d == 0 {
                             return None;
                         }
@@ -2187,7 +2187,7 @@ impl<'a> Compiler<'a> {
                     }
                     ip += 1;
                 }
-                Op::Return => {
+                Op::Return | Op::TailReturn => {
                     self.asm
                         .mov_r_mem(Reg::Rax, Reg::Rbp, self.slot_bits(d - 1));
                     self.asm

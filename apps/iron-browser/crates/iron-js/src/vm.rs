@@ -195,6 +195,17 @@ impl Frame {
     }
 
     /// What the call results in when the body returned `value`.
+    /// Does the value of the call it is making go straight back to its caller?
+    fn returns_at_once(&self) -> bool {
+        let mut ip = self.ip;
+        while let Some(&Op::Jump(offset)) = self.chunk.code.get(ip) {
+            ip = (ip + 1).wrapping_add_signed(offset as isize);
+        }
+        matches!(self.chunk.code.get(ip), Some(Op::TailReturn))
+            && self.construct.is_none()
+            && self.handlers.is_empty()
+    }
+
     fn finish(&self, value: Value) -> Result<Value, Unwind> {
         match &self.construct {
             Some(_) if self.derived && !matches!(value, Value::Object(_) | Value::Undefined) => {
@@ -1824,6 +1835,13 @@ impl Engine {
             let frame = calls.last_mut().map_or(&mut *base, |frame| &mut **frame);
             let unwind = match self.dispatch(frame) {
                 Ok(Exit::Call(next)) => {
+                    // A proper tail call: its caller has nothing left to do.
+                    if calls.last().is_some_and(|caller| caller.returns_at_once()) {
+                        self.trace.pop();
+                        if let Some(done) = calls.pop() {
+                            let _ = self.finish(done, Value::Undefined);
+                        }
+                    }
                     if self.trace.len() < MAX_FRAMES {
                         self.trace.push(next.chunk.clone());
                         calls.push(next);
@@ -2208,7 +2226,7 @@ impl Engine {
                         return Ok(call);
                     }
                 }
-                Op::Return => return Ok(Exit::Return(frame.pop())),
+                Op::Return | Op::TailReturn => return Ok(Exit::Return(frame.pop())),
                 _ => match self.rare(&chunk, frame, at)? {
                     // Forgetting a unit variant skips the call that would drop it.
                     next @ Exit::Next => core::mem::forget(next),
