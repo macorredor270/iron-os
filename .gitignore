@@ -15,7 +15,8 @@ platforms/armv7/Cargo.lock
 platforms/x86_32/Cargo.lock
 guardian/Cargo.lock
 
-# Local build caches and generated Python bytecode
+# Local build caches, agent worktrees, and generated Python bytecode
+/.claude/
 /target-agent/
 __pycache__/
 *.py[cod]
