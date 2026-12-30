@@ -21,6 +21,8 @@ pub mod logo;
 pub mod memory;
 pub mod memtest;
 #[cfg(feature = "alloc")]
+pub mod mounts;
+#[cfg(feature = "alloc")]
 pub mod net;
 #[cfg(feature = "alloc")]
 pub mod pack;

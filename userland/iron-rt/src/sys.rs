@@ -1870,6 +1870,51 @@ pub fn strerror(errno: i64) -> &'static str {
         ENOSYS => "Function not implemented",
         ENOTEMPTY => "Directory not empty",
         ELOOP => "Too many levels of symbolic links",
+        3 => "No such process",
+        6 => "No such device or address",
+        15 => "Block device required",
+        16 => "Device or resource busy",
+        18 => "Invalid cross-device link",
+        19 => "No such device",
+        23 => "Too many open files in system",
+        24 => "Too many open files",
+        25 => "Inappropriate ioctl for device",
+        26 => "Text file busy",
+        30 => "Read-only file system",
+        31 => "Too many links",
+        33 => "Numerical argument out of domain",
+        35 => "Resource deadlock avoided",
+        37 => "No locks available",
+        61 => "No data available",
+        62 => "Timer expired",
+        71 => "Protocol error",
+        74 => "Bad message",
+        75 => "Value too large for defined data type",
+        84 => "Invalid or incomplete multibyte or wide character",
+        88 => "Socket operation on non-socket",
+        89 => "Destination address required",
+        90 => "Message too long",
+        92 => "Protocol not available",
+        93 => "Protocol not supported",
+        95 => "Operation not supported",
+        97 => "Address family not supported by protocol",
+        98 => "Address already in use",
+        99 => "Cannot assign requested address",
+        100 => "Network is down",
+        101 => "Network is unreachable",
+        103 => "Software caused connection abort",
+        104 => "Connection reset by peer",
+        105 => "No buffer space available",
+        106 => "Transport endpoint is already connected",
+        107 => "Transport endpoint is not connected",
+        110 => "Connection timed out",
+        111 => "Connection refused",
+        112 => "Host is down",
+        113 => "No route to host",
+        114 => "Operation already in progress",
+        115 => "Operation now in progress",
+        122 => "Disk quota exceeded",
+        125 => "Operation canceled",
         _ => "Unknown error",
     }
 }
@@ -1900,6 +1945,8 @@ mod nr_tools {
     pub const STATFS: usize = 137;
     pub const UMASK: usize = 95;
     pub const SYNC: usize = 162;
+    pub const MOUNT: usize = 165;
+    pub const UMOUNT: usize = 166;
     pub const SCHED_GETAFFINITY: usize = 204;
 }
 #[cfg(target_arch = "x86")]
@@ -1912,6 +1959,8 @@ mod nr_tools {
     pub const STATFS: usize = 268; // statfs64
     pub const UMASK: usize = 60;
     pub const SYNC: usize = 36;
+    pub const MOUNT: usize = 21;
+    pub const UMOUNT: usize = 52;
     pub const SCHED_GETAFFINITY: usize = 242;
 }
 #[cfg(target_arch = "aarch64")]
@@ -1924,6 +1973,8 @@ mod nr_tools {
     pub const STATFS: usize = 43;
     pub const UMASK: usize = 166;
     pub const SYNC: usize = 81;
+    pub const MOUNT: usize = 40;
+    pub const UMOUNT: usize = 39;
     pub const SCHED_GETAFFINITY: usize = 123;
 }
 
@@ -2021,6 +2072,36 @@ pub fn statfs(path: &str) -> Result<StatFs, i64> {
             free: raw[3],
             available: raw[4],
         }
+    })
+}
+
+/// Mounts `source` at `target`; an empty kind lets the kernel find out.
+pub fn mount(source: &str, target: &str, kind: &str) -> Result<(), i64> {
+    with_cstr(source, |source| {
+        with_cstr(target, |target| {
+            with_cstr(kind, |kind| {
+                // SAFETY: three NUL-terminated texts, no flags and no data.
+                check(unsafe {
+                    syscall6(
+                        nr_tools::MOUNT,
+                        source as usize,
+                        target as usize,
+                        kind as usize,
+                        0,
+                        0,
+                        0,
+                    )
+                })
+                .map(|_| ())
+            })
+        })
+    })
+}
+
+pub fn unmount(target: &str) -> Result<(), i64> {
+    with_cstr(target, |target| {
+        // SAFETY: a NUL-terminated text and no flags.
+        check(unsafe { syscall2(nr_tools::UMOUNT, target as usize, 0) }).map(|_| ())
     })
 }
 

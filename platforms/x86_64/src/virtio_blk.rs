@@ -1,21 +1,19 @@
-//! Legacy PCI VirtIO block driver (polling, one synchronous request at a time).
+//! Legacy VirtIO block driver (polling, one synchronous request at a time).
 //!
-//! This first H8 stage intentionally supports the transitional legacy I/O
-//! transport used by QEMU's `virtio-blk-pci,disable-modern=on`. Data and queue
-//! memory are kernel-resident DMA buffers; no user pointer reaches the device.
+//! Transports: transitional PCI I/O on x86 (`virtio-blk-pci,disable-modern=on`)
+//! and virtio-mmio version 1 on AArch64 `virt` (`virtio-blk-device`). Data and
+//! queue memory are kernel-resident DMA buffers; no user pointer reaches the
+//! device.
 
 use crate::mm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{Ordering, compiler_fence, fence};
-use iron_core::port::{inb, inl, inw, outb, outl, outw};
 use iron_core::sync::SpinLock;
+use iron_core::virtio::{
+    DESC_NEXT, DESC_WRITE, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FAILED,
+    Transport,
+};
 
-const PCI_CONFIG_ADDRESS: u16 = 0x0cf8;
-const PCI_CONFIG_DATA: u16 = 0x0cfc;
-const PCI_VENDOR_VIRTIO: u16 = 0x1af4;
-const PCI_DEVICE_BLOCK_LEGACY: u16 = 0x1001;
-const PCI_COMMAND: u8 = 0x04;
-const PCI_BAR0: u8 = 0x10;
 // Legacy QueuePFN uses the device's maximum queue size; it is not writable.
 // QEMU's transitional virtio-blk-pci advertises 256 entries by default.
 const QUEUE_SIZE: usize = 256;
@@ -33,10 +31,8 @@ const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 // Must match guardian/src/store.rs and tools/make-disk.py.
 const GUARDIAN_ZONE_LBA: u64 = 2048;
-const GUARDIAN_ZONE_SECTORS: u64 = 32768;
+const GUARDIAN_ZONE_SECTORS: u64 = 40960;
 const GUARDIAN_SYSTEM_LBA: u64 = GUARDIAN_ZONE_LBA + GUARDIAN_ZONE_SECTORS;
-const DESC_NEXT: u16 = 1;
-const DESC_WRITE: u16 = 2;
 const IO_TIMEOUT: usize = 20_000_000;
 
 #[repr(C)]
@@ -121,9 +117,8 @@ static REQUEST: DmaCell<RequestHeader> = DmaCell(UnsafeCell::new(RequestHeader {
 static DATA: DmaCell<[u8; 4096]> = DmaCell(UnsafeCell::new([0; 4096]));
 static STATUS: DmaCell<u8> = DmaCell(UnsafeCell::new(0xff));
 
-#[derive(Clone, Copy)]
 struct Device {
-    io_base: u16,
+    transport: Transport,
     sectors: u64,
     queue_size: u16,
     next_available: u16,
@@ -135,74 +130,63 @@ struct Device {
 
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
 
-fn pci_address(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
-    0x8000_0000
-        | ((bus as u32) << 16)
-        | ((slot as u32) << 11)
-        | ((function as u32) << 8)
-        | ((offset as u32) & 0xfc)
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn find_transport() -> Option<Transport> {
+    let io = iron_core::virtio::pci::find_legacy(0x1001)?;
+    (io != 0 && io <= 0xff00).then_some(Transport::Pci { io })
 }
 
-fn pci_read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
-    // SAFETY: 0xCF8/0xCFC are the standard PCI config ports, accessible from ring 0.
-    unsafe {
-        outl(PCI_CONFIG_ADDRESS, pci_address(bus, slot, function, offset));
-        inl(PCI_CONFIG_DATA)
-    }
-}
-
-fn pci_write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    unsafe {
-        outl(PCI_CONFIG_ADDRESS, pci_address(bus, slot, function, offset));
-        outl(PCI_CONFIG_DATA, value);
-    }
-}
-
-fn find_legacy_device() -> Option<(u8, u8, u8, u16)> {
-    for bus in 0..=255u8 {
-        for slot in 0..32u8 {
-            let id = pci_read(bus, slot, 0, 0);
-            if id as u16 == 0xffff {
-                continue;
-            }
-            let functions = if pci_read(bus, slot, 0, 0x0c) & (1 << 23) != 0 {
-                8
-            } else {
-                1
-            };
-            for function in 0..functions {
-                let id = pci_read(bus, slot, function, 0);
-                let vendor = id as u16;
-                let device = (id >> 16) as u16;
-                if vendor == PCI_VENDOR_VIRTIO && device == PCI_DEVICE_BLOCK_LEGACY {
-                    let command = pci_read(bus, slot, function, PCI_COMMAND);
-                    pci_write(bus, slot, function, PCI_COMMAND, command | 0x5);
-                    let bar = pci_read(bus, slot, function, PCI_BAR0);
-                    if bar & 1 == 0 {
-                        return None; // Legacy transport requires an I/O BAR.
-                    }
-                    let base = (bar & !3) as u16;
-                    if base == 0 || base > 0xff00 {
-                        return None;
-                    }
-                    return Some((bus, slot, function, base));
-                }
-            }
-        }
-    }
-    None
+#[cfg(target_arch = "aarch64")]
+fn find_transport() -> Option<Transport> {
+    // QEMU `virt`: 32 virtio-mmio slots of 0x200 bytes.
+    let window = mm::map_device(0x0a00_0000, 32 * 0x200)? as usize;
+    (0..32)
+        .map(|slot| window + slot * 0x200)
+        .find(|&base| Transport::mmio_device_id(base) == Some(2))
+        .map(|base| Transport::Mmio { base })
 }
 
 fn dma_address(pointer: *const u8) -> Option<u64> {
     mm::translate(pointer as u64)
 }
 
-fn configure_queue(io: u16, maximum: u16) -> Result<(u16, u64), &'static str> {
-    if maximum != QUEUE_SIZE as u16 {
-        return Err("virtio-blk queue size is not the supported 256 entries");
+/// Hands the queue at physical page `pfn` to the device.
+fn activate_queue(transport: &Transport, pfn: u32) -> Result<(), &'static str> {
+    const UNSUPPORTED: &str = "virtio-blk queue size is not the supported 256 entries";
+    match *transport {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Transport::Pci { io } => {
+            use iron_core::port::{inw, outl, outw};
+            // SAFETY: `io` is the legacy virtio I/O BAR: queue select, size and PFN.
+            unsafe {
+                outw(io + 0x0e, 0);
+                if inw(io + 0x0c) != QUEUE_SIZE as u16 {
+                    return Err(UNSUPPORTED);
+                }
+                outl(io + 0x08, pfn);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        Transport::Mmio { base } => {
+            let register = |offset: usize| (base + offset) as *mut u32;
+            // SAFETY: `base` is a mapped virtio-mmio v1 slot; these are its queue registers.
+            unsafe {
+                register(0x030).write_volatile(0); // QueueSel
+                if (register(0x034).read_volatile() as usize) < QUEUE_SIZE {
+                    return Err(UNSUPPORTED);
+                }
+                register(0x028).write_volatile(QUEUE_PAGE_SIZE as u32); // GuestPageSize
+                register(0x038).write_volatile(QUEUE_SIZE as u32); // QueueNum
+                register(0x03c).write_volatile(QUEUE_PAGE_SIZE as u32); // QueueAlign
+                register(0x040).write_volatile(pfn);
+            }
+        }
+        _ => return Err("virtio-blk transport is not supported on this machine"),
     }
+    Ok(())
+}
+
+fn configure_queue(transport: &Transport) -> Result<(), &'static str> {
     let queue_pointer = QUEUE.0.get().cast::<u8>();
     let queue_physical = dma_address(queue_pointer).ok_or("virtio-blk queue not mapped")?;
     // SAFETY: the offset stays inside the page-aligned QUEUE static (QUEUE_MEMORY_SIZE bytes).
@@ -219,14 +203,9 @@ fn configure_queue(io: u16, maximum: u16) -> Result<(u16, u64), &'static str> {
     {
         return Err("virtio-blk queue is not contiguous DMA memory");
     }
-    // SAFETY: QUEUE is a static of QUEUE_MEMORY_SIZE bytes and the device is not started yet;
-    // `io` is the virtio I/O BAR found by find_legacy_device.
-    unsafe {
-        core::ptr::write_bytes(QUEUE.0.get().cast::<u8>(), 0, QUEUE_MEMORY_SIZE);
-        outw(io + 0x0e, 0);
-        outl(io + 0x08, (queue_physical >> 12) as u32);
-    }
-    Ok((QUEUE_SIZE as u16, queue_physical))
+    // SAFETY: QUEUE is a static of QUEUE_MEMORY_SIZE bytes and the device is not started yet.
+    unsafe { core::ptr::write_bytes(queue_pointer, 0, QUEUE_MEMORY_SIZE) };
+    activate_queue(transport, (queue_physical >> 12) as u32)
 }
 
 /// Initializes the first legacy VirtIO block device, if present.
@@ -235,53 +214,32 @@ pub fn init() -> Result<bool, &'static str> {
     if DEVICE.lock().is_some() {
         return Ok(true);
     }
-    let Some((_bus, _slot, _function, io)) = find_legacy_device() else {
+    let Some(transport) = find_transport() else {
         return Ok(false);
     };
 
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    unsafe {
-        outb(io + 0x12, 0); // reset
-        outb(io + 0x12, 1); // ACKNOWLEDGE
-        outb(io + 0x12, 3); // DRIVER
-    }
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    let host_features = unsafe { inl(io) };
-    let negotiated = host_features & (VIRTIO_BLK_F_RO | VIRTIO_BLK_F_FLUSH);
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    unsafe {
-        outl(io + 0x04, negotiated);
-        outw(io + 0x0e, 0);
-    }
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    let queue_max = unsafe { inw(io + 0x0c) };
-    let (queue_size, _) = configure_queue(io, queue_max)?;
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    unsafe { outb(io + 0x12, 7) }; // ACKNOWLEDGE | DRIVER | DRIVER_OK
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    let status = unsafe { inb(io + 0x12) };
-    if status & 4 == 0 || status & 0x80 != 0 {
-        // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets
-        // are the legacy register layout.
-        unsafe { outb(io + 0x12, status | 0x80) };
+    transport.set_status(0); // reset
+    transport.set_status(STATUS_ACKNOWLEDGE);
+    transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
+    let negotiated = transport.host_features() & (VIRTIO_BLK_F_RO | VIRTIO_BLK_F_FLUSH);
+    transport.set_guest_features(negotiated);
+    configure_queue(&transport)?;
+    transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
+    let status = transport.status();
+    if status & STATUS_DRIVER_OK == 0 || status & STATUS_FAILED != 0 {
+        transport.set_status(status | STATUS_FAILED);
         return Err("virtio-blk refused DRIVER_OK");
     }
-    // SAFETY: `io` is the legacy virtio I/O BAR found by find_legacy_device; the offsets are
-    // the legacy register layout.
-    let capacity = unsafe { (inl(io + 0x14) as u64) | ((inl(io + 0x18) as u64) << 32) };
+    let capacity = (0..8).fold(0u64, |value, index| {
+        value | (u64::from(transport.config8(index)) << (8 * index))
+    });
     if capacity == 0 {
         return Err("virtio-blk reports zero capacity");
     }
     let mut device = Device {
-        io_base: io,
+        transport,
         sectors: capacity,
-        queue_size,
+        queue_size: QUEUE_SIZE as u16,
         next_available: 0,
         next_used: 0,
         read_only: negotiated & VIRTIO_BLK_F_RO != 0,
@@ -444,8 +402,8 @@ fn request(
         );
         compiler_fence(Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        outw(device.io_base + 0x10, 0);
     }
+    device.transport.notify(0);
 
     let mut completed = false;
     for _ in 0..IO_TIMEOUT {
@@ -490,9 +448,7 @@ fn request(
             }
             // Reading ISR acknowledges a pending legacy interrupt even though
             // this first driver uses polling rather than IRQ delivery.
-            // SAFETY: `io_base` is the virtio I/O BAR; reading the ISR register acknowledges
-            // the legacy interrupt.
-            let _ = unsafe { inb(device.io_base + 0x13) };
+            let _ = device.transport.isr_status();
             Ok(())
         }
         VIRTIO_BLK_S_IOERR => Err("virtio-blk I/O error"),

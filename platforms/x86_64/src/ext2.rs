@@ -109,8 +109,43 @@ pub fn mount_vfs() -> Result<usize, &'static str> {
     Ok(imported)
 }
 
-/// Full explicit pass: rewrites the whole `/mnt` namespace and refreshes the
-/// live snapshot. The background thread already does this incrementally.
+/// Kind and label of the volume a mount would take, from its superblock.
+pub fn volume() -> Option<(&'static str, String)> {
+    let device_bytes = crate::block::info()?.0.checked_mul(512)?;
+    let base = match mounted_base() {
+        Some(base) => base,
+        None => locate_filesystem(device_bytes).ok()?,
+    };
+    let mut superblock = [0u8; SUPERBLOCK_SIZE];
+    crate::block_cache::read(base + SUPERBLOCK_OFFSET, &mut superblock).ok()?;
+    let extents = u32_at(&superblock, 96).ok()? & EXT4_FEATURE_INCOMPAT_EXTENTS != 0;
+    Some((
+        if extents { "ext4" } else { "ext2" },
+        volume_label(&superblock),
+    ))
+}
+
+fn volume_label(superblock: &[u8]) -> String {
+    let label = superblock.get(120..136).unwrap_or(&[]);
+    let end = label
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(label.len());
+    String::from_utf8_lossy(&label[..end]).into_owned()
+}
+
+/// All and free bytes of the mounted volume.
+pub fn space() -> Option<(u64, u64)> {
+    let guard = MOUNTED_EXT2.lock();
+    let filesystem = guard.as_ref()?;
+    let position = filesystem.base + SUPERBLOCK_OFFSET;
+    let mut raw = [0u8; 4];
+    crate::block_cache::read(position + 12, &mut raw).ok()?;
+    let block = filesystem.block_size as u64;
+    let free = u64::from(u32::from_le_bytes(raw)) * block;
+    Some((u64::from(filesystem.blocks_count) * block, free))
+}
+
 /// Byte offset of the mounted volume inside the device (0 for whole-disk).
 pub fn mounted_base() -> Option<u64> {
     MOUNTED_EXT2
@@ -119,6 +154,8 @@ pub fn mounted_base() -> Option<u64> {
         .map(|filesystem| filesystem.base)
 }
 
+/// Full explicit pass: rewrites the whole `/mnt` namespace and refreshes the
+/// live snapshot. The background thread already does this incrementally.
 pub fn sync_mounted_vfs() -> Result<usize, &'static str> {
     let synced = {
         let guard = MOUNTED_EXT2.lock();
@@ -3107,9 +3144,9 @@ fn live_sync_thread(generation: usize) {
             return;
         }
         if let Err(message) = poll_live_sync() {
-            crate::serial::write_str("[WARN] ext2 live sync: ");
-            crate::serial::write_str(message);
-            crate::serial::write_str("\n");
+            crate::disk::say("[WARN] ext2 live sync: ");
+            crate::disk::say(message);
+            crate::disk::say("\n");
         }
     }
 }

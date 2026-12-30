@@ -8,9 +8,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use iron_core::MemoryInfo;
 
 mod ahci;
-mod block;
-mod block_cache;
-mod ext2;
+#[path = "../../shared/disk.rs"]
+mod disk;
 mod fbcon;
 mod interrupts;
 mod mm;
@@ -19,8 +18,8 @@ mod pci;
 mod serial;
 mod threads;
 mod user;
-mod virtio_blk;
 mod xhci;
+use disk::{block, block_cache, virtio_blk};
 
 const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON_BOOT_MAGIC: u32 = 0x4952_4F4E;
@@ -65,8 +64,6 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         halt();
     };
 
-    iron_core::power::set_stop_disks(stop_disks);
-    iron_core::power::set_sync_disks(|| ext2::poll_live_sync().is_ok());
     match mm::init(boot) {
         Ok(()) => {
             // Put the loader's framebuffer console up first: on a machine
@@ -95,29 +92,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
         }
     }
 
-    match block::init() {
-        Ok(true) => {
-            block_cache::init();
-            if let Some((sectors, read_only, flush)) = block::info() {
-                serial::write_str("[OK] Block device (");
-                serial::write_str(block::name());
-                serial::write_str("): ");
-                serial::write_dec(sectors);
-                serial::write_str(" sectors, 512-byte logical sectors, ");
-                serial::write_str(if read_only { "read-only" } else { "read/write" });
-                if flush {
-                    serial::write_str(", flush supported");
-                }
-                serial::write_str("\n");
-            }
-        }
-        Ok(false) => serial::write_str("[INFO] No VirtIO, AHCI or NVMe block device found\n"),
-        Err(message) => {
-            serial::write_str("[FAIL] Block device initialization: ");
-            serial::write_str(message);
-            serial::write_str("\n");
-        }
-    }
+    disk::init(serial::write_str);
 
     match interrupts::init() {
         Ok(()) => {
@@ -154,6 +129,7 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     }
 
     if INTERRUPTS_READY.load(Ordering::Acquire) {
+        disk::start();
         user_self_test();
     }
 
@@ -175,34 +151,6 @@ pub extern "C" fn kernel_main(magic: u32, boot_info_address: u32) -> ! {
     serial::write_str("\n[READY] IRON OS kernel initialized. Entering native terminal.\n");
     let mut console = X86Console;
     iron_core::terminal::run(&mut console, "0.1.0", "x86_64")
-}
-
-/// Before power off: saves /mnt, empties the cache and refuses later writes.
-fn stop_disks() -> bool {
-    if block::info().is_none() {
-        return true;
-    }
-    let saved = match ext2::sync_mounted_vfs() {
-        Err(message) if message != "ext2 is not mounted" => Err(message),
-        _ => match block_cache::flush() {
-            Err(message) if message != "block cache is not initialized" => Err(message),
-            // A device without a flush command has nothing left to write back.
-            _ if block::info().is_some_and(|info| info.2) => block::flush(),
-            _ => Ok(()),
-        },
-    };
-    match saved {
-        Ok(()) => {
-            block::freeze();
-            true
-        }
-        Err(message) => {
-            serial::write_str("[FAIL] Not powering off, disks not saved: ");
-            serial::write_str(message);
-            serial::write_str("\n");
-            false
-        }
-    }
 }
 
 /// Installs Multiboot2 modules into `/bin/<name>`. Their memory is
@@ -346,265 +294,6 @@ impl iron_core::Console for X86Console {
                 }
                 true
             }
-            "cache-stats" => {
-                let (hits, misses, writebacks, resident) = block_cache::stats();
-                serial::write_str("[INFO] block-cache hits=");
-                serial::write_dec(hits);
-                serial::write_str(" misses=");
-                serial::write_dec(misses);
-                serial::write_str(" writebacks=");
-                serial::write_dec(writebacks);
-                serial::write_str(" resident=");
-                serial::write_dec(resident as u64);
-                serial::write_str("\n");
-                true
-            }
-            "disk-stats" => {
-                let (reads, writes, read_bytes, write_bytes, flushes, errors, retries) =
-                    block::stats();
-                serial::write_str("[INFO] disk reads=");
-                serial::write_dec(reads);
-                serial::write_str(" writes=");
-                serial::write_dec(writes);
-                serial::write_str(" bytes-read=");
-                serial::write_dec(read_bytes);
-                serial::write_str(" bytes-written=");
-                serial::write_dec(write_bytes);
-                serial::write_str(" flushes=");
-                serial::write_dec(flushes);
-                serial::write_str(" errors=");
-                serial::write_dec(errors);
-                serial::write_str(" retries=");
-                serial::write_dec(retries);
-                serial::write_str("\n");
-                true
-            }
-            "disk-error-test" => {
-                match block::error_test() {
-                    Ok(true) => serial::write_str("[OK] DISK-ERROR-RECOVERY-OK\n"),
-                    Ok(false) => serial::write_str("[FAIL] disk error recovery was incomplete\n"),
-                    Err(message) => {
-                        serial::write_str("[FAIL] disk error recovery: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "mount-ext2" => {
-                match ext2::mount_vfs() {
-                    Ok(files) => {
-                        serial::write_str("[OK] ext2 imported under /mnt; files=");
-                        serial::write_dec(files as u64);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 mount: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "sync-ext2" => {
-                match ext2::sync_mounted_vfs() {
-                    Ok(items) => {
-                        serial::write_str("[OK] ext2 sync; items=");
-                        serial::write_dec(items as u64);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 sync: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "umount-ext2" => {
-                match ext2::unmount_vfs() {
-                    Ok(()) => serial::write_str("[OK] ext2 unmounted\n"),
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 unmount: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext2-test" => {
-                match ext2::persistence_test() {
-                    Ok(true) => serial::write_str("[OK] EXT2-PERSIST-OK\n"),
-                    Ok(false) => serial::write_str("[OK] EXT2-WRITE-OK (reboot to verify)\n"),
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 persistence test: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext2-crash-write" => {
-                match ext2::crash_write_test() {
-                    Ok(generation) => {
-                        serial::write_str("[OK] EXT2-CRASH-WROTE gen=");
-                        serial::write_dec(generation as u64);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 crash writer: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext2-crash-check" => {
-                match ext2::crash_check_test() {
-                    Ok(generation) => {
-                        serial::write_str("[OK] EXT2-CRASH-OK gen=");
-                        serial::write_dec(generation as u64);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 crash recovery: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext2-stress-test" => {
-                match ext2::stress_test() {
-                    Ok(files) => {
-                        serial::write_str("[OK] EXT2-STRESS-OK files=");
-                        serial::write_dec(files as u64);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 stress test: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext2-multigroup-test" => {
-                match ext2::multi_group_test() {
-                    Ok((groups, size)) => {
-                        serial::write_str("[OK] EXT2-MULTIGROUP-OK groups=");
-                        serial::write_dec(groups as u64);
-                        serial::write_str(" size=");
-                        serial::write_dec(size as u64);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 multi-group test: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext2-part-test" => {
-                match ext2::partition_test() {
-                    Ok(base) => {
-                        serial::write_str("[OK] EXT2-PART-OK base=");
-                        serial::write_dec(base);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 partition test: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext2-live-test" => {
-                match ext2::live_sync_test() {
-                    Ok(true) => serial::write_str("[OK] EXT2-LIVE-PERSIST-OK\n"),
-                    Ok(false) => serial::write_str("[OK] EXT2-LIVE-WRITE-OK (reboot to verify)\n"),
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext2 live mount test: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext4-sparse-check" => {
-                match ext2::sparse_read_test() {
-                    Ok((holes, unwritten)) => {
-                        serial::write_str("[OK] EXT4-SPARSE-OK holes=");
-                        serial::write_dec(holes);
-                        serial::write_str(" unwritten=");
-                        serial::write_dec(unwritten);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext4 sparse read: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext4-big-test" => {
-                match ext2::big_extent_test() {
-                    Ok(true) => serial::write_str("[OK] EXT4-BIG-PERSIST-OK\n"),
-                    Ok(false) => serial::write_str("[OK] EXT4-BIG-WRITE-OK (reboot to verify)\n"),
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext4 fragmented write: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "ext4-index-test" => {
-                match ext2::index_directory_test() {
-                    Ok((indexed, entries)) => {
-                        serial::write_str("[OK] EXT4-INDEX-OK indexed=");
-                        serial::write_str(if indexed { "1" } else { "0" });
-                        serial::write_str(" entries=");
-                        serial::write_dec(entries as u64);
-                        serial::write_str("\n");
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] ext4 indexed directory: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "guardian-protect-test" => {
-                match block::guardian_protection_test() {
-                    Ok(true) => serial::write_str("[OK] GUARDIAN-ZONE-READONLY\n"),
-                    Ok(false) => {
-                        serial::write_str("[FAIL] Guardian zone protection was bypassed\n")
-                    }
-                    Err(message) => {
-                        serial::write_str("[FAIL] Guardian protection: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
-            "disk-test" => {
-                match virtio_blk::persistence_test() {
-                    Ok(true) => serial::write_str("[OK] VIRTIO-BLK-PERSIST-OK\n"),
-                    Ok(false) => serial::write_str("[OK] VIRTIO-BLK-WRITE-OK (reboot to verify)\n"),
-                    Err(message) => {
-                        serial::write_str("[FAIL] VirtIO persistence test: ");
-                        serial::write_str(message);
-                        serial::write_str("\n");
-                    }
-                }
-                true
-            }
             "keymap" => {
                 use iron_core::pc::{self, x86};
                 let (layout, message) = pc::keymap_command(arguments, x86::layout());
@@ -614,7 +303,7 @@ impl iron_core::Console for X86Console {
                 serial::write_str(message);
                 true
             }
-            _ => false,
+            _ => disk::command(command),
         }
     }
     fn system_info(&mut self) -> iron_core::SystemInfo {

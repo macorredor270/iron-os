@@ -20,23 +20,49 @@ pub fn window(fd: usize) -> (usize, usize) {
 }
 
 /// The keyboard, in character mode until dropped.
-struct Keys {
+pub struct Keys {
     fd: usize,
     saved: Option<sys::Termios>,
 }
 
 impl Keys {
     fn open() -> Keys {
+        Keys::with(&["-icanon", "-echo", "-isig"])
+    }
+    /// Every key as it is, also the ones the terminal takes for itself.
+    pub fn open_raw() -> Keys {
+        Keys::with(&["-icanon", "-echo", "-isig", "-icrnl"])
+    }
+    fn with(words: &[&str]) -> Keys {
         // Standard input may be the text being paged.
         let fd = sys::openat(AT_FDCWD, "/dev/tty", O_RDONLY | O_CLOEXEC, 0).unwrap_or(2);
         let saved = sys::tcgetattr(fd).ok();
         if let Ok(mut raw) = sys::tcgetattr(fd) {
-            for word in ["-icanon", "-echo", "-isig"] {
+            for word in words {
                 super::system::stty_word(word, &mut raw);
             }
             let _ = sys::tcsetattr(fd, &raw);
         }
         Keys { fd, saved }
+    }
+    /// Adds what was typed; when `rest` is set, only what comes right away.
+    pub fn more(&self, input: &mut Vec<u8>, rest: bool) -> bool {
+        let mut fds = [sys::PollFd {
+            fd: self.fd as i32,
+            events: 1,
+            revents: 0,
+        }];
+        if rest && sys::ppoll(&mut fds, Some(20)) != Ok(1) {
+            return false;
+        }
+        let mut buf = [0u8; 4096];
+        match sys::read(self.fd, &mut buf) {
+            Ok(n) if n > 0 => {
+                input.extend_from_slice(&buf[..n]);
+                true
+            }
+            _ => false,
+        }
     }
     /// The next key sequence; `None` after `timeout_ms` or at end of input.
     fn read(&self, timeout_ms: Option<u64>) -> Option<Vec<u8>> {
@@ -496,6 +522,48 @@ pub fn df(a: &[&str]) -> i32 {
         out.line(line.as_bytes());
     }
     out.finish(a[0], status)
+}
+
+/// `mount [-t type] [device] [place]`, or the table with no operands.
+pub fn mount(a: &[&str]) -> i32 {
+    let o = opts!(a, "arwvt:o:");
+    if o.args.is_empty() && !o.has(b'a') {
+        let mut out = Out::new();
+        let table = read_all("/proc/mounts")
+            .map(|d| text(&d))
+            .unwrap_or_default();
+        for line in table.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            if let [device, place, kind, options, ..] = f[..] {
+                out.line(format!("{device} on {place} type {kind} ({options})").as_bytes());
+            }
+        }
+        return out.finish(a[0], 0);
+    }
+    let (device, place) = match o.args[..] {
+        [] => ("/dev/disk", "/mnt"),
+        [one] if one.starts_with("/dev/") => (one, "/mnt"),
+        [one] => ("/dev/disk", one),
+        [device, place, ..] => (device, place),
+    };
+    let kind = o.get(b't').unwrap_or("");
+    sys::mount(device, place, kind).map_or_else(|e| fail(a[0], device, e), |()| 0)
+}
+
+pub fn umount(a: &[&str]) -> i32 {
+    let o = opts!(a, "flv");
+    let places = if o.args.is_empty() {
+        &["/mnt"][..]
+    } else {
+        &o.args[..]
+    };
+    let mut status = 0;
+    for place in places {
+        if let Err(e) = sys::sync().and_then(|()| sys::unmount(place)) {
+            status = fail(a[0], place, e);
+        }
+    }
+    status
 }
 
 pub fn sync(a: &[&str]) -> i32 {

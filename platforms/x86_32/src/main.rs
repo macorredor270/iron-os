@@ -6,12 +6,15 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iron_core::MemoryInfo;
 
+#[path = "../../shared/disk.rs"]
+mod disk;
 #[path = "../../x86_64/src/fbcon.rs"]
 mod fbcon;
 mod interrupts;
 mod mm;
 mod threads;
 mod user;
+use disk::{block, block_cache, virtio_blk};
 
 global_asm!(
     r#"
@@ -260,7 +263,7 @@ impl iron_core::Console for X86_32Console {
                 puts(message);
                 true
             }
-            _ => false,
+            _ => disk::command(command),
         }
     }
     fn system_info(&mut self) -> iron_core::SystemInfo {
@@ -450,6 +453,8 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
                     puts("\n");
                 }
             }
+            disk::init(puts);
+            disk::start();
             user_self_test();
             match iron_core::rtc::cmos_seconds() {
                 Some(seconds) => {

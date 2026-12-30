@@ -5,6 +5,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v qemu-system-x86_64 >/dev/null
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
 
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-data-test.img"
@@ -15,7 +17,7 @@ run_test_boot() {
     local log="$1"
     set +e
     (sleep 7; printf 'disk-test\r'; sleep 2) | timeout 14s \
-        qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+        "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
         -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
         -drive "id=iron-data,if=none,file=$DISK,format=raw" \
         -device virtio-blk-pci,disable-modern=on,drive=iron-data,queue-size=256 \

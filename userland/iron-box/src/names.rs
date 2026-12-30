@@ -51,6 +51,8 @@ macro_rules! tool_table {
             ("paginar","less",live::less,"lee página a página"), ("vigilar","watch",live::watch,"repite una orden"),
             ("procesos","ps",live::ps,"lista procesos"), ("monitor","top",live::top,"procesos en vivo"),
             ("matartodos","killall",live::killall,"señal por nombre"), ("discos","df",live::df,"espacio de los discos"),
+            ("redactar","nano",edit::nano,"edita textos"),
+            ("montar","mount",live::mount,"pone el disco en /mnt"), ("desmontar","umount",live::umount,"quita el disco de /mnt"),
             ("sincronizar","sync",live::sync,"escribe lo pendiente"),
             ("procesartexto","awk",awk::awk,"lenguaje para procesar texto"),
             ("ficha","fastfetch",fetch::ficha,"resumen del equipo"),

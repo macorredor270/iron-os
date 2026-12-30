@@ -272,7 +272,10 @@ fn map_number(number: u32) -> Sys {
         140 => Sys::Llseek,
         145 => Sys::Readv,
         148 => Sys::Fsync,
-        36 => Sys::Fsync, // sync
+        36 => Sys::Fsync,  // sync
+        344 => Sys::Fsync, // syncfs
+        21 => Sys::Mount,
+        22 | 52 => Sys::Umount2,
         268 => Sys::Statfs64,
         269 => Sys::Fstatfs64,
         180 => Sys::Pread64,

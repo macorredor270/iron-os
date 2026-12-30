@@ -360,6 +360,9 @@ fn map_number(number: u64) -> Sys {
         74 => Sys::Fsync,
         75 => Sys::Fsync,
         162 => Sys::Fsync, // sync
+        306 => Sys::Fsync, // syncfs
+        165 => Sys::Mount,
+        166 => Sys::Umount2,
         137 => Sys::Statfs,
         138 => Sys::Fstatfs,
         76 => Sys::Truncate,

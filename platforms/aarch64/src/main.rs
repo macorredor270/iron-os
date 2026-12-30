@@ -7,11 +7,14 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iron_core::MemoryInfo;
 
+#[path = "../../shared/disk.rs"]
+mod disk;
 mod interrupts;
 mod mm;
 mod threads;
 mod user;
 use core::ptr::{read_volatile, write_volatile};
+use disk::{block, block_cache, virtio_blk};
 
 global_asm!(
     r#"
@@ -321,7 +324,7 @@ impl iron_core::Console for Arm64Console {
                 }
                 true
             }
-            _ => false,
+            _ => disk::command(command),
         }
     }
     fn system_info(&mut self) -> iron_core::SystemInfo {
@@ -486,6 +489,8 @@ extern "C" fn iron_aarch64_main(dtb_register: u64) -> ! {
     }
 
     if INTERRUPTS_READY.load(Ordering::Acquire) {
+        disk::init(puts);
+        disk::start();
         user_self_test();
     }
 

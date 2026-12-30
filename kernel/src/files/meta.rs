@@ -136,14 +136,17 @@ pub fn statfs(process: &mut Process, user: &mut dyn UserSpace, path: u64, addres
         let path = read_path(user, path)?;
         let path = super::proc::absolute(process, CWD, path);
         if super::proc::entry(process, user, &path).is_some() {
-            return statfs_out(user, address, PROC_MAGIC);
+            return statfs_out(user, address, PROC_MAGIC, None);
         }
         let start = base(process, CWD, &path)?;
-        with_fs(&process.cred, |fs| fs.lookup(start, &path, true))?;
-        let on_disk = (path == "/mnt" || path.starts_with("/mnt/"))
-            && crate::power::DISK_AT_MNT.load(core::sync::atomic::Ordering::Acquire);
-        let magic = if on_disk { EXT2_MAGIC } else { TMPFS_MAGIC };
-        statfs_out(user, address, magic)
+        let whole = with_fs(&process.cred, |fs| {
+            fs.lookup(start, &path, true)
+                .and_then(|ino| fs.path_of(ino))
+        })?;
+        match crate::mounts::space(&whole) {
+            Some(space) => statfs_out(user, address, EXT2_MAGIC, Some(space)),
+            None => statfs_out(user, address, TMPFS_MAGIC, None),
+        }
     })())
 }
 
@@ -155,18 +158,23 @@ pub fn fstatfs(process: &mut Process, user: &mut dyn UserSpace, fd: u64, address
         } else {
             TMPFS_MAGIC
         };
-        statfs_out(user, address, magic)
+        statfs_out(user, address, magic, None)
     })())
 }
 
 /// `struct statfs` (64-bit) or `struct statfs64` (i386). The tree lives in
-/// memory, so its space is the machine's memory.
-fn statfs_out(user: &mut dyn UserSpace, address: u64, magic: u64) -> Result<i64, i64> {
+/// memory, so its space is the machine's memory; that of a disk is given.
+fn statfs_out(
+    user: &mut dyn UserSpace,
+    address: u64,
+    magic: u64,
+    space: Option<(u64, u64)>,
+) -> Result<i64, i64> {
     const BLOCK: u64 = 4096;
     let (total, free) = if magic == PROC_MAGIC {
         (0, 0)
     } else {
-        user.memory_bytes()
+        space.unwrap_or_else(|| user.memory_bytes())
     };
     let space = [total / BLOCK, free / BLOCK, free / BLOCK, 0, 0];
     let word = user.word();

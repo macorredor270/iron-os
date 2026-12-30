@@ -216,7 +216,10 @@ fn map_number(number: u64) -> Sys {
         70 => Sys::Pwritev,
         82 => Sys::Fsync,
         83 => Sys::Fsync,
-        81 => Sys::Fsync, // sync
+        81 => Sys::Fsync,  // sync
+        267 => Sys::Fsync, // syncfs
+        40 => Sys::Mount,
+        39 => Sys::Umount2,
         43 => Sys::Statfs,
         44 => Sys::Fstatfs,
         88 => Sys::Utimensat,

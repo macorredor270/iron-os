@@ -24,6 +24,7 @@ pub(super) fn content(process: &Process, user: &dyn UserSpace, path: &str) -> Op
                 free / 1024
             )
         }
+        "/proc/mounts" | "/proc/self/mounts" | "/etc/mtab" => crate::mounts::table(),
         "/proc/uptime" => {
             let ns = user.uptime_ns();
             format!("{}.{:02} 0.00\n", ns / 1_000_000_000, ns / 10_000_000 % 100)

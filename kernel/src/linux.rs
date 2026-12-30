@@ -160,6 +160,8 @@ pub enum Sys {
     Getpriority,
     Setpriority,
     Fsync,
+    Mount,
+    Umount2,
     Statfs,
     Fstatfs,
     Statfs64,
@@ -1106,6 +1108,12 @@ pub fn dispatch(
                 -crate::errno::EIO
             }
         }
+        Sys::Mount | Sys::Umount2 if !process.cred.is_root() => -crate::errno::EPERM,
+        Sys::Mount => mount(user, args),
+        Sys::Umount2 => match files::read_path(user, args[0]) {
+            Ok(target) => crate::mounts::unmount(&target).map_or_else(|error| -error, |()| 0),
+            Err(error) => -error,
+        },
         Sys::Statfs => files::statfs(process, user, args[0], args[1]),
         Sys::Fstatfs => files::fstatfs(process, user, args[0], args[1]),
         // i386 passes the size of its structure before the buffer.
@@ -2353,3 +2361,14 @@ pub fn dispatch(
 
 #[cfg(test)]
 mod tests;
+
+/// `mount(source, target, type, flags, data)`; the flags and data say nothing
+/// that this disk can do otherwise.
+fn mount(user: &mut dyn UserSpace, args: [u64; 6]) -> i64 {
+    let mut text = |address: u64| match address {
+        0 => Ok(String::new()),
+        address => files::read_path(user, address),
+    };
+    let done = (|| crate::mounts::mount(&text(args[0])?, &text(args[1])?, &text(args[2])?))();
+    done.map_or_else(|error| -error, |()| 0)
+}
