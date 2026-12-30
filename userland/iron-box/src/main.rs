@@ -169,6 +169,14 @@ fn main() -> i32 {
     let name = args
         .first()
         .map_or("", |a| a.rsplit('/').next().unwrap_or(a));
+    // The shell shares this program: most of its code is the same. A login
+    // shell's name starts with `-`.
+    if matches!(
+        name.trim_start_matches('-'),
+        "iron-shell" | "sh" | "shell" | "bash"
+    ) {
+        return iron_box::sh::main();
+    }
     if let Some(&(_, standard, tool, help)) = cmd::lookup(name) {
         match tool {
             Some(tool) => return cmd::run(tool, help, &args),

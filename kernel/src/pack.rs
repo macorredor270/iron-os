@@ -11,9 +11,11 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Probabilities are 11-bit chances of a 0.
-pub const HALF: u16 = 1 << 10;
-const ADAPT: u32 = 4;
+/// Two 16-bit chances of a 0, one that learns fast and one that learns well;
+/// their mean is used.
+pub const HALF: u32 = 0x8000_8000;
+const FAST: u32 = 4;
+const SLOW: u32 = 7;
 pub const MIN_MATCH: usize = 2;
 pub const MAX_MATCH: usize = MIN_MATCH + 0xff;
 /// Low distance bits with their own probabilities.
@@ -22,23 +24,34 @@ const LOW_BITS: u32 = 4;
 /// Codes one binary decision. An encoder writes `bit` and returns it; a
 /// decoder ignores it and returns the one it read.
 pub trait Coder {
-    /// `chance` is the probability of a 0 in 1/2048.
-    fn code(&mut self, chance: u16, bit: u32) -> u32;
+    /// `chance` is the probability of a 0 in 1/4096.
+    fn code(&mut self, chance: u32, bit: u32) -> u32;
 }
 
-fn adaptive(coder: &mut impl Coder, chance: &mut u16, bit: u32) -> u32 {
-    let bit = coder.code(*chance, bit);
+/// The chance to code with, never quite 0 or 1.
+pub fn mean(chances: u32) -> u32 {
+    (((chances >> 16) + (chances & 0xffff)) >> 5).clamp(1, 4095)
+}
+
+fn adaptive(coder: &mut impl Coder, chances: &mut u32, bit: u32) -> u32 {
+    let bit = coder.code(mean(*chances), bit);
+    let (mut fast, mut slow) = (*chances >> 16, *chances & 0xffff);
     if bit == 0 {
-        *chance += (2048 - *chance) >> ADAPT;
+        fast += (0x1_0000 - fast) >> FAST;
+        slow += (0x1_0000 - slow) >> SLOW;
+        // The slow one could round up to 65536, which does not fit.
+        (fast, slow) = (fast.min(0xffff), slow.min(0xffff));
     } else {
-        *chance -= *chance >> ADAPT;
+        fast -= fast >> FAST;
+        slow -= slow >> SLOW;
     }
+    *chances = fast << 16 | slow;
     bit
 }
 
 /// `bits` decisions, most significant first; each one selects the
 /// probabilities of the next.
-fn tree(coder: &mut impl Coder, chances: &mut [u16], bits: u32, value: u32) -> u32 {
+fn tree(coder: &mut impl Coder, chances: &mut [u32], bits: u32, value: u32) -> u32 {
     let mut node = 1;
     for at in (0..bits).rev() {
         node = node << 1 | adaptive(coder, &mut chances[node as usize], value >> at & 1);
@@ -56,15 +69,18 @@ pub struct Model {
     /// Whether the last steps were matches, newest in bit 0.
     history: usize,
     last_distance: usize,
-    is_match: [u16; 8 * 4],
-    is_repeat: [u16; 8],
-    literals: Vec<u16>,
-    lengths: [[u16; 256]; 2],
+    is_match: [u32; 8 * 4],
+    is_repeat: [u32; 8],
+    literals: Vec<u32>,
+    /// Literals right after a match, which differ from what it would have
+    /// copied next: that byte guides them while it is right.
+    guided: Vec<u32>,
+    lengths: [[u32; 256]; 2],
     /// Bit count of a distance, by match length.
-    sizes: [[u16; 32]; 4],
+    sizes: [[u32; 32]; 4],
     /// The bits after the leading one, for each size.
-    high: [[u16; 4]; 32],
-    low: [u16; 1 << LOW_BITS],
+    high: [[u32; 4]; 32],
+    low: [u32; 1 << LOW_BITS],
 }
 
 impl Default for Model {
@@ -75,6 +91,7 @@ impl Default for Model {
             is_match: [HALF; 32],
             is_repeat: [HALF; 8],
             literals: vec![HALF; 256 * 256],
+            guided: vec![HALF; 32 * 768],
             lengths: [[HALF; 256]; 2],
             sizes: [[HALF; 32]; 4],
             high: [[HALF; 4]; 32],
@@ -84,8 +101,21 @@ impl Default for Model {
 }
 
 impl Model {
-    /// Codes the step at output position `at`, after the byte `previous`.
-    pub fn step(&mut self, coder: &mut impl Coder, at: usize, previous: u8, step: Step) -> Step {
+    /// How far back the last match copied from.
+    pub fn last_distance(&self) -> usize {
+        self.last_distance
+    }
+
+    /// Codes the step at output position `at`, after the byte `previous`;
+    /// `guess` is the byte the last match would copy here.
+    pub fn step(
+        &mut self,
+        coder: &mut impl Coder,
+        at: usize,
+        previous: u8,
+        guess: u8,
+        step: Step,
+    ) -> Step {
         let (kind, byte, length, distance) = match step {
             Step::Literal(byte) => (0, byte, MIN_MATCH, 1),
             Step::Match { length, distance } => (1, 0, length, distance),
@@ -93,6 +123,19 @@ impl Model {
         let state = self.history & 7;
         let kind = adaptive(coder, &mut self.is_match[state * 4 + at % 4], kind);
         self.history = self.history << 1 | kind as usize;
+        if kind == 0 && state & 1 == 1 {
+            let context = &mut self.guided[(previous as usize >> 3) * 768..][..768];
+            let mut node = 1usize;
+            let mut right = true;
+            for bit in (0..8).rev() {
+                let guessed = (guess as usize >> bit) & 1;
+                let row = if right { 256 * (1 + guessed) } else { 0 };
+                let coded = adaptive(coder, &mut context[row + node], byte as u32 >> bit & 1);
+                right &= coded as usize == guessed;
+                node = node << 1 | coded as usize;
+            }
+            return Step::Literal(node as u8);
+        }
         if kind == 0 {
             let context = &mut self.literals[previous as usize * 256..][..256];
             return Step::Literal(tree(coder, context, 8, byte as u32) as u8);
@@ -125,13 +168,13 @@ impl Model {
             );
         while left > LOW_BITS {
             left -= 1;
-            out = out << 1 | coder.code(HALF, value >> left & 1);
+            out = out << 1 | coder.code(2048, value >> left & 1);
         }
         if left == LOW_BITS {
             out = out << left | tree(coder, &mut self.low, left, value & ((1 << left) - 1));
         } else {
             for at in (0..left).rev() {
-                out = out << 1 | coder.code(HALF, value >> at & 1);
+                out = out << 1 | coder.code(2048, value >> at & 1);
             }
         }
         out
@@ -159,8 +202,8 @@ impl Decoder<'_> {
 }
 
 impl Coder for Decoder<'_> {
-    fn code(&mut self, chance: u16, _: u32) -> u32 {
-        let bound = (self.range >> 11) * chance as u32;
+    fn code(&mut self, chance: u32, _: u32) -> u32 {
+        let bound = (self.range >> 12) * chance;
         let bit = (self.code >= bound) as u32;
         if bit == 0 {
             self.range = bound;
@@ -176,11 +219,113 @@ impl Coder for Decoder<'_> {
     }
 }
 
-/// Unpacks what `tools/pack.rs` wrote: the length (u32, little endian) and
-/// the coded steps. `None` if a match reaches outside the data.
+/// The kind of machine code in the data, for [`filter`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Machine {
+    None = 0,
+    X86 = 1,
+    Arm64 = 2,
+}
+
+/// Makes the targets of calls and jumps absolute (`encode`) or relative again.
+/// The same function called from many places then looks the same everywhere.
+pub fn filter(data: &mut [u8], machine: Machine, encode: bool) {
+    match machine {
+        Machine::None => {}
+        Machine::X86 => filter_x86(data, encode),
+        Machine::Arm64 => filter_arm64(data, encode),
+    }
+}
+
+fn filter_x86(data: &mut [u8], encode: bool) {
+    let size = data.len() as i64;
+    let mut at = 0;
+    while at + 6 <= data.len() {
+        let (opcode, next) = (data[at], data[at + 1]);
+        let field = match opcode {
+            0xe8 | 0xe9 => at + 1,
+            // `jcc`, and `lea`/`mov` relative to the instruction pointer.
+            0x0f if next & 0xf0 == 0x80 => at + 2,
+            0x8d | 0x8b | 0x89 if next & 0xc7 == 0x05 => at + 2,
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let here = field as i64;
+        let bytes = &mut data[field..field + 4];
+        // Absolute targets are stored big endian: their high bytes repeat.
+        if encode {
+            let value = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64;
+            let moved = if value >= -here && value < size - here {
+                value + here
+            } else if value >= size - here && value < size {
+                value - size
+            } else {
+                value
+            };
+            bytes.copy_from_slice(&(moved as i32).to_be_bytes());
+        } else {
+            let value = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as i64;
+            let moved = if value >= 0 && value < size {
+                value - here
+            } else if value >= -here && value < 0 {
+                value + size
+            } else {
+                value
+            };
+            bytes.copy_from_slice(&(moved as i32).to_le_bytes());
+        }
+        at = field + 4;
+    }
+}
+
+fn filter_arm64(data: &mut [u8], encode: bool) {
+    let (words, _) = data.as_chunks_mut::<4>();
+    for (index, bytes) in words.iter_mut().enumerate() {
+        let word = u32::from_le_bytes(*bytes);
+        let here = index as u32;
+        // `bl` counts words and `adrp` pages, both from where they are.
+        let new = if word >> 26 == 0b10_0101 {
+            let target = if encode {
+                word.wrapping_add(here)
+            } else {
+                word.wrapping_sub(here)
+            };
+            0b10_0101 << 26 | target & 0x03ff_ffff
+        } else if word & 0x9f00_0000 == 0x9000_0000 {
+            let page = (word >> 5 & 0x7_ffff) << 2 | word >> 29 & 3;
+            let moved = if encode {
+                page.wrapping_add(here >> 10)
+            } else {
+                page.wrapping_sub(here >> 10)
+            } & 0x1f_ffff;
+            word & 0x9f00_001f | (moved >> 2) << 5 | (moved & 3) << 29
+        } else {
+            word
+        };
+        *bytes = new.to_le_bytes();
+    }
+}
+
+/// Unpacks what `tools/pack.rs` wrote: the length (u32, little endian), the
+/// [`Machine`] and the coded steps. `None` if a match reaches outside the data.
 pub fn unpack(packed: &[u8]) -> Option<Vec<u8>> {
     let (length, input) = packed.split_first_chunk()?;
-    let mut out = vec![0; u32::from_le_bytes(*length) as usize];
+    let (&machine, input) = input.split_first()?;
+    let machine = match machine {
+        0 => Machine::None,
+        1 => Machine::X86,
+        2 => Machine::Arm64,
+        _ => return None,
+    };
+    let mut out = decode(u32::from_le_bytes(*length) as usize, input)?;
+    filter(&mut out, machine, false);
+    Some(out)
+}
+
+fn decode(length: usize, input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0; length];
     let mut decoder = Decoder {
         input,
         range: u32::MAX,
@@ -190,9 +335,12 @@ pub fn unpack(packed: &[u8]) -> Option<Vec<u8>> {
         decoder.code = decoder.code << 8 | decoder.byte();
     }
     let mut model = Model::default();
-    let (mut at, mut previous) = (0, 0);
+    let (mut at, mut previous) = (0usize, 0);
     while at < out.len() {
-        match model.step(&mut decoder, at, previous, Step::Literal(0)) {
+        let guess = at
+            .checked_sub(model.last_distance())
+            .map_or(0, |from| out[from]);
+        match model.step(&mut decoder, at, previous, guess, Step::Literal(0)) {
             Step::Literal(byte) => {
                 out[at] = byte;
                 at += 1;

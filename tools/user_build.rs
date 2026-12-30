@@ -169,9 +169,6 @@ pub fn pack_arch_initramfs(
     let check_path = target_dir.join(target).join("release").join("iron-check");
     let check_data =
         fs::read(&check_path).unwrap_or_else(|e| panic!("read {}: {e}", check_path.display()));
-    let shell_path = target_dir.join(target).join("release").join("iron-shell");
-    let shell_data =
-        fs::read(&shell_path).unwrap_or_else(|e| panic!("read {}: {e}", shell_path.display()));
     let browser_data = build_browser(repo_root, out_dir, target, rustflags);
 
     let nettools_data = build_nettools(repo_root, out_dir, target, rustflags);
@@ -201,9 +198,9 @@ pub fn pack_arch_initramfs(
     cpio_entry(
         &mut archive,
         next_ino(),
-        0o100_755,
+        0o120_777,
         "bin/iron-shell",
-        &shell_data,
+        b"ironbox",
     );
     cpio_entry(
         &mut archive,
@@ -334,6 +331,14 @@ pub fn pack_arch_initramfs(
     }
     cpio_entry(&mut archive, 0, 0, "TRAILER!!!", &[]);
 
-    fs::write(out_dir.join("initramfs-arch.pack"), pack::pack(&archive))
-        .expect("write initramfs-arch.pack");
+    let machine = match target.split('-').next() {
+        Some("x86_64" | "i686") => pack::Machine::X86,
+        Some("aarch64") => pack::Machine::Arm64,
+        _ => pack::Machine::None,
+    };
+    fs::write(
+        out_dir.join("initramfs-arch.pack"),
+        pack::pack(&archive, machine),
+    )
+    .expect("write initramfs-arch.pack");
 }

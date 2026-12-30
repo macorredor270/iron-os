@@ -158,6 +158,16 @@ fn own(process: &Process, path: &str) -> String {
 
 /// The path a relative name means when it starts inside `/proc`.
 pub(super) fn absolute(process: &Process, dirfd: u64, path: String) -> String {
+    // The usual names of the process's own descriptors.
+    match path.as_str() {
+        "/dev/stdin" => return String::from("/proc/self/fd/0"),
+        "/dev/stdout" => return String::from("/proc/self/fd/1"),
+        "/dev/stderr" => return String::from("/proc/self/fd/2"),
+        _ => {}
+    }
+    if let Some(number) = path.strip_prefix("/dev/fd/") {
+        return format!("/proc/self/fd/{number}");
+    }
     if path.starts_with('/') || path.is_empty() {
         return path;
     }
