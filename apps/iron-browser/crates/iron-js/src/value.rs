@@ -1052,8 +1052,8 @@ pub struct Heap {
     mapped_args: BTreeMap<ObjId, (Rc<ScopeEnv>, Vec<Option<u16>>)>,
     /// The lowest and the highest of them.
     mapped_ids: (ObjId, ObjId),
-    /// Shapes of `Array.prototype` and `Object.prototype` seen with no index.
-    bare: Cell<Option<(u32, u32)>>,
+    /// Shapes of prototypes, upwards, seen to have no index.
+    bare: Cell<[u32; 4]>,
     /// What the host put behind an object, such as which node it stands for.
     /// Apart from the properties: page code cannot reach or forge it.
     pub(crate) handles: BTreeMap<ObjId, u64>,
@@ -1090,7 +1090,7 @@ impl Heap {
             extras: Extras::default(),
             mapped_args: BTreeMap::new(),
             mapped_ids: (ObjId::MAX, 0),
-            bare: Cell::new(None),
+            bare: Cell::new([0; 4]),
             handles: BTreeMap::new(),
             internals: BTreeMap::new(),
             intrinsics: Vec::new(),
@@ -2142,24 +2142,29 @@ impl Heap {
 
     /// Whether no prototype of `id` has an index property: a hole is then absent.
     pub(crate) fn bare_prototypes(&self, id: ObjId) -> bool {
-        let (array, object) = (Proto::Array.id(), Proto::Object.id());
-        // Nearly always these two, as they were the last time.
-        if self.prototype(id) == Some(array)
-            && self.prototype(array) == Some(object)
-            && self.prototype(object).is_none()
-            && let (Some(array), Some(object)) = (self.layout(array), self.layout(object))
-        {
-            let shapes = (array, object);
-            if self.bare.get() == Some(shapes)
-                && matches!(self.get(Proto::Array.id()), Some(Object::Array(e)) if e.is_empty())
-            {
-                return true;
+        // Nearly always the same few, as they were the last time: no shape
+        // says it is another one's.
+        let mut shapes = [0; 4];
+        let mut above = self.prototype(id);
+        for shape in &mut shapes {
+            let Some(owner) = above else { break };
+            let empty = !matches!(self.get(owner), Some(Object::Array(e)) if !e.is_empty());
+            match self.layout(owner) {
+                Some(found) if found != 0 && empty => *shape = found,
+                _ => return self.are_bare(id),
             }
-            let bare = self.are_bare(id);
-            self.bare.set(bare.then_some(shapes));
-            return bare;
+            above = self.prototype(owner);
         }
-        self.are_bare(id)
+        if above.is_some() {
+            return self.are_bare(id);
+        }
+        if self.bare.get() != shapes {
+            if !self.are_bare(id) {
+                return false;
+            }
+            self.bare.set(shapes);
+        }
+        true
     }
 
     fn are_bare(&self, id: ObjId) -> bool {
