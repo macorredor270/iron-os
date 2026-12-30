@@ -7,9 +7,27 @@ use crate::terminal::{self, Cell, Shape};
 pub(crate) enum Content {
     /// Boxed: the browser state is about 1 KiB, a terminal much less.
     Browser(Box<Gui>),
+    /// A browser whose page is another process's ([`crate::remote`]).
+    Page(Remote),
     Terminal(Box<Terminal>),
     Files(Files),
     Settings(Settings),
+}
+
+/// What the desktop knows of such a page.
+pub(crate) struct Remote {
+    /// The size last asked of it.
+    pub(crate) size: (i32, i32),
+    pub(crate) url: String,
+    /// A text field has the keyboard.
+    pub(crate) typing: bool,
+    /// Why there is no page any more.
+    pub(crate) ended: Option<String>,
+}
+
+/// The size a page is given for window content `r`: the browser has a minimum.
+pub(crate) fn page_size(r: Rect) -> (i32, i32) {
+    (r.w.clamp(200, 4096), r.h.clamp(150, 4096))
 }
 
 pub(crate) struct Window {
@@ -77,7 +95,7 @@ impl Window {
     /// The application icon, for the title bar and the taskbar.
     pub(crate) fn icon(&self) -> &'static icons::Icon {
         match self.content {
-            Content::Browser(_) => &icons::BROWSER,
+            Content::Browser(_) | Content::Page(_) => &icons::BROWSER,
             Content::Terminal(_) => &icons::TERMINAL,
             Content::Files(_) => &icons::FOLDER,
             Content::Settings(_) => &icons::GEAR,
@@ -86,7 +104,7 @@ impl Window {
 
     pub(crate) fn app(&self) -> apps::App {
         match self.content {
-            Content::Browser(_) => apps::App::Browser,
+            Content::Browser(_) | Content::Page(_) => apps::App::Browser,
             Content::Terminal(_) => apps::App::Terminal,
             Content::Files(_) => apps::App::Files,
             Content::Settings(_) => apps::App::Settings,
@@ -100,13 +118,13 @@ impl Window {
             Content::Files(_) | Content::Settings(_) => self.dirty = true,
             Content::Browser(gui) if relayout => {
                 // The browser has a minimum size of its own.
-                let want = (r.w.clamp(200, 4096), r.h.clamp(150, 4096));
-                if gui.size() != want {
+                if gui.size() != page_size(r) {
                     gui.handle(Event::Resize(r.w, r.h), &mut NoLoader);
                     self.dirty = true;
                 }
             }
-            Content::Browser(_) => {}
+            // `take_actions` tells a page in another process.
+            Content::Browser(_) | Content::Page(_) => {}
             Content::Terminal(t) => {
                 let cols = (((r.w - 2 * TERM_PAD) / CELL_W).max(10)) as usize;
                 let rows = (((r.h - 2 * TERM_PAD) / CELL_H).max(3)) as usize;
@@ -174,6 +192,8 @@ impl Window {
                     }
                 }
             }
+            // `page_update` brought its pixels.
+            Content::Page(_) => {}
             Content::Files(_) | Content::Settings(_) => {
                 // Room for the taller settings headings.
                 let extra = match self.content {
@@ -437,6 +457,12 @@ impl Window {
             alpha: 255,
             radius: [0; 4],
         }]);
+        if let Content::Page(page) = &self.content {
+            let message = page.ended.as_deref().unwrap_or("Cargando la página…");
+            ui::text(c, cr.x + 16, cr.y + 8, 24, message, theme.text, false);
+            c.paint(&[DisplayItem::ClipEnd]);
+            return;
+        }
         if matches!(self.content, Content::Files(_) | Content::Settings(_)) {
             self.draw_list(c, inside, cr, cfg);
             c.paint(&[DisplayItem::ClipEnd]);

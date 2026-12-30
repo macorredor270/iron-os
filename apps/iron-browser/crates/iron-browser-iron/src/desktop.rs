@@ -20,6 +20,7 @@ use iron_desktop::{Action, Desktop, Input};
 use iron_rt::sys;
 
 use crate::VfsLoader;
+use crate::pages::Pages;
 use crate::window::Screen;
 
 const SIGINT: usize = 2;
@@ -29,6 +30,7 @@ const CLOCK_MONOTONIC: usize = 1;
 /// termios local flags the window replaces with its own edit line.
 /// Interrupt character (VINTR) written to the master for Ctrl-C.
 const CTRL_C: u8 = 0x03;
+const FD_CLOEXEC: usize = 1;
 const CONFIG: &str = "/etc/iron/desktop.conf";
 
 /// The shell of one terminal window.
@@ -116,6 +118,8 @@ fn spawn_on_pty(window: u32) -> Result<Shell, String> {
         sys::exit_group(127);
     }
     close_fd(slave);
+    // Later shells and page processes must not hold it open.
+    let _ = sys::fcntl(master, sys::F_SETFD, FD_CLOEXEC);
     let flags = sys::fcntl(master, sys::F_GETFL, 0).unwrap_or(0);
     let _ = sys::fcntl(master, sys::F_SETFL, flags | sys::O_NONBLOCK);
     Ok(Shell {
@@ -292,6 +296,58 @@ fn executable(path: &str) -> bool {
         .is_ok_and(|s| s.mode & 0o170_000 == 0o100_000 && s.mode & 0o111 != 0)
 }
 
+pub(crate) fn now_ms() -> u64 {
+    sys::clock_gettime(CLOCK_MONOTONIC)
+        .map_or(0, |t| t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000)
+}
+
+/// Frames with a moved pointer in each report.
+const REPORT: u64 = 100;
+/// A turn of the loop longer than this is reported on its own.
+const STALL_MS: u64 = 250;
+
+/// How long the pointer waits for the loop, measured inside the system and
+/// written to the console.
+#[derive(Default)]
+struct Meter {
+    frames: u64,
+    latency: (u64, u64),
+    intervals: u64,
+    interval: (u64, u64),
+    last: Option<u64>,
+}
+
+impl Meter {
+    /// A frame with a moved pointer is on screen; its input can have been
+    /// waiting since `since`.
+    fn frame(&mut self, since: u64) {
+        let now = now_ms();
+        let add = |(sum, worst): &mut (u64, u64), v: u64| {
+            *sum += v;
+            *worst = (*worst).max(v);
+        };
+        self.frames += 1;
+        add(&mut self.latency, now.saturating_sub(since));
+        if let Some(last) = self.last.replace(now) {
+            self.intervals += 1;
+            add(&mut self.interval, now.saturating_sub(last));
+        }
+        if self.frames == REPORT {
+            crate::err(&format!(
+                "iron-desktop: puntero {REPORT} fotogramas: latencia media {} ms, peor {} ms; intervalo medio {} ms, peor {} ms\n",
+                self.latency.0 / self.frames,
+                self.latency.1,
+                self.interval.0 / self.intervals.max(1),
+                self.interval.1,
+            ));
+            *self = Meter {
+                last: self.last,
+                ..Meter::default()
+            };
+        }
+    }
+}
+
 /// A folder being read for a file window, a piece per turn of the loop.
 struct Listing {
     window: u32,
@@ -349,7 +405,7 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     let mice = sys::openat(
         sys::AT_FDCWD,
         "/dev/input/mice",
-        sys::O_RDONLY | sys::O_NONBLOCK,
+        sys::O_RDONLY | sys::O_NONBLOCK | sys::O_CLOEXEC,
         0,
     )
     .ok();
@@ -363,6 +419,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         desktop.load_config(String::from_utf8_lossy(&bytes).into_owned());
     }
     desktop.set_executable(executable);
+    // Input and drawing never wait for a page: each has its own process.
+    desktop.isolate_pages();
+    let mut pages = Pages::default();
     let mut listings: Vec<Listing> = Vec::new();
     desktop.set_clock(&clock());
     let mut shells: Vec<Shell> = Vec::new();
@@ -375,6 +434,11 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     let (mut px, mut py) = (w / 2, h / 2);
     let mut buttons = 0u8;
     let mut running = true;
+    let mut meter = Meter::default();
+    // When the last sleep ended, and the earliest the input of this turn can
+    // have arrived; `moved` carries that to the frame which shows it.
+    let mut woke = now_ms();
+    let mut moved = None;
     while running {
         let (frame, damage) = desktop.frame();
         for r in damage {
@@ -386,6 +450,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 r.w as usize,
                 r.h as usize,
             );
+        }
+        if let Some(since) = moved.take() {
+            meter.frame(since);
         }
         let mut fds = Vec::with_capacity(2 + shells.len());
         fds.push(sys::PollFd {
@@ -405,11 +472,7 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
                 revents: 0,
             });
         }
-        fds.extend(loader.socket_fds().map(|(fd, write)| sys::PollFd {
-            fd: fd as i32,
-            events: if write { sys::POLLOUT } else { sys::POLLIN },
-            revents: 0,
-        }));
+        pages.poll_fds(&mut fds);
         // Sleep until the clock changes, or a second when meters are shown.
         let mut wait = if desktop.wants_meters() || !zombies.is_empty() {
             1000
@@ -430,18 +493,25 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
         if !listings.is_empty() {
             wait = 0;
         }
-        // Pages in browser windows: their timers, sockets and deadlines.
-        let tick = desktop.tick_pages(loader);
-        if let Some(next) = tick.next {
-            wait = wait.min(next);
+        // A closed page has a deadline to leave.
+        if pages.waiting() {
+            wait = wait.min(100);
         }
-        if let Some(limit) = loader.rest_limit(tick.redrawn) {
-            wait = wait.min(limit);
+        let asleep = now_ms();
+        if asleep - woke > STALL_MS {
+            let ms = asleep - woke;
+            crate::err(&format!("iron-desktop: el bucle estuvo ocupado {ms} ms\n"));
         }
         let _ = sys::ppoll(&mut fds, Some(wait));
-        if let Ok(t) = sys::clock_gettime(CLOCK_MONOTONIC) {
-            desktop.tick(t.sec as u64 * 1000 + t.nsec as u64 / 1_000_000);
+        let now = now_ms();
+        // Input found without sleeping was waiting for the previous turn.
+        let since = if now - asleep > 1 { now } else { woke };
+        woke = now;
+        // Rest is not a slow frame.
+        if now - asleep > STALL_MS {
+            meter.last = None;
         }
+        desktop.tick(now);
         let mut inputs = Vec::new();
         if fds[0].revents != 0 {
             let mut buf = [0u8; 64];
@@ -552,10 +622,16 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
             }
         }
         for input in inputs {
+            if matches!(input, Input::Move(..)) {
+                moved = Some(since);
+            }
             desktop.handle(input, loader);
         }
+        // Frames the pages finished; their answers go out with the actions.
+        pages.turn(&mut desktop);
         for action in desktop.take_actions() {
             match action {
+                Action::Page(..) | Action::ClosePage(_) => pages.act(&mut desktop, action),
                 Action::SpawnShell(id) => match spawn_shell(id) {
                     Ok(s) => {
                         crate::err(&format!(
@@ -698,6 +774,7 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
             }
         }
     }
+    pages.end();
     for mut s in shells {
         s.close();
         let _ = sys::kill(s.pid, SIGHUP);

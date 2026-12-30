@@ -99,6 +99,7 @@ fn list_dir(path: &str) -> Option<Vec<browser::DirEntry>> {
 
 mod desktop;
 mod net;
+mod pages;
 mod window;
 
 /// Files from the VFS and web pages over the IRON kernel network.
@@ -631,6 +632,15 @@ fn main() -> i32 {
 
 extern "C" fn run() -> i32 {
     let name = iron_rt::args().next().unwrap_or("");
+    // One browser window of the desktop, started by it.
+    if iron_rt::args().nth(1) == Some("--page")
+        && let Some(path) = iron_rt::args().nth(2)
+    {
+        return pages::serve(&mut VfsLoader::new(None), path).unwrap_or_else(|e| {
+            err(&format!("iron-browser: página: {e}\n"));
+            1
+        });
+    }
     if name.rsplit('/').next() == Some("iron-desktop") || iron_rt::args().any(|a| a == "--desktop")
     {
         return run_desktop();

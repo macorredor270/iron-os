@@ -24,6 +24,7 @@ mod launcher;
 mod logo_shape;
 mod notices;
 pub mod popup;
+pub mod remote;
 pub mod settings;
 mod shadow;
 pub mod stats;
@@ -46,7 +47,7 @@ use iron_paint::{Canvas, DisplayItem, logo};
 use popup::{Choice, Popup};
 use settings::Settings;
 use ui::{GAP_L, GAP_M, GAP_S, LIST_ROW, Line, Mark, RADIUS_S, State};
-use window::{Content, Window, content_rect, title_box, title_rect};
+use window::{Content, Remote, Window, content_rect, page_size, title_box, title_rect};
 
 pub use iron_layout::Rect;
 pub use terminal::Terminal;
@@ -146,6 +147,11 @@ pub enum Action {
     /// A change asked for in file window `id`; answer with
     /// [`Desktop::files_done`].
     Files(u32, Request),
+    /// Tell the page process of browser window `id`, starting it on
+    /// [`remote::Request::Open`] (see [`Desktop::isolate_pages`]).
+    Page(u32, remote::Request),
+    /// Browser window `id` was closed: end its page process.
+    ClosePage(u32),
 }
 
 /// Folder of pictures opened by the "Imágenes" launcher: the browser shows
@@ -183,6 +189,8 @@ pub struct Desktop {
     /// In focus order: the last one that shows has the focus.
     windows: Vec<Window>,
     closed: Vec<Gui>,
+    /// Browser pages live in processes of the host.
+    isolated: bool,
     next_id: u32,
     pointer: (i32, i32),
     drag: Option<Drag>,
@@ -284,6 +292,7 @@ impl Desktop {
             height,
             windows: Vec::new(),
             closed: Vec::new(),
+            isolated: false,
             next_id: 1,
             pointer: (width / 2, height / 2),
             drag: None,
@@ -337,9 +346,16 @@ impl Desktop {
         self.shadow = shadow::Shadow::new(self.config.radius);
         self.bar_mask = damage::corner_mask(self.bar_radius(), 1);
         for w in &mut self.windows {
-            if let Content::Browser(gui) = &mut w.content {
-                gui.set_light(self.config.light);
-                w.dirty = true;
+            match &mut w.content {
+                Content::Browser(gui) => {
+                    gui.set_light(self.config.light);
+                    w.dirty = true;
+                }
+                Content::Page(_) => {
+                    let light = remote::Request::Light(self.config.light);
+                    self.actions.push(Action::Page(w.id, light));
+                }
+                _ => {}
             }
         }
         self.arrange();
@@ -653,7 +669,118 @@ impl Desktop {
 
     /// Requests made since the last call.
     pub fn take_actions(&mut self) -> Vec<Action> {
+        // Pages whose window changed size since they were last told.
+        let border = self.config.border;
+        for w in self.windows.iter_mut().filter(|_| !self.hold) {
+            if let Content::Page(page) = &mut w.content
+                && page.ended.is_none()
+            {
+                let size = page_size(content_rect(w.rect, border));
+                if page.size != size {
+                    page.size = size;
+                    let resize = Event::Resize(size.0, size.1);
+                    let request = remote::Request::Event(resize);
+                    self.actions.push(Action::Page(w.id, request));
+                }
+            }
+        }
         core::mem::take(&mut self.actions)
+    }
+
+    /// Browser windows opened from now on have no page here: the host runs
+    /// each one in a process ([`Action::Page`]), so none can stop the desktop.
+    pub fn isolate_pages(&mut self) {
+        self.isolated = true;
+    }
+
+    /// The page of window `id` changed: `read` copies from the shared buffer
+    /// (at an offset) into the window's picture.
+    pub fn page_update(
+        &mut self,
+        id: u32,
+        update: &remote::Update,
+        read: &mut dyn FnMut(usize, &mut [u8]) -> bool,
+    ) {
+        let (border, screen) = (self.config.border, self.screen());
+        let fill = self.config.theme.background;
+        let Some(w) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return;
+        };
+        let Content::Page(page) = &mut w.content else {
+            return;
+        };
+        (page.url, page.typing) = (update.url.clone(), update.typing);
+        // The page may write again once this is read.
+        self.actions.push(Action::Page(id, remote::Request::Ack));
+        let hover = if update.link {
+            Hover::Link
+        } else {
+            Hover::Nothing
+        };
+        w.shown = Some((hover, String::new()));
+        let titled = w.title != update.title;
+        if titled {
+            w.title.clone_from(&update.title);
+        }
+        let outer = w.rect;
+        let (width, height) = (update.width, update.height);
+        if w.canvas
+            .as_ref()
+            .is_none_or(|c| (c.width as i32, c.height as i32) != (width, height))
+        {
+            w.canvas = Canvas::new(width, height, fill).ok();
+        }
+        let content = content_rect(outer, border);
+        if let Some(canvas) = &mut w.canvas {
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            };
+            for r in &update.rects {
+                let Some(r) = damage::intersect(*r, bounds) else {
+                    continue;
+                };
+                for range in remote::rows(canvas.width, r) {
+                    let at = range.start;
+                    if !read(at, &mut canvas.pixels[range]) {
+                        return;
+                    }
+                }
+                let shown = Rect {
+                    x: content.x + r.x,
+                    y: content.y + r.y,
+                    ..r
+                };
+                if let Some(d) = damage::intersect(shown, content) {
+                    damage::add(&mut self.damage, screen, d);
+                }
+            }
+        }
+        if titled {
+            self.damage(title_rect(outer, border));
+            self.damage_bars();
+        }
+    }
+
+    /// The browser of window `id` quit.
+    pub fn page_closed(&mut self, id: u32) {
+        if let Some(i) = self.windows.iter().position(|w| w.id == id) {
+            self.close(i);
+        }
+    }
+
+    /// The page process of window `id` is gone: the window stays, and says so.
+    pub fn page_ended(&mut self, id: u32, message: &str) {
+        if let Some(w) = self.window_mut(id)
+            && let Content::Page(page) = &mut w.content
+        {
+            page.ended = Some(String::from(message));
+            w.canvas = None;
+            let rect = w.rect;
+            self.damage(rect);
+        }
     }
 
     /// Pixels still to rise for something opening since `start`, easing out.
@@ -716,12 +843,40 @@ impl Desktop {
     /// Opens a browser window on `address`.
     pub fn open_browser(&mut self, address: &str, loader: &mut dyn Loader) -> u32 {
         let rect = self.cascade(900, 620);
+        if self.isolated {
+            return self.open_page(rect, address);
+        }
         let c = content_rect(rect, self.config.border);
         let mut gui = Gui::new(c.w, c.h, address, loader);
         // The hosts report when the button comes up.
         gui.releases = true;
         gui.set_light(self.config.light);
         self.add("Navegador", rect, Content::Browser(Box::new(gui)))
+    }
+
+    fn open_page(&mut self, rect: Rect, address: &str) -> u32 {
+        let page = Remote {
+            size: (0, 0),
+            url: String::from(address),
+            typing: false,
+            ended: None,
+        };
+        let id = self.add("Navegador", rect, Content::Page(page));
+        // The size the window got once it was arranged.
+        let border = self.config.border;
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == id)
+            && let Content::Page(page) = &mut w.content
+        {
+            page.size = page_size(content_rect(w.rect, border));
+            let open = remote::Request::Open {
+                width: page.size.0,
+                height: page.size.1,
+                light: self.config.light,
+                address: String::from(address),
+            };
+            self.actions.push(Action::Page(id, open));
+        }
+        id
     }
 
     /// Opens a terminal window and asks the host for its shell.
@@ -776,6 +931,7 @@ impl Desktop {
             Content::Terminal(t) if !t.exited => self.actions.push(Action::Hangup(w.id)),
             // No loader here: `tick_pages` ends its page.
             Content::Browser(gui) => self.closed.push(*gui),
+            Content::Page(_) => self.actions.push(Action::ClosePage(w.id)),
             _ => {}
         }
         self.arrange();
@@ -834,7 +990,10 @@ impl Desktop {
     }
 
     fn minimize(&mut self, id: u32) {
-        if let Some(w) = self.window_mut(id) {
+        // A page in another process only sends what changes: keep its pixels.
+        if let Some(w) = self.window_mut(id)
+            && !matches!(w.content, Content::Page(_))
+        {
             (w.canvas, w.shown) = (None, None);
         }
         self.scratch = Vec::new();
@@ -913,6 +1072,100 @@ mod tests {
             d.handle(Input::Key(Key::Enter), &mut Pages);
         }
         assert_eq!(d.take_actions(), [Action::Hangup(1), Action::Exit]);
+    }
+
+    /// Plays the host of an isolated desktop, the page running right here.
+    fn host(d: &mut Desktop, page: &mut Option<remote::Page>) -> Vec<Action> {
+        let mut inbox = remote::Inbox::default();
+        let mut others = Vec::new();
+        loop {
+            for action in d.take_actions() {
+                let Action::Page(_, request) = &action else {
+                    others.push(action);
+                    continue;
+                };
+                inbox.push(&request.encode());
+                let body = inbox.take().unwrap().unwrap();
+                match remote::Request::decode(&body).unwrap() {
+                    remote::Request::Open {
+                        width,
+                        height,
+                        light,
+                        address,
+                    } => {
+                        let new = remote::Page::new(width, height, light, &address, &mut Pages);
+                        *page = Some(new);
+                    }
+                    request => assert!(page.as_mut().unwrap().request(request, &mut Pages)),
+                }
+            }
+            let Some(page) = page else {
+                return others;
+            };
+            let Some(update) = page.update() else {
+                return others;
+            };
+            inbox.push(&remote::Reply::Update(update).encode());
+            let body = inbox.take().unwrap().unwrap();
+            let Some(remote::Reply::Update(update)) = remote::Reply::decode(&body) else {
+                panic!("not an update");
+            };
+            let pixels = page.pixels();
+            d.page_update(1, &update, &mut |at, out| {
+                out.copy_from_slice(&pixels[at..at + out.len()]);
+                true
+            });
+        }
+    }
+
+    #[test]
+    fn a_page_in_another_process_looks_the_same() {
+        let mut here = Desktop::new(1024, 768);
+        let mut there = Desktop::new(1024, 768);
+        there.isolate_pages();
+        let mut page = None;
+        assert_eq!(here.open_browser(HOME, &mut Pages), 1);
+        assert_eq!(there.open_browser(HOME, &mut Pages), 1);
+        host(&mut there, &mut page);
+        // A second window halves the first one: the page is told to resize.
+        for input in [
+            Input::Ctrl(1),
+            Input::Key(Key::Enter),
+            Input::Move(100, 300),
+            Input::Wheel(2),
+        ] {
+            for d in [&mut here, &mut there] {
+                d.handle(input.clone(), &mut Pages);
+            }
+            host(&mut there, &mut page);
+        }
+        for d in [&mut here, &mut there] {
+            d.tick(10_000);
+            d.tick(20_000);
+        }
+        host(&mut there, &mut page);
+        // The local page is drawn, and named, by `frame`.
+        here.frame();
+        there.frame();
+        assert_eq!(there.windows[0].title, here.windows[0].title);
+        assert!(there.frame == here.frame);
+        // Closing only asks: nothing waits for the page.
+        there.close(0);
+        assert_eq!(there.take_actions(), [Action::ClosePage(1)]);
+    }
+
+    #[test]
+    fn a_page_that_ends_leaves_a_closable_window() {
+        let mut d = Desktop::new(1024, 768);
+        d.isolate_pages();
+        d.open_browser(HOME, &mut Pages);
+        d.take_actions();
+        d.page_ended(1, "La página se ha detenido");
+        d.handle(Input::Key(Key::Down), &mut Pages);
+        d.frame();
+        assert!(d.take_actions().is_empty());
+        d.page_closed(1);
+        assert_eq!(d.window_count(), 0);
     }
 
     #[test]

@@ -11,6 +11,7 @@ impl Desktop {
         let w = &self.windows[i];
         let text = match &w.content {
             Content::Browser(gui) => Some(gui.browser.url.clone()),
+            Content::Page(page) => Some(page.url.clone()),
             Content::Files(f) => f.selection(),
             Content::Terminal(t) => Some(t.selected_text()),
             Content::Settings(_) => None,
@@ -58,11 +59,16 @@ impl Desktop {
             Content::Browser(gui)
                 if gui.browser.input.is_some() || gui.browser.editing.is_some() =>
             {
-                for c in text.chars().filter(|c| !c.is_control()).take(512) {
-                    self.browser_event(i, Event::Key(Key::Char(c)), loader);
-                }
+                self.type_page(i, &text, loader);
             }
+            Content::Page(page) if page.typing => self.type_page(i, &text, loader),
             _ => {}
+        }
+    }
+
+    fn type_page(&mut self, index: usize, text: &str, loader: &mut dyn Loader) {
+        for c in text.chars().filter(|c| !c.is_control()).take(512) {
+            self.browser_event(index, Event::Key(Key::Char(c)), loader);
         }
     }
 
@@ -351,6 +357,13 @@ impl Desktop {
     /// quits. Marks it dirty when what it shows changed.
     pub(crate) fn browser_event(&mut self, index: usize, ev: Event, loader: &mut dyn Loader) {
         let w = &mut self.windows[index];
+        if let Content::Page(page) = &w.content {
+            if page.ended.is_none() {
+                let request = remote::Request::Event(ev);
+                self.actions.push(Action::Page(w.id, request));
+            }
+            return;
+        }
         let Content::Browser(gui) = &mut w.content else {
             return;
         };
@@ -570,7 +583,7 @@ impl Desktop {
                     Content::Terminal(t) => t.scroll_by(-(n as isize) * 3),
                     Content::Files(f) => f.scroll(n as isize * 3),
                     Content::Settings(s) => s.scroll(n as isize),
-                    Content::Browser(_) => {
+                    Content::Browser(_) | Content::Page(_) => {
                         return self.browser_event(i, Event::Wheel(n), loader);
                     }
                 }
@@ -667,7 +680,9 @@ impl Desktop {
         let id = self.windows[i].id;
         let w = &mut self.windows[i];
         match &mut w.content {
-            Content::Browser(_) => self.browser_event(i, Event::Key(key), loader),
+            Content::Browser(_) | Content::Page(_) => {
+                self.browser_event(i, Event::Key(key), loader);
+            }
             Content::Settings(settings) => {
                 let text = settings.key(key, &self.config_text);
                 w.dirty = true;
