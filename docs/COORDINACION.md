@@ -17,7 +17,11 @@ Coordina Claude. Cada equipo trabaja solo en su copia y en su rama. El usuario h
 | **[JS]** | `agent/js`, `../iron-os-wt-js` | `apps/iron-browser/crates/iron-js/`, `docs/reports/EQUIPO-JS.md` |
 | **[KERNEL]** | `agent/node`, `../iron-os-wt-node` | `kernel/`, `userland/`, `platforms/`, `tests/linux/`, `tools/tests/`, `docs/reports/EQUIPO-KERNEL.md` |
 | **[NAVEGADOR]** | `agent/browser`, `../iron-os-wt-browser` | `apps/iron-browser/crates/` salvo `iron-js/`, `docs/reports/EQUIPO-NAVEGADOR.md` |
+| **[SHELL]** | `agent/shell`, `../iron-os-wt-shell` | `userland/iron-box/src/sh/`, `cmd/`, `shell.rs`, `applets.rs`, `names.rs`, `tools/tests/test-tools.sh`, `test-shells.sh`, `test-terminal.py`, `docs/reports/EQUIPO-SHELL.md` |
+| **[PANTALLA]** | `agent/display`, `../iron-os-wt-display` | `kernel/src/fb.rs`, código de framebuffer y ratón de `platforms/`, `docs/reports/EQUIPO-PANTALLA.md` |
+| **[DISCOS]** | `agent/storage`, `../iron-os-wt-storage` | `ext2`, `block`, `block_cache`, `virtio_blk`, `pci`, `ahci`, `nvme` de `platforms/`, `tools/tests/test-ext*`, `test-storage.sh`, `docs/reports/EQUIPO-DISCOS.md` |
 
+- [KERNEL] no toca los archivos de [SHELL], [PANTALLA] ni [DISCOS].
 - Las tres arquitecturas avanzan a la vez: una función está hecha cuando existe y pasa sus pruebas en x86-64, x86-32 y AArch64. `tools/check-parity.py` lista lo que falta.
 - `docs/PLAN.md`, `CHANGELOG.md`, los README y `web/` los actualiza el coordinador al unir, con lo que cada equipo anote en su informe.
 - Si necesitas un cambio fuera de tus archivos, pídelo en tu informe y sigue con otra cosa.

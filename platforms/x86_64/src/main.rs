@@ -739,7 +739,7 @@ fn start_graphics() {
         iron_core::pic::mask_line(1);
         fbcon::keyboard_defaults();
     } else {
-        match iron_core::fb::x86::bga_find() {
+        match iron_core::fb::x86::bga_find(mm::map_device, serial::write_str) {
             Some((physical, size, offset)) => match mm::map_framebuffer(physical, size) {
                 Some(base) => {
                     iron_core::fb::register(iron_core::fb::Adapter {
@@ -747,9 +747,11 @@ fn start_graphics() {
                         info: iron_core::fb::x86::info(),
                         set_graphics: iron_core::fb::x86::bga_set_graphics,
                     });
-                    serial::write_str(
-                        "[OK] Framebuffer: QEMU/Bochs display 1024x768x32 as /dev/fb0\n",
-                    );
+                    let mode = iron_core::fb::x86::info();
+                    serial::write_str(&alloc::format!(
+                        "[OK] Framebuffer: QEMU/Bochs display {}x{}x32 as /dev/fb0\n",
+                        mode.width, mode.height
+                    ));
                 }
                 None => serial::write_str("[FAIL] Framebuffer: cannot map video memory\n"),
             },
