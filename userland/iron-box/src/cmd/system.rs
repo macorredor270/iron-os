@@ -6,6 +6,7 @@ use super::*;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub fn environment() -> Vec<&'static str> {
     iron_rt::envs().filter(|e| !e.is_empty()).collect()
@@ -408,8 +409,49 @@ pub fn month_name(month: u32) -> &'static str {
     names[(month as usize + 11) % 12]
 }
 
-/// `strftime`, always UTC: there are no time zones yet.
+/// Seconds east of UTC at an instant, by `TZ` or `/etc/timezone`.
+pub fn local_offset(seconds: i64) -> i64 {
+    static READ: AtomicBool = AtomicBool::new(false);
+    if !READ.swap(true, Ordering::Relaxed) {
+        let env = environment();
+        let name = match lookup_env(&env, "TZ").filter(|v| !v.is_empty()) {
+            Some(name) => String::from(name),
+            None => read_all("/etc/timezone").map_or_else(|_| String::new(), |d| text(&d)),
+        };
+        let name = name.trim().trim_start_matches(':');
+        if !crate::zone::set_local(name) {
+            // `CET-1CEST,...`: the zones that use those letters.
+            let letters = name
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .map_or(name, |end| &name[..end]);
+            crate::zone::set_local(match letters {
+                "CET" => "Europe/Madrid",
+                "WET" => "Europe/Lisbon",
+                "EET" => "Europe/Athens",
+                "GMT" if name.contains("BST") => "Europe/London",
+                "EST" => "America/New_York",
+                "CST" => "America/Chicago",
+                "MST" => "America/Denver",
+                "PST" => "America/Los_Angeles",
+                "JST" => "Asia/Tokyo",
+                _ => "UTC",
+            });
+        }
+    }
+    crate::zone::local_offset(seconds.saturating_mul(1000)) * 60
+}
+
+/// From now on this process shows and reads dates in UTC (`date -u`).
+fn use_utc() {
+    local_offset(0);
+    crate::zone::set_local("UTC");
+}
+
+/// `strftime` in the local zone.
 pub fn format_date(seconds: i64, format: &str) -> String {
+    let instant = seconds;
+    let offset = local_offset(seconds);
+    let seconds = seconds.saturating_add(offset);
     let days = seconds.div_euclid(86400);
     let rest = seconds.rem_euclid(86400);
     let (year, month, day) = civil(days);
@@ -448,7 +490,7 @@ pub fn format_date(seconds: i64, format: &str) -> String {
             Some('M') => format!("{minute:02}"),
             Some('S') => format!("{second:02}"),
             Some('N') => String::from("000000000"),
-            Some('s') => format!("{seconds}"),
+            Some('s') => format!("{instant}"),
             Some('F') => format!("{year}-{month:02}-{day:02}"),
             Some('D') => format!("{month:02}/{day:02}/{:02}", year % 100),
             Some('T') => format!("{hour:02}:{minute:02}:{second:02}"),
@@ -460,8 +502,42 @@ pub fn format_date(seconds: i64, format: &str) -> String {
             Some('a') => short(day_name()),
             Some('B') => String::from(month_name(month)),
             Some('b' | 'h') => short(month_name(month)),
-            Some('Z') => String::from("UTC"),
-            Some('z') => String::from("+0000"),
+            Some('Z') => crate::zone::abbreviation(instant.saturating_mul(1000)),
+            Some('z' | ':') => {
+                let colon = if spec == Some(':') {
+                    chars.next();
+                    ":"
+                } else {
+                    ""
+                };
+                let sign = if offset < 0 { '-' } else { '+' };
+                let minutes = offset.abs() / 60;
+                format!("{sign}{:02}{colon}{:02}", minutes / 60, minutes % 60)
+            }
+            Some('P') => String::from(if hour < 12 { "am" } else { "pm" }),
+            Some('c') => format_date(instant, "%a %b %e %H:%M:%S %Y"),
+            Some('x') => format!("{month:02}/{day:02}/{:02}", year % 100),
+            Some('X') => format!("{hour:02}:{minute:02}:{second:02}"),
+            Some('r') => format_date(instant, "%I:%M:%S %p"),
+            Some('q') => format!("{}", (month + 2) / 3),
+            Some('U') => format!(
+                "{:02}",
+                (days - days_from_civil(year, 1, 1) + 7 - (weekday as i64 + 1) % 7) / 7
+            ),
+            Some('W') => format!(
+                "{:02}",
+                (days - days_from_civil(year, 1, 1) + 7 - weekday as i64) / 7
+            ),
+            // The week of the year that holds this week's Thursday.
+            Some(kind @ ('V' | 'G' | 'g')) => {
+                let thursday = days - weekday as i64 + 3;
+                let (of, ..) = civil(thursday);
+                match kind {
+                    'V' => format!("{:02}", (thursday - days_from_civil(of, 1, 1)) / 7 + 1),
+                    'G' => format!("{of}"),
+                    _ => format!("{:02}", of % 100),
+                }
+            }
             Some('%') => String::from("%"),
             Some('n') => String::from("\n"),
             Some('t') => String::from("\t"),
@@ -481,39 +557,180 @@ pub fn now() -> i64 {
     sys::clock_gettime(0).map_or(0, |t| t.sec as i64)
 }
 
-/// `@seconds`, `now`, or `[YYYY-MM-DD] [HH:MM[:SS]]`, in UTC.
+/// `@seconds`, `[YYYY-MM-DD] [HH:MM[:SS]]`, `now`, `yesterday`, weekdays and
+/// steps such as `+2 days`, `next month` or `3 hours ago`, in the local zone
+/// unless the text ends in `UTC`, `Z` or `+HH:MM`.
 pub fn parse_date(text: &str) -> Option<i64> {
-    let text = text.trim().trim_end_matches(" UTC").trim_end_matches('Z');
+    let text = text.trim();
     if let Some(seconds) = text.strip_prefix('@') {
-        return seconds.parse().ok();
-    }
-    match text {
-        "now" | "today" => return Some(now()),
-        "yesterday" => return Some(now() - 86400),
-        "tomorrow" => return Some(now() + 86400),
-        _ => {}
+        return seconds.split('.').next()?.parse().ok();
     }
     let number =
         |s: &str, low: i64, high: i64| s.parse::<i64>().ok().filter(|n| (low..=high).contains(n));
-    let (mut days, mut clock) = (now().div_euclid(86400), 0);
-    for (i, word) in text.split([' ', 'T']).filter(|w| !w.is_empty()).enumerate() {
-        if i == 0 && word.contains('-') {
-            let mut parts = word.split('-');
-            let year = number(parts.next()?, 1, 9999)?;
-            let month = number(parts.next()?, 1, 12)? as u32;
-            let day = number(parts.next()?, 1, 31)? as u32;
-            days = days_from_civil(year, month, day);
+    let (year, month, day) = civil((now() + local_offset(now())).div_euclid(86400));
+    let mut date = (year, i64::from(month), i64::from(day));
+    let mut clock = (now() + local_offset(now())).rem_euclid(86400);
+    let (mut dated, mut zone) = (false, None);
+    let (mut months, mut seconds) = (0i64, 0i64);
+    // `2024-01-02T03:04:05Z` has its parts joined.
+    let mut spaced = String::new();
+    let mut previous = ' ';
+    for (i, c) in text.char_indices() {
+        let next = text[i + c.len_utf8()..].chars().next().unwrap_or(' ');
+        if c == 'T' && previous.is_ascii_digit() && next.is_ascii_digit() {
+            spaced.push(' ');
+        } else if c == 'Z' && previous.is_ascii_digit() {
+            spaced.push_str(" UTC");
+        } else if matches!(c, '+' | '-')
+            && spaced.rsplit(' ').next().is_some_and(|w| w.contains(':'))
+        {
+            spaced.push_str(" zone");
+            spaced.push(c);
+        } else {
+            spaced.push(c);
+        }
+        previous = c;
+    }
+    let words: Vec<String> = spaced
+        .split([' ', ','])
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let named = |names: &[&str; 12], word: &str| {
+        names
+            .iter()
+            .position(|n| word.len() >= 3 && n.to_lowercase().starts_with(word))
+    };
+    let mut at = 0;
+    while let Some(word) = words.get(at).map(String::as_str) {
+        at += 1;
+        let next = words.get(at).map(String::as_str);
+        if let Some(offset) = word.strip_prefix("zone") {
+            let digits = offset[1..].replace(':', "");
+            let n: i64 = digits.parse().ok()?;
+            let minutes = if digits.len() <= 2 {
+                n * 60
+            } else {
+                n / 100 * 60 + n % 100
+            };
+            zone = Some(
+                if offset.starts_with('-') {
+                    -minutes
+                } else {
+                    minutes
+                } * 60,
+            );
+        } else if matches!(word, "utc" | "gmt" | "z") {
+            zone = Some(0);
+        } else if matches!(word, "now" | "today" | "of" | "at" | "+") {
+        } else if word == "yesterday" || word == "tomorrow" {
+            seconds += if word == "tomorrow" { 86400 } else { -86400 };
+        } else if word == "midnight" || word == "noon" {
+            (clock, dated) = (if word == "noon" { 43200 } else { 0 }, true);
         } else if word.contains(':') {
             let mut parts = word.split(':');
-            clock = number(parts.next()?, 0, 23)? * 3600 + number(parts.next()?, 0, 59)? * 60;
+            clock = number(parts.next()?, 0, 24)? * 3600 + number(parts.next()?, 0, 59)? * 60;
             if let Some(s) = parts.next() {
                 clock += number(s.split('.').next()?, 0, 60)?;
             }
+            match next {
+                Some("pm") if clock < 43200 => (clock, at) = (clock + 43200, at + 1),
+                Some("am") if clock >= 43200 => (clock, at) = (clock - 43200, at + 1),
+                Some("am" | "pm") => at += 1,
+                _ => {}
+            }
+            dated = true;
+        } else if word[1..].contains(['-', '/']) {
+            let parts: Vec<&str> = word.split(['-', '/']).collect();
+            let [a, b, c] = parts[..] else { return None };
+            date = if word.contains('/') && a.len() <= 2 {
+                (number(c, 1, 9999)?, number(a, 1, 12)?, number(b, 1, 31)?)
+            } else {
+                (number(a, 1, 9999)?, number(b, 1, 12)?, number(c, 1, 31)?)
+            };
+            if !dated {
+                (clock, dated) = (0, true);
+            }
+        } else if word.len() == 8 && word.bytes().all(|b| b.is_ascii_digit()) {
+            date = (
+                number(&word[..4], 1, 9999)?,
+                number(&word[4..6], 1, 12)?,
+                number(&word[6..], 1, 31)?,
+            );
+            if !dated {
+                (clock, dated) = (0, true);
+            }
+        } else if let Some(month) = named(&MONTHS_C, word) {
+            // `2 Jan 2024`, `Jan 2 2024`
+            date.1 = month as i64 + 1;
+            date.2 = 1;
+            if let Some(day) = at.checked_sub(2).and_then(|i| number(&words[i], 1, 31)) {
+                date.2 = day;
+            } else if let Some(day) = next.and_then(|w| number(w, 1, 31)) {
+                (date.2, at) = (day, at + 1);
+            }
+            if let Some(year) = words.get(at).and_then(|w| number(w, 1000, 9999)) {
+                (date.0, at) = (year, at + 1);
+            }
+            if !dated {
+                (clock, dated) = (0, true);
+            }
+        } else if next.and_then(|w| named(&MONTHS_C, w)).is_some() && number(word, 1, 31).is_some()
+        {
+            // The month that follows takes this day.
         } else {
-            return None;
+            let (count, unit) = match word {
+                "next" => (1, next),
+                "last" => (-1, next),
+                word => match word.parse::<i64>() {
+                    Ok(count) => (count, next),
+                    Err(_) => (1, Some(word)),
+                },
+            };
+            let unit = unit?;
+            if unit != word {
+                at += 1;
+            }
+            let count = if words.get(at).is_some_and(|w| w == "ago") {
+                at += 1;
+                -count
+            } else {
+                count
+            };
+            match unit.trim_end_matches('s') {
+                "sec" | "second" => seconds += count,
+                "min" | "minute" => seconds += count.checked_mul(60)?,
+                "hour" => seconds += count.checked_mul(3600)?,
+                "day" => seconds += count.checked_mul(86400)?,
+                "week" => seconds += count.checked_mul(7 * 86400)?,
+                "fortnight" => seconds += count.checked_mul(14 * 86400)?,
+                "month" => months += count,
+                "year" => months += count.checked_mul(12)?,
+                _ => {
+                    let wanted = DAYS_C
+                        .iter()
+                        .position(|d| unit.len() >= 3 && d.to_lowercase().starts_with(unit))?;
+                    let today = days_from_civil(date.0, date.1 as u32, date.2 as u32);
+                    let ahead = (wanted as i64 - (today + 3)).rem_euclid(7);
+                    let ahead = match (word, ahead) {
+                        ("last", ahead) => ahead - 7,
+                        ("next", 0) => 7,
+                        (_, ahead) => ahead,
+                    };
+                    seconds += ahead * 86400;
+                    if !dated {
+                        (clock, dated) = (0, true);
+                    }
+                }
+            }
         }
     }
-    Some(days * 86400 + clock)
+    let index = date.0 * 12 + date.1 - 1 + months;
+    let (year, month) = (index.div_euclid(12), index.rem_euclid(12) as u32 + 1);
+    let days = days_from_civil(year, month, 1) + date.2 - 1;
+    let local = days.checked_mul(86400)?.checked_add(clock)?;
+    let offset = zone.unwrap_or_else(|| local_offset(local - local_offset(local)));
+    (local - offset).checked_add(seconds)
 }
 
 pub fn date(a: &[&str]) -> i32 {
@@ -528,6 +745,9 @@ pub fn date(a: &[&str]) -> i32 {
         Ok(o) => o,
         Err(code) => return code,
     };
+    if o.has(b'u') {
+        use_utc();
+    }
     let format = match o.args.as_slice() {
         [] if o.has(b'R') => "%a, %d %b %Y %T %z",
         [] if o.has(b'I') => "%F",
@@ -1075,6 +1295,12 @@ mod tests {
             "2024-12-31 23:59:59 mar"
         );
         assert_eq!(days_from_civil(2024, 12, 31), 20088);
+        assert_eq!(parse_date("2024-12-31T10:00:00+02:00"), Some(1_735_632_000));
+        assert_eq!(parse_date("31 Dec 2024 08:00 UTC"), Some(1_735_632_000));
+        assert_eq!(
+            parse_date("2024-12-31 08:00 UTC 1 month ago"),
+            Some(1_735_632_000 - 30 * 86400)
+        );
         assert_eq!(duration_ms("1.5m"), Some(90_000));
         assert_eq!(duration_ms("."), None);
         let mut at = 0;

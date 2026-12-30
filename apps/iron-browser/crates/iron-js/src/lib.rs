@@ -42,7 +42,7 @@ pub mod units;
 pub mod value;
 pub mod vm;
 mod wasm;
-mod zone;
+pub mod zone;
 
 use alloc::string::String;
 

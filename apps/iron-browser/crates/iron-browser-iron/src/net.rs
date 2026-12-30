@@ -188,7 +188,7 @@ pub fn random_available() -> bool {
     unsafe { sys::syscall3(nr::GETRANDOM, b.as_mut_ptr() as usize, 1, 0) == 1 }
 }
 
-fn read_text(path: &str) -> Option<String> {
+pub fn read_text(path: &str) -> Option<String> {
     let fd = sys::openat(sys::AT_FDCWD, path, sys::O_RDONLY, 0).ok()?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];

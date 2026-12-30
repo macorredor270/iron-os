@@ -252,10 +252,11 @@ pub fn install_program(name: &str, image: &[u8]) {
     let _ = vfs::with(|fs| fs.write_file(&path, image, 0o755));
 }
 
-/// Clock for file times: nanoseconds since boot.
+/// Clock for file times: the date, or the time since boot while it is unknown.
 fn clock() -> u64 {
     let arch = *PLATFORM.lock();
-    arch.map_or(0, |arch| arch.uptime_ns())
+    let uptime = arch.map_or(0, |arch| arch.uptime_ns());
+    crate::rtc::now_ns(uptime).unwrap_or(uptime)
 }
 
 /// Counted owner of a page-table root. A vfork child temporarily shares its

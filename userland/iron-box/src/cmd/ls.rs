@@ -331,7 +331,7 @@ impl Ls {
             Some(style) if style.starts_with('+') => format_date(seconds, &style[1..]),
             Some("long-iso") => format_date(seconds, "%Y-%m-%d %H:%M"),
             Some("iso") => format_date(seconds, "%m-%d %H:%M"),
-            Some("full-iso") => format_date(seconds, "%Y-%m-%d %H:%M:%S.000000000 +0000"),
+            Some("full-iso") => format_date(seconds, "%Y-%m-%d %H:%M:%S.000000000 %z"),
             // Older than six months, or in the future: the year, not the time.
             _ if seconds > self.now || self.now - seconds > 15_778_476 => {
                 format_date(seconds, "%b %e  %Y")

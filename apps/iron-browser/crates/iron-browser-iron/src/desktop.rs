@@ -412,8 +412,9 @@ fn list_step(l: &Listing, desktop: &mut Desktop) -> bool {
 fn clock() -> String {
     match sys::clock_gettime(CLOCK_REALTIME) {
         Ok(t) => {
-            let day = (t.sec as i64).rem_euclid(86_400);
-            format!("{:02}:{:02} UTC", day / 3600, day % 3600 / 60)
+            let now = t.sec as i64;
+            let day = (now + iron_js::zone::local_offset(now * 1000) * 60).rem_euclid(86_400);
+            format!("{:02}:{:02}", day / 3600, day % 3600 / 60)
         }
         Err(_) => String::new(),
     }

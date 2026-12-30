@@ -148,7 +148,7 @@ impl DateFormat {
         let hour12 = read(engine, &bag, "hour12")?;
         let asked_cycle = choice(engine, &bag, "hourCycle", &["h11", "h12", "h23", "h24"])?;
         let zone = match read(engine, &bag, "timeZone")? {
-            Value::Undefined => zone::UTC,
+            Value::Undefined => zone::local(),
             value => {
                 let text = engine.text_of(&value)?;
                 let Some(zone) = zone::find(&text) else {

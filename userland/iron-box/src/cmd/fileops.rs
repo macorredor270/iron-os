@@ -482,9 +482,10 @@ fn kind_name(st: &Stat) -> &'static str {
 fn stat_field(c: u8, path: &str, st: &Stat) -> Option<String> {
     let date = || {
         format!(
-            "{}.{:09} +0000",
+            "{}.{:09} {}",
             format_date(st.mtime_sec as i64, "%Y-%m-%d %H:%M:%S"),
-            st.mtime_nsec
+            st.mtime_nsec,
+            format_date(st.mtime_sec as i64, "%z")
         )
     };
     Some(match c {
@@ -528,7 +529,8 @@ pub fn stat(a: &[&str]) -> i32 {
     if o.args.is_empty() {
         return usage(a[0], "[-L] [-c formato] archivo...");
     }
-    let normal = "  File: %N\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n\
+    // The names of links are quoted by `%N` only when asked for.
+    let normal = "  File: @\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n\
         Inode: %-11i Links: %h\n\
         Access: (%04a/%A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\nModify: %y";
     let format = o.get(b'P').or(o.get(b'c')).unwrap_or(normal);
@@ -552,6 +554,14 @@ pub fn stat(a: &[&str]) -> i32 {
         while i < f.len() {
             let c = f[i];
             i += 1;
+            if c == b'@' && core::ptr::eq(format, normal) {
+                line.extend_from_slice(path.as_bytes());
+                if kind(&st) == S_IFLNK {
+                    let target = read_link(path).unwrap_or_default();
+                    line.extend_from_slice(format!(" -> {target}").as_bytes());
+                }
+                continue;
+            }
             if c == b'\\' && o.has(b'P') && i < f.len() {
                 i += 1;
                 line.push(match f[i - 1] {
@@ -571,15 +581,7 @@ pub fn stat(a: &[&str]) -> i32 {
                 i += 1;
             }
             let spec = core::str::from_utf8(&f[start..i]).unwrap_or("");
-            let Some(value) = f.get(i).and_then(|&c| {
-                // The name of the default form is quoted only for a link.
-                let c = if o.has(b'c') || o.has(b'P') || c != b'N' || kind(&st) == S_IFLNK {
-                    c
-                } else {
-                    b'n'
-                };
-                stat_field(c, path, &st)
-            }) else {
+            let Some(value) = f.get(i).and_then(|&c| stat_field(c, path, &st)) else {
                 line.extend_from_slice(&f[start - 1..(i + 1).min(f.len())]);
                 i += 1;
                 continue;

@@ -630,7 +630,20 @@ fn main() -> i32 {
     stack::on_large_stack(run)
 }
 
+/// The zone in `TZ` or `/etc/timezone`; UTC when neither names one.
+fn set_time_zone() {
+    let name = iron_rt::envs()
+        .find_map(|v| v.strip_prefix("TZ="))
+        .map(|v| String::from(v.trim_start_matches(':')))
+        .filter(|v| !v.is_empty())
+        .or_else(|| net::read_text("/etc/timezone"));
+    if let Some(name) = name {
+        iron_js::zone::set_local(name.trim());
+    }
+}
+
 extern "C" fn run() -> i32 {
+    set_time_zone();
     let name = iron_rt::args().next().unwrap_or("");
     // One browser window of the desktop, started by it.
     if iron_rt::args().nth(1) == Some("--page")

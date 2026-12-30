@@ -921,7 +921,7 @@ fn now<const K: u8>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 }
 
 fn zone_id(_: &mut Engine, _: Value, _: &[Value]) -> Res {
-    Ok(Value::str("UTC"))
+    Ok(Value::str(&crate::zone::id(crate::zone::local())))
 }
 
 // ------------------------------------------------------------------- install

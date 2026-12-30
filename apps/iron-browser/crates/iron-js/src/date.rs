@@ -1,6 +1,5 @@
 //! `Date`: time values, parsing, setters and the text forms.
-//!
-//! shortcut: local time is UTC; needs the host's time zone when IRON OS has one.
+//! Local time is that of the machine's zone (`zone::set_local`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -63,6 +62,25 @@ fn fields(time: f64) -> Fields {
     .map(|field| field as f64)
 }
 
+/// An instant as the local clock shows it.
+fn to_local(time: f64) -> f64 {
+    if time.is_nan() {
+        return time;
+    }
+    time + crate::zone::local_offset(time as i64) as f64 * 60_000.0
+}
+
+/// The instant at which the local clock shows `time`.
+fn from_local(time: f64) -> f64 {
+    if time.is_nan() {
+        return time;
+    }
+    // The offset in force depends on the instant that is being looked for.
+    let offset = |at: f64| crate::zone::local_offset(at as i64) as f64 * 60_000.0;
+    let guess = time - offset(time);
+    clip(time - offset(guess))
+}
+
 fn week_day(time: f64) -> usize {
     ((time as i64).div_euclid(DAY as i64) + 4).rem_euclid(7) as usize
 }
@@ -119,9 +137,25 @@ fn date_text(time: f64) -> String {
     )
 }
 
+/// `time` is an instant, not a local time.
 fn time_text(time: f64) -> String {
-    let [_, _, _, hours, minutes, seconds, _] = fields(time).map(|f| f as i64);
-    format!("{hours:02}:{minutes:02}:{seconds:02} GMT+0000 (Coordinated Universal Time)")
+    let [_, _, _, hours, minutes, seconds, _] = fields(to_local(time)).map(|f| f as i64);
+    let offset = crate::zone::local_offset(time as i64);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let name = match crate::zone::abbreviation(time as i64).as_str() {
+        "UTC" => String::from("Coordinated Universal Time"),
+        "CET" => String::from("Central European Standard Time"),
+        "CEST" => String::from("Central European Summer Time"),
+        "WET" => String::from("Western European Standard Time"),
+        "WEST" => String::from("Western European Summer Time"),
+        "GMT" => String::from("Greenwich Mean Time"),
+        name => String::from(name),
+    };
+    format!(
+        "{hours:02}:{minutes:02}:{seconds:02} GMT{sign}{:02}{:02} ({name})",
+        offset.abs() / 60,
+        offset.abs() % 60
+    )
 }
 
 /// `String(date)`.
@@ -129,7 +163,11 @@ pub fn to_text(time: f64) -> String {
     if time.is_nan() {
         return String::from("Invalid Date");
     }
-    format!("{} {}", date_text(time), time_text(time))
+    format!("{} {}", local_date_text(time), time_text(time))
+}
+
+fn local_date_text(time: f64) -> String {
+    date_text(to_local(time))
 }
 
 fn utc_text(time: f64) -> String {
@@ -170,6 +208,14 @@ fn take(text: &mut &str, prefix: char) -> bool {
     }
 }
 
+/// The instant of a date at `offset` minutes from UTC, or in the local zone.
+fn at_offset(date: Fields, offset: Option<f64>) -> f64 {
+    match offset {
+        Some(offset) => time_from(date) - offset * 60_000.0,
+        None => from_local(time_from(date)),
+    }
+}
+
 fn parse_iso(text: &str) -> Option<f64> {
     let mut text = text;
     let year = if take(&mut text, '+') {
@@ -186,7 +232,8 @@ fn parse_iso(text: &str) -> Option<f64> {
             date[2] = take_digits(&mut text, 2)?;
         }
     }
-    let mut offset = 0.0;
+    // A date alone is UTC; with a time and no zone it is local.
+    let mut offset = Some(0.0);
     if take(&mut text, 'T') || take(&mut text, 't') || take(&mut text, ' ') {
         date[3] = take_digits(&mut text, 2)?;
         if !take(&mut text, ':') {
@@ -208,7 +255,9 @@ fn parse_iso(text: &str) -> Option<f64> {
                 text = &text[count..];
             }
         }
-        if !(take(&mut text, 'Z') || take(&mut text, 'z')) && !text.is_empty() {
+        if text.is_empty() {
+            offset = None;
+        } else if !(take(&mut text, 'Z') || take(&mut text, 'z')) {
             let sign = match (take(&mut text, '+'), take(&mut text, '-')) {
                 (true, _) => 1.0,
                 (_, true) => -1.0,
@@ -216,7 +265,7 @@ fn parse_iso(text: &str) -> Option<f64> {
             };
             let hours = take_digits(&mut text, 2)?;
             take(&mut text, ':');
-            offset = sign * (hours * 60.0 + take_digits(&mut text, 2)?);
+            offset = Some(sign * (hours * 60.0 + take_digits(&mut text, 2)?));
         }
     }
     let [_, month, day, hours, minutes, seconds, millis] = date;
@@ -225,7 +274,7 @@ fn parse_iso(text: &str) -> Option<f64> {
         && minutes < 60.0
         && seconds < 60.0
         && (hours < 24.0 || hours == 24.0 && minutes + seconds + millis == 0.0);
-    (text.is_empty() && in_range).then(|| time_from(date) - offset * 60_000.0)
+    (text.is_empty() && in_range).then(|| at_offset(date, offset))
 }
 
 /// `25 Dec 1995 13:30 GMT+0200`, `Dec 25, 1995`, `12/25/1995 1:30 PM`.
@@ -233,7 +282,7 @@ fn parse_free(text: &str) -> Option<f64> {
     let mut numbers: Vec<f64> = Vec::new();
     let mut month = None;
     let mut clock: Option<Vec<f64>> = None;
-    let mut offset = 0.0;
+    let mut offset = None;
     let mut half = None;
     let mut rest = text;
     while let Some(first) = rest.chars().next() {
@@ -267,7 +316,7 @@ fn parse_free(text: &str) -> Option<f64> {
             } else {
                 ((value as i64 / 100) as f64, (value as i64 % 100) as f64)
             };
-            offset = (hours * 60.0 + minutes) * if first == '-' { -1.0 } else { 1.0 };
+            offset = Some((hours * 60.0 + minutes) * if first == '-' { -1.0 } else { 1.0 });
         } else if first.is_ascii_alphabetic() {
             let end = rest
                 .find(|c: char| !c.is_ascii_alphabetic())
@@ -283,7 +332,8 @@ fn parse_free(text: &str) -> Option<f64> {
             match word.as_str() {
                 "am" => half = Some(0.0),
                 "pm" => half = Some(12.0),
-                "gmt" | "utc" | "ut" | "z" | "t" => {}
+                "gmt" | "utc" | "ut" | "z" => offset = offset.or(Some(0.0)),
+                "t" => {}
                 _ => match named(&MONTHS) {
                     Some(index) => month = Some(index as f64),
                     None => {
@@ -321,7 +371,10 @@ fn parse_free(text: &str) -> Option<f64> {
     if hours > 24.0 || part(1) >= 60.0 || part(2) >= 60.0 {
         return None;
     }
-    Some(time_from([year, month, day, hours, part(1), part(2), 0.0]) - offset * 60_000.0)
+    Some(at_offset(
+        [year, month, day, hours, part(1), part(2), 0.0],
+        offset,
+    ))
 }
 
 // ------------------------------------------------------------- the constructor
@@ -361,7 +414,7 @@ pub fn constructor(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Valu
                 },
             }
         }
-        _ => from_arguments(engine, args)?,
+        _ => from_local(from_arguments(engine, args)?),
     };
     Ok(Value::Object(
         engine.heap_mut().alloc(Object::Date { time }),
@@ -436,7 +489,8 @@ fn set_time(engine: &mut Engine, this: Value, args: &[Value]) -> Result<Value, J
     Ok(store(engine, &this, clip(time)))
 }
 
-fn get<const FIELD: usize>(
+/// `getUTCHours()` and its family; `LOCAL` for `getHours()`.
+fn get<const FIELD: usize, const LOCAL: bool>(
     engine: &mut Engine,
     this: Value,
     _args: &[Value],
@@ -445,27 +499,36 @@ fn get<const FIELD: usize>(
     Ok(Value::Number(if time.is_nan() {
         time
     } else {
-        fields(time)[FIELD]
+        fields(if LOCAL { to_local(time) } else { time })[FIELD]
     }))
 }
 
-fn get_day(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
+fn get_day<const LOCAL: bool>(
+    engine: &mut Engine,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
     let time = time_of(engine, &this)?;
     Ok(Value::Number(if time.is_nan() {
         time
     } else {
-        week_day(time) as f64
+        week_day(if LOCAL { to_local(time) } else { time }) as f64
     }))
 }
 
 fn get_offset(engine: &mut Engine, this: Value, _args: &[Value]) -> Result<Value, JsError> {
     let time = time_of(engine, &this)?;
-    Ok(Value::Number(if time.is_nan() { time } else { 0.0 }))
+    Ok(Value::Number(if time.is_nan() {
+        time
+    } else {
+        // Never `-0`.
+        (0 - crate::zone::local_offset(time as i64)) as f64
+    }))
 }
 
 /// `setMinutes(m, s, ms)` and its family: consecutive fields from `FIRST`, up
 /// to the last one of its group (date or time).
-fn set<const FIRST: usize>(
+fn set<const FIRST: usize, const LOCAL: bool>(
     engine: &mut Engine,
     this: Value,
     args: &[Value],
@@ -481,10 +544,12 @@ fn set<const FIRST: usize>(
     let mut date = match (time.is_nan(), FIRST) {
         (true, 0) => fields(0.0),
         (true, _) => return Ok(Value::Number(f64::NAN)),
-        (false, _) => fields(time),
+        (false, _) => fields(if LOCAL { to_local(time) } else { time }),
     };
     date[FIRST..FIRST + count].copy_from_slice(&values);
-    Ok(store(engine, &this, time_from(date)))
+    let time = time_from(date);
+    let time = if LOCAL { from_local(time) } else { time };
+    Ok(store(engine, &this, time))
 }
 
 macro_rules! text_methods {
@@ -500,7 +565,7 @@ macro_rules! text_methods {
 }
 text_methods! {
     to_string => to_text,
-    to_date_string => date_text,
+    to_date_string => local_date_text,
     to_time_string => time_text,
     to_utc_string => utc_text,
 }
@@ -552,36 +617,36 @@ pub const METHODS: &[(&str, NativeFn)] = &[
     ("valueOf", get_time),
     ("setTime", set_time),
     ("getTimezoneOffset", get_offset),
-    ("getFullYear", get::<0>),
-    ("getUTCFullYear", get::<0>),
-    ("getMonth", get::<1>),
-    ("getUTCMonth", get::<1>),
-    ("getDate", get::<2>),
-    ("getUTCDate", get::<2>),
-    ("getDay", get_day),
-    ("getUTCDay", get_day),
-    ("getHours", get::<3>),
-    ("getUTCHours", get::<3>),
-    ("getMinutes", get::<4>),
-    ("getUTCMinutes", get::<4>),
-    ("getSeconds", get::<5>),
-    ("getUTCSeconds", get::<5>),
-    ("getMilliseconds", get::<6>),
-    ("getUTCMilliseconds", get::<6>),
-    ("setFullYear", set::<0>),
-    ("setUTCFullYear", set::<0>),
-    ("setMonth", set::<1>),
-    ("setUTCMonth", set::<1>),
-    ("setDate", set::<2>),
-    ("setUTCDate", set::<2>),
-    ("setHours", set::<3>),
-    ("setUTCHours", set::<3>),
-    ("setMinutes", set::<4>),
-    ("setUTCMinutes", set::<4>),
-    ("setSeconds", set::<5>),
-    ("setUTCSeconds", set::<5>),
-    ("setMilliseconds", set::<6>),
-    ("setUTCMilliseconds", set::<6>),
+    ("getFullYear", get::<0, true>),
+    ("getUTCFullYear", get::<0, false>),
+    ("getMonth", get::<1, true>),
+    ("getUTCMonth", get::<1, false>),
+    ("getDate", get::<2, true>),
+    ("getUTCDate", get::<2, false>),
+    ("getDay", get_day::<true>),
+    ("getUTCDay", get_day::<false>),
+    ("getHours", get::<3, true>),
+    ("getUTCHours", get::<3, false>),
+    ("getMinutes", get::<4, true>),
+    ("getUTCMinutes", get::<4, false>),
+    ("getSeconds", get::<5, true>),
+    ("getUTCSeconds", get::<5, false>),
+    ("getMilliseconds", get::<6, true>),
+    ("getUTCMilliseconds", get::<6, false>),
+    ("setFullYear", set::<0, true>),
+    ("setUTCFullYear", set::<0, false>),
+    ("setMonth", set::<1, true>),
+    ("setUTCMonth", set::<1, false>),
+    ("setDate", set::<2, true>),
+    ("setUTCDate", set::<2, false>),
+    ("setHours", set::<3, true>),
+    ("setUTCHours", set::<3, false>),
+    ("setMinutes", set::<4, true>),
+    ("setUTCMinutes", set::<4, false>),
+    ("setSeconds", set::<5, true>),
+    ("setUTCSeconds", set::<5, false>),
+    ("setMilliseconds", set::<6, true>),
+    ("setUTCMilliseconds", set::<6, false>),
     ("toString", to_string),
     ("toDateString", to_date_string),
     ("toTimeString", to_time_string),

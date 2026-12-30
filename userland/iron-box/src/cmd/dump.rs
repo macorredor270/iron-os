@@ -1,7 +1,7 @@
 //! `od`, `hexdump`, `nl`, `cal`, `tree` and `file`.
 
 use super::files::{glob, human, join, kind, list, lstat, read_link, stat};
-use super::system::{civil, days_from_civil, english, month_name, now};
+use super::system::{civil, days_from_civil, english, local_offset, month_name, now};
 use super::text::{opts, opts_long};
 use super::*;
 use alloc::format;
@@ -500,7 +500,7 @@ pub fn cal(a: &[&str]) -> i32 {
         Ok(o) => o,
         Err(_) => return 1,
     };
-    let days = now().div_euclid(86400);
+    let days = (now() + local_offset(now())).div_euclid(86400);
     let (this_year, this_month, _) = civil(days);
     let numbers: Option<Vec<i64>> = o.args.iter().map(|s| s.parse().ok()).collect();
     let (year, month) = match numbers.as_deref() {

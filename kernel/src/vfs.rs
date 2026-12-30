@@ -91,7 +91,7 @@ pub struct Inode {
     pub uid: u32,
     pub gid: u32,
     pub links: u32,
-    /// Modification time, nanoseconds since boot (no wall clock yet).
+    /// Modification time, nanoseconds since 1970.
     pub modified: u64,
     /// Parent directory (directories only; `/` is its own parent).
     parent: Ino,

@@ -6,6 +6,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use core::sync::atomic::{AtomicI64, Ordering};
 
 use crate::date::{civil_from_days, days_from_civil};
 
@@ -90,6 +91,76 @@ pub(crate) enum Zone {
 }
 
 pub(crate) const UTC: Zone = Zone::Named(0, 0);
+
+/// The zone of the machine: a place in `ZONES`, or an offset in minutes above
+/// `OFFSETS`.
+static LOCAL: AtomicI64 = AtomicI64::new(0);
+const OFFSETS: i64 = 1 << 20;
+
+/// Sets the zone of the machine by name; false when there is none like it.
+pub fn set_local(name: &str) -> bool {
+    let value = match find(name) {
+        Some(Zone::Named(at, _)) => i64::from(at),
+        Some(Zone::Offset(minutes)) => OFFSETS + minutes,
+        None => return false,
+    };
+    LOCAL.store(value, Ordering::Relaxed);
+    true
+}
+
+pub(crate) fn local() -> Zone {
+    match LOCAL.load(Ordering::Relaxed) {
+        at @ ..0x1_0000 => Zone::Named(at as u16, 0),
+        value => Zone::Offset(value - OFFSETS),
+    }
+}
+
+/// Minutes east of UTC on this machine at an instant.
+pub fn local_offset(epoch_ms: i64) -> i64 {
+    match LOCAL.load(Ordering::Relaxed) {
+        0 => 0,
+        _ => offset_at(local(), epoch_ms),
+    }
+}
+
+/// `CET`, `EDT`..., or the offset where there are no letters.
+pub fn abbreviation(epoch_ms: i64) -> String {
+    let zone = local();
+    let offset = offset_at(zone, epoch_ms);
+    let Zone::Named(at, _) = zone else {
+        return offset_text(offset).replace(':', "");
+    };
+    let (name, standard, rule) = ZONES[usize::from(at)];
+    let summer = usize::from(offset != standard);
+    let pair = match (name, rule, standard) {
+        ("UTC", ..) => ["UTC", "UTC"],
+        ("Europe/London", ..) => ["GMT", "BST"],
+        ("Europe/Dublin", ..) => ["GMT", "IST"],
+        (_, Rule::Eu, 0) => ["WET", "WEST"],
+        (_, Rule::Eu, 60) => ["CET", "CEST"],
+        (_, Rule::Eu, 120) => ["EET", "EEST"],
+        ("America/Phoenix", ..) => ["MST", "MST"],
+        (_, Rule::Us, -240) => ["AST", "ADT"],
+        (_, Rule::Us, -300) => ["EST", "EDT"],
+        (_, Rule::Us, -360) => ["CST", "CDT"],
+        (_, Rule::Us, -420) => ["MST", "MDT"],
+        (_, Rule::Us, -480) => ["PST", "PDT"],
+        (_, Rule::Us, -540) => ["AKST", "AKDT"],
+        (_, Rule::Au, 570) => ["ACST", "ACDT"],
+        (_, Rule::Au, _) => ["AEST", "AEDT"],
+        (_, Rule::Nz, _) => ["NZST", "NZDT"],
+        ("Asia/Tokyo", ..) => ["JST", "JST"],
+        ("Asia/Seoul", ..) => ["KST", "KST"],
+        ("Asia/Kolkata" | "Asia/Calcutta", ..) => ["IST", "IST"],
+        ("Asia/Shanghai", ..) => ["CST", "CST"],
+        ("Europe/Moscow", ..) => ["MSK", "MSK"],
+        _ => {
+            let text = offset_text(offset).replace(':', "");
+            return String::from(text.strip_suffix("00").unwrap_or(&text));
+        }
+    };
+    String::from(pair[summer])
+}
 
 pub(crate) const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;

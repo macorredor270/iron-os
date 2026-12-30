@@ -410,9 +410,10 @@ impl Diff<'_> {
             let line = match (label, lstat(path)) {
                 (Some(label), _) => format!("{mark} {label}"),
                 (None, Ok(st)) => format!(
-                    "{mark} {path}\t{}.{:09} +0000",
+                    "{mark} {path}\t{}.{:09} {}",
                     format_date(st.mtime_sec as i64, "%Y-%m-%d %H:%M:%S"),
-                    st.mtime_nsec
+                    st.mtime_nsec,
+                    format_date(st.mtime_sec as i64, "%z")
                 ),
                 (None, Err(_)) => format!("{mark} {path}\t1970-01-01 00:00:00.000000000 +0000"),
             };

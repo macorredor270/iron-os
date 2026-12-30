@@ -791,3 +791,17 @@ mktemp -u abcXXXXXX.txt | wc -c; mktemp -d | wc -l
 du -s d | cut -f2; du -a d | cut -f2 | sort; du -d 0 d | cut -f2
 gzip -k f && gzip -t f.gz && echo ok; gunzip -c f.gz | head -n 1; gzip -9 < f | gzip -d
 tree -f d; tree -d; tree --dirsfirst d; tree -P 'g' d; tree -I sub d; tree --noreport d
+TZ=Europe/Madrid date -d @1735632000 '+%F %T %Z %z %:z %s'
+TZ=Europe/Madrid date -d @1720000000 '+%F %T %Z %z'
+TZ=America/New_York date -d @1720000000 '+%c|%r|%U %V %W %G %q'
+TZ=Europe/Madrid date -d '2024-07-01 12:00' +%s
+TZ=Europe/Madrid date -d '2024-01-31 + 1 month' +%F
+date -d '2024-03-10 3 days ago' +%F; date -d '2024-03-10 +2 weeks' +%F
+date -d 'Mar 5 2021' +%F; date -d '5 March 2021 14:30' '+%F %T'; date -d '3:15 pm 2020-01-01' +%T
+date -d '2020-02-29T01:02:03Z' +%s; date -d '2020-02-29T01:02:03+0530' +%s
+date -d '2024-05-15 next month' +%F; date -d '2024-05-15 last year' +%F
+date -d 20240515 +%A; date -d '12/25/2023' +%j; date -d 'nonsense' 2>/dev/null
+[ "$(date -d tomorrow +%F)" = "$(date -d '1 day' +%F)" ] && echo igual
+TZ=Europe/Madrid ls -l --time-style=full-iso f | cut -d' ' -f6-8
+TZ=Europe/Madrid stat -c %y f; stat link | head -n 1
+touch -d '2 days ago' x; [ x -ot f ] || echo nuevo
