@@ -37,7 +37,7 @@ FILES_MARKERS=(
     "-> uno.txt"
     "-rw-r--r-- 1 root root 0 "
     "enlace  sub"
-    "ls: /tmp/h6: No such file or directory"
+    "ls: no se puede acceder a '/tmp/h6': No such file or directory"
     "[exit code 0]"
     "[exit code 1]"
     "TTY-RAW-OK"

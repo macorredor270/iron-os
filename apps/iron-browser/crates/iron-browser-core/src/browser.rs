@@ -3867,7 +3867,7 @@ mod tests {
     #[test]
     fn a_picture_takes_the_first_source_that_applies() {
         let dom = iron_html::parse(
-            "<picture><source type='image/avif' srcset='a'><source media='(max-width:1px)' \
+            "<picture><source type='image/jxl' srcset='a'><source media='(max-width:1px)' \
              srcset='b'><source type='image/png' srcset='c 1x, d 2x'><source srcset='e'>\
              <img src='f'></picture>",
         )
