@@ -86,6 +86,17 @@ const fn make_sbox() -> [u8; 256] {
 
 static SBOX: [u8; 256] = make_sbox();
 
+static INVERSE: [u8; 256] = {
+    let sbox = make_sbox();
+    let mut inverse = [0u8; 256];
+    let mut x = 0;
+    while x < 256 {
+        inverse[sbox[x] as usize] = x as u8;
+        x += 1;
+    }
+    inverse
+};
+
 #[derive(Clone)]
 pub struct Aes {
     round_keys: Vec<[u8; 16]>,
@@ -151,6 +162,36 @@ impl Aes {
 
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
         self.encrypt_blocks(core::array::from_mut(block));
+    }
+
+    /// The way back of [`Self::encrypt_block`]. Only CBC needs it, so it has
+    /// no version with instructions of its own.
+    pub fn decrypt_block(&self, block: &mut [u8; 16]) {
+        for (round, key) in self.round_keys.iter().enumerate().rev() {
+            for (a, b) in block.iter_mut().zip(key) {
+                *a ^= b;
+            }
+            if round == 0 {
+                break;
+            }
+            if round != self.round_keys.len() - 1 {
+                for c in 0..4 {
+                    let col: [u8; 4] = core::array::from_fn(|r| block[c * 4 + r]);
+                    for r in 0..4 {
+                        block[c * 4 + r] = gmul(col[r], 14)
+                            ^ gmul(col[(r + 1) % 4], 11)
+                            ^ gmul(col[(r + 2) % 4], 13)
+                            ^ gmul(col[(r + 3) % 4], 9);
+                    }
+                }
+            }
+            let s = *block;
+            for c in 0..4 {
+                for r in 0..4 {
+                    block[((c + r) % 4) * 4 + r] = INVERSE[usize::from(s[c * 4 + r])];
+                }
+            }
+        }
     }
 
     fn encrypt_blocks(&self, blocks: &mut [[u8; 16]]) {

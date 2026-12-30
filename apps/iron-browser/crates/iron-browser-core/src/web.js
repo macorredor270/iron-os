@@ -751,6 +751,8 @@
   // ---- Blob, File, FormData ----
   // Blobs by their `blob:` address, and what a `data:` address holds.
   var held = {};
+  // The code behind a `blob:` address, for `import()`.
+  w.$iron_held_module = inline;
   function local(url) {
     if (has(held, url)) return held[url];
     var parts = /^data:([^,]*?)(;\s*base64)?,([^]*)$/i.exec(url.split('#')[0]);

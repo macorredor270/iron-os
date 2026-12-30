@@ -40,6 +40,7 @@ pub(crate) fn bytes(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Val
         "SHA-512" => hashed::<Sha512>(&operation, &a, &b, &c, n),
         "AES-GCM" => gcm(&operation, &a, &b, &c, engine, args),
         "AES-CTR" => ctr(&a, &b, &c, n),
+        "AES-CBC" => cbc(operation == "open", &a, &b, &c),
         "gzip" => iron_image::inflate::inflate_gzip(&a, MAX_INFLATED).ok(),
         "deflate" => iron_image::inflate::inflate_zlib(&a, MAX_INFLATED).ok(),
         "deflate-raw" => iron_image::inflate::inflate_raw(&a, MAX_INFLATED)
@@ -207,6 +208,39 @@ fn gcm(
 }
 
 /// `bits` of the counter block count; the rest is the nonce.
+fn cbc(open: bool, key: &[u8], start: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(key.len(), 16 | 32) || open && (data.is_empty() || data.len() % 16 != 0) {
+        return None;
+    }
+    let cipher = Aes::new(key);
+    let mut before: [u8; 16] = start.try_into().ok()?;
+    let mut out = data.to_vec();
+    if !open {
+        let pad = 16 - data.len() % 16;
+        out.resize(data.len() + pad, pad as u8);
+    }
+    for block in out.as_chunks_mut::<16>().0 {
+        let given = *block;
+        if open {
+            cipher.decrypt_block(block);
+        }
+        block.iter_mut().zip(before).for_each(|(b, k)| *b ^= k);
+        if !open {
+            cipher.encrypt_block(block);
+        }
+        before = if open { given } else { *block };
+    }
+    if open {
+        let pad = usize::from(*out.last()?);
+        let start = out.len().checked_sub(pad)?;
+        if !(1..=16).contains(&pad) || out[start..].iter().any(|&b| usize::from(b) != pad) {
+            return None;
+        }
+        out.truncate(start);
+    }
+    Some(out)
+}
+
 fn ctr(key: &[u8], counter: &[u8], data: &[u8], bits: usize) -> Option<Vec<u8>> {
     if !matches!(key.len(), 16 | 32) || !(1..=128).contains(&bits) {
         return None;
@@ -249,6 +283,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hex(&out), "874d6191b620e3261bef6864990db6ce");
+    }
+
+    #[test]
+    fn cbc_matches_nist_sp_800_38a_and_comes_back() {
+        let key = unhex("2b7e151628aed2a6abf7158809cf4f3c");
+        let start = unhex("000102030405060708090a0b0c0d0e0f");
+        let data = unhex("6bc1bee22e409f96e93d7e117393172a");
+        let out = cbc(false, &key, &start, &data).unwrap();
+        assert_eq!(hex(&out[..16]), "7649abac8119b246cee98e9b12e9197d");
+        assert_eq!(cbc(true, &key, &start, &out).unwrap(), data);
+        assert!(cbc(true, &key, &start, &data).is_none());
+        let key = [7; 32];
+        for n in 0..40 {
+            let data = alloc::vec![n as u8; n];
+            let out = cbc(false, &key, &start, &data).unwrap();
+            assert_eq!(cbc(true, &key, &start, &out).unwrap(), data);
+        }
     }
 
     #[test]

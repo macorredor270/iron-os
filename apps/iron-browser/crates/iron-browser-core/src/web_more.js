@@ -505,7 +505,7 @@
   }
 
   // ---- crypto.subtle ----
-  // shortcut: hashes, HMAC, HKDF, PBKDF2, AES-GCM and AES-CTR with keys of 128
+  // shortcut: hashes, HMAC, HKDF, PBKDF2, AES-GCM, AES-CBC and AES-CTR with keys of 128
   // and 256 bits; no public keys.
   class CryptoKey {
     constructor() { throw new TypeError('Illegal constructor'); }
@@ -552,6 +552,7 @@
         const extra = algorithm.additionalData ? input(algorithm.additionalData) : '';
         return output(bytes(open ? 'open' : 'seal', 'AES-GCM', secret, input(algorithm.iv), text, extra));
       }
+      if (algorithm.name === 'AES-CBC') return output(bytes(open ? 'open' : 'seal', 'AES-CBC', secret, input(algorithm.iv), text));
       return output(bytes('', 'AES-CTR', secret, input(algorithm.counter), text, Number(algorithm.length)));
     };
   }
@@ -564,7 +565,7 @@
       else if (format === 'jwk' && data.kty === 'oct') secret = w.atob(data.k.replace(/-/g, '+').replace(/_/g, '/'));
       else throw domError('NotSupportedError', 'unsupported key format');
       const length = secret.length * 8;
-      if (/^AES-(GCM|CTR)$/.test(algorithm.name)) {
+      if (/^AES-(GCM|CTR|CBC|KW)$/.test(algorithm.name)) {
         if (length !== 128 && length !== 256) throw domError('DataError', 'unsupported key length');
         algorithm.length = length;
       } else if (algorithm.name === 'HMAC') {

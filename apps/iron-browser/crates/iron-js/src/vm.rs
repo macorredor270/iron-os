@@ -568,8 +568,11 @@ const MAX_MODULE_BYTES: usize = 32 * 1024 * 1024;
 /// JavaScript calls inside each other.
 const MAX_FRAMES: usize = 10_000;
 /// How far the engine recurses in Rust, bounded by the host's stack: three for
-/// each run of the machine and one for each built-in.
+/// each run of the machine and one for each built-in. The smallest stack holds
+/// this much; past it the stack left decides.
 const MAX_DEPTH: usize = 180;
+/// What has to be left of the stack to go deeper than that.
+const STACK_LEFT: usize = 256 * 1024;
 
 /// A JavaScript engine with its own heap and globals.
 pub struct Engine {
@@ -1723,7 +1726,9 @@ impl Engine {
 
     /// Counts what is about to nest in the Rust stack, which has to hold it.
     fn nest(&mut self, units: usize) -> Result<(), Unwind> {
-        if self.depth + units > MAX_DEPTH {
+        if self.depth + units > MAX_DEPTH
+            && crate::stack_mark().saturating_sub(self.stack) < STACK_LEFT
+        {
             return Err(stack_overflow());
         }
         self.depth += units;

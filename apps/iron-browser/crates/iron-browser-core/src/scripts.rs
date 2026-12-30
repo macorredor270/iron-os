@@ -542,6 +542,7 @@ function $iron_mapped(spec, from) {
     if (!found && from.indexOf(new URL(scope, document.baseURI).href) === 0) found = look(scopes[scope]);
   });
   found = found || look($iron_import_map.imports);
+  if (!found && spec.slice(0, 5) === 'blob:') return $iron_held_module(spec);
   return found ? new URL(found, document.baseURI).href : spec;
 }
 // `import()` in a classic script resolves against the page.
@@ -1743,6 +1744,11 @@ fn module_target(
         _ => String::from(spec),
     };
     let spec = mapped.as_str();
+    // Only an import map gives other names a meaning.
+    let bare = !spec.starts_with(['/', '.']) && !spec.contains(':');
+    if bare {
+        return Err(format!("TypeError: el nombre {spec} no tiene dirección"));
+    }
     let target =
         resolve_source(base, spec).ok_or_else(|| format!("no se puede resolver {spec}"))?;
     let key = match &target {
@@ -1836,7 +1842,11 @@ fn new_page(
     // hanging or taking the machine's memory.
     let mut engine = Engine::new(Limits {
         max_steps: 1_000_000_000,
-        max_memory: 3_000_000,
+        max_memory: if cfg!(target_pointer_width = "64") {
+            6_000_000
+        } else {
+            3_000_000
+        },
         stack_bytes: loader
             .as_ref()
             .and_then(|loader| loader.stack_bytes())

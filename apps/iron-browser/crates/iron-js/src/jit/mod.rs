@@ -872,7 +872,9 @@ extern "C" fn helper_delete_op(ctx: *mut JitContext, slots: *const JitVal, stric
     match engine.jit_delete_prop(obj.bits as u32, name) {
         Ok(done) => {
             if strict != 0 && !done {
-                return 0;
+                // Going back to delete it again would run a trap twice.
+                ctx.pending_err = Some(crate::vm::type_error("this property cannot be deleted"));
+                return 0xff;
             }
             1 + u32::from(done)
         }

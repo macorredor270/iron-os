@@ -39,6 +39,8 @@
   looks('PerformanceMark', (v) => v.entryType === 'mark');
   looks('PerformanceMeasure', (v) => v.entryType === 'measure');
   looks('PerformanceResourceTiming', (v) => v.entryType === 'resource');
+  looks('PerformanceNavigation', (v) => v === w.performance.navigation);
+  looks('PerformanceTiming', (v) => v === w.performance.timing);
   looks('PerformanceNavigationTiming', (v) => v.entryType === 'navigation');
   // Feature tests look for this one on its prototype.
   ['intersectionRatio', 'isIntersecting', 'target', 'time', 'boundingClientRect', 'intersectionRect', 'rootBounds']

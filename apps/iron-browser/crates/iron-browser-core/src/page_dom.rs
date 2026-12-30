@@ -2537,12 +2537,14 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
             (false, true) => "reverse",
             _ => "normal",
         }),
-        "animation-fill-mode" => text(match (style.animation.forwards, style.animation.backwards) {
-            (true, true) => "both",
-            (true, false) => "forwards",
-            (false, true) => "backwards",
-            _ => "none",
-        }),
+        "animation-fill-mode" => text(
+            match (style.animation.forwards, style.animation.backwards) {
+                (true, true) => "both",
+                (true, false) => "forwards",
+                (false, true) => "backwards",
+                _ => "none",
+            },
+        ),
         // shortcut: the cascade keeps a hash of the name; pages only compare it.
         "animation-name" => match style.animation.name {
             0 => text("none"),
