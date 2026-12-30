@@ -5283,38 +5283,69 @@ impl Engine {
         if !matches!(right, Value::Str(_) | Value::Number(_) | Value::Bool(_)) {
             return;
         }
+        // A script stores the result once more, as its completion value: that
+        // slot, about to be overwritten too, holds the same text.
+        if self.release_store(frame, frame.ip, old) {
+            self.release_store(frame, frame.ip + 1, old);
+        }
+    }
+
+    /// Empties what the store at `ip` will write, if that holds `old`.
+    fn release_store(&mut self, frame: &mut Frame, ip: usize, old: &Text) -> bool {
         let holds = |value: &Value| matches!(value, Value::Str(text) if Text::ptr_eq(text, old));
-        match frame.chunk.code.get(frame.ip) {
+        match frame.chunk.code.get(ip) {
             Some(&Op::SetLocal(slot)) if holds(&frame.env.get(slot)) => {
                 frame.env.set(slot, Value::Undefined);
+                true
             }
             Some(&(Op::SetReg(slot) | Op::PopReg(slot))) if holds(frame.reg(slot)) => {
                 frame.set_reg(slot, Value::Undefined);
+                true
             }
-            Some(&Op::SetOuter(hops, slot)) => {
-                if let Some(env) = outer_env(&frame.env, hops)
-                    && holds(&env.get(slot))
-                {
+            Some(&Op::SetOuter(hops, slot)) => outer_env(&frame.env, hops).is_some_and(|env| {
+                let held = holds(&env.get(slot));
+                if held {
                     env.set(slot, Value::Undefined);
                 }
-            }
+                held
+            }),
             Some(&(Op::SetGlobal(index) | Op::SetGlobalStrict(index))) => {
                 let Ok(name) = text(&frame.chunk, index) else {
-                    return;
+                    return false;
                 };
                 if let Some(value) = self.lexicals.get_mut(&*name) {
-                    if holds(value) {
+                    let held = holds(value);
+                    if held {
                         *value = Value::Undefined;
                     }
-                } else if holds(&self.heap.get_property(self.global_object, &name))
-                    && self.heap.is_writable(self.global_object, &name)
-                {
-                    self.heap
-                        .set_property(self.global_object, &name, Value::Undefined);
+                    held
+                } else {
+                    self.release_property(self.global_object, &name, old)
                 }
             }
-            _ => {}
+            // `object.text += x`, with the object under the two operands.
+            Some(&Op::SetField(index, _)) => {
+                match (frame.stack.last(), text(&frame.chunk, index)) {
+                    (Some(&Value::Object(object)), Ok(name)) => {
+                        self.release_property(object, &name, old)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
         }
+    }
+
+    /// Only an own, writable data property: nothing runs when it is written.
+    fn release_property(&mut self, object: ObjId, name: &str, old: &Text) -> bool {
+        let held = matches!(
+            self.heap.own(object, name),
+            Some(Slot::Data(Value::Str(text))) if Text::ptr_eq(&text, old)
+        ) && self.heap.is_writable(object, name);
+        if held {
+            self.heap.set_property(object, name, Value::Undefined);
+        }
+        held
     }
 
     fn binary(&mut self, op: Op, left: Value, right: Value) -> Result<Value, Unwind> {

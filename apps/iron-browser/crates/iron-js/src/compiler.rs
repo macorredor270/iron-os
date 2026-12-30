@@ -3746,43 +3746,44 @@ impl Compiler {
             Expr::Member {
                 object, property, ..
             } => {
+                // A name needs no temporaries: the object waits on the stack,
+                // right under the operands, for the store.
+                if let Some(name) = self.field_name(object, property) {
+                    self.expression(object)?;
+                    self.chunk.push(Op::Dup);
+                    self.chunk.push(Op::Const(name));
+                    self.chunk.push(Op::GetProp);
+                    self.expression(value)?;
+                    self.chunk.push(binary);
+                    self.chunk.push(Op::SetField(name, self.strict));
+                    return Ok(());
+                }
                 let object_slot = self.temporary();
                 let key_slot = self.temporary();
                 let result_slot = self.temporary();
                 self.expression(object)?;
                 self.chunk.push(Op::SetLocal(object_slot));
                 self.chunk.push(Op::Pop);
-                let named = self.field_name(object, property);
-                if named.is_none() {
-                    self.push_key(property)?;
-                    if matches!(property, MemberProperty::Computed(_)) {
-                        self.chunk.push(Op::ToKeyFor(object_slot));
-                    }
-                    self.chunk.push(Op::SetLocal(key_slot));
-                    self.chunk.push(Op::Pop);
+                self.push_key(property)?;
+                if matches!(property, MemberProperty::Computed(_)) {
+                    self.chunk.push(Op::ToKeyFor(object_slot));
                 }
+                self.chunk.push(Op::SetLocal(key_slot));
+                self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
-                self.chunk.push(match named {
-                    Some(name) => Op::Const(name),
-                    None => Op::GetLocal(key_slot),
-                });
+                self.chunk.push(Op::GetLocal(key_slot));
                 self.chunk.push(member_ops(object, self.strict).0);
                 self.expression(value)?;
                 self.chunk.push(binary);
                 self.chunk.push(Op::SetLocal(result_slot));
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::GetLocal(object_slot));
-                if named.is_none() {
-                    self.chunk.push(Op::GetLocal(key_slot));
-                }
+                self.chunk.push(Op::GetLocal(key_slot));
                 self.chunk.push(Op::GetLocal(result_slot));
                 let set = member_ops(object, self.strict)
                     .1
                     .unwrap_or(self.set_prop_op());
-                self.chunk.push(match named {
-                    Some(name) => Op::SetField(name, self.strict),
-                    None => set,
-                });
+                self.chunk.push(set);
                 Ok(())
             }
             _ => Err(JsError::new("invalid assignment target", 0, 0)),

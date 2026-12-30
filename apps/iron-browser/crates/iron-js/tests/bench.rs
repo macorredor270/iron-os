@@ -22,6 +22,10 @@ const WORKLOADS: &[(&str, &str)] = &[
         "var s=''; for(var i=0;i<100000;i++){s+='x'+(i%10)} s.length",
     ),
     (
+        "string-prop",
+        "var o={s:''}; for(var i=0;i<100000;i++){o.s+='x'+(i%10)} o.s.length",
+    ),
+    (
         "arrays",
         "var a=[]; for(var i=0;i<200000;i++)a.push(i); var s=a.map(x=>x*2).filter(x=>x%3==0).reduce((p,x)=>p+x,0)",
     ),
