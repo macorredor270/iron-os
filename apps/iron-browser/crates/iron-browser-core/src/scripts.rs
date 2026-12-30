@@ -545,8 +545,8 @@ function $iron_mapped(spec, from) {
   if (!found && spec.slice(0, 5) === 'blob:') return $iron_held_module(spec);
   return found ? new URL(found, document.baseURI).href : spec;
 }
-// `import()` in a classic script resolves against the page.
-function $iron_import_classic(spec, options) { return $iron_import('', spec, options); }
+// `import()` in a classic script resolves against the script.
+function $iron_import_classic(spec, options) { return $iron_import($iron_origin(), spec, options); }
 (function () {
   function failure(name, message) {
     var error = new Error(message || ("The key system '" + name + "' is not supported"));
@@ -1578,7 +1578,12 @@ fn run_script(
         };
         run_module(engine, page_url, &code, &from, &key, loader, errors)
     } else {
-        engine.eval(&code).map(|_| ()).or_else(|error| {
+        let run = if external {
+            engine.eval_from(&code, &from)
+        } else {
+            engine.eval(&code)
+        };
+        run.map(|_| ()).or_else(|error| {
             let message = describe(engine, &error);
             let thrown = error.thrown.unwrap_or_else(|| Value::str(&error.message));
             match call(engine, "$iron_failed", vec![thrown], errors) {
@@ -1651,7 +1656,7 @@ fn load_module(
     base: &str,
 ) -> Result<(), String> {
     let (factory, requests, is_async) = engine
-        .compile_module(code)
+        .compile_module_from(code, base)
         .map_err(|error| format!("{base}: {}", error))?;
     // Nothing else holds the factory until the registry does.
     engine.pin(factory.clone());

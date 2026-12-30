@@ -1096,6 +1096,10 @@ const NATIVES: &[(&str, Native)] = &[
         Ok(Value::str(&computed(e, id, &name).unwrap_or_default()))
     }),
     ("bytes", crate::bytes::bytes),
+    ("origin", |engine, _, _| {
+        let origin = engine.origin();
+        Ok(Value::str(origin.as_deref().unwrap_or_default()))
+    }),
     ("player", |e, this, args| {
         Ok(crate::media::call(e, &this, args))
     }),

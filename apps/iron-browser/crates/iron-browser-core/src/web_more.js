@@ -4,6 +4,7 @@
   'use strict';
   const web = w.$iron_web, { dispatch, report, domError, has, publish } = web;
   const bytes = w.$iron_dom.bytes, raw = w.$iron_binary;
+  w.$iron_origin = w.$iron_dom.origin;
   const run = (f, self, ...args) => new Promise((resolve) => resolve(f && f.apply(self, args)));
   const quiet = (promise) => { promise.catch(() => {}); return promise; };
   function defer() {

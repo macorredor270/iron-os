@@ -3927,6 +3927,7 @@ impl Compiler {
             .unwrap_or(function.params.len() - usize::from(rest));
         chunk.name = name;
         chunk.at = function.span.start;
+        chunk.script = self.source.as_ptr() as usize;
         chunk.n_params = function.params.len() as u16;
         Some(FunctionProto {
             chunk: Rc::new(chunk),
@@ -4270,6 +4271,7 @@ impl Compiler {
         chunk.n_params = function.params.len() as u16;
         chunk.name = name;
         chunk.at = function.span.start;
+        chunk.script = self.source.as_ptr() as usize;
         chunk.allocate_registers(&mapped_params);
         chunk.fuse();
         chunk.simple = !(function.is_generator || function.is_async || uses_arguments);

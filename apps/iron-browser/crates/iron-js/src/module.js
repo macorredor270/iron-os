@@ -57,7 +57,7 @@
       m.done = pResolve();
       m.deps = [];
     } else {
-      const info = compile(source);
+      const info = compile(source, key);
       m.factory = info[0];
       m.requests = info[1];
       m.tla = info[2];

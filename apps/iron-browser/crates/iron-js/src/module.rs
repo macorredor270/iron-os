@@ -5,6 +5,7 @@ use crate::JsError;
 use crate::value::Value;
 use crate::vm::{Engine, NativeFn};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -25,9 +26,10 @@ fn text(engine: &Engine, args: &[Value], i: usize) -> String {
         .map_or_else(String::new, |v| v.to_js_string(engine.heap()))
 }
 
-/// `compile(source)`: the factory and what the linker must know about it.
+/// `compile(source, key)`: the factory and what the linker must know about it.
 fn compile(engine: &mut Engine, _: Value, args: &[Value]) -> Result<Value, JsError> {
     let source = text(engine, args, 0);
+    engine.set_next_origin(Some(Rc::from(text(engine, args, 1).as_str())));
     let (factory, links) = engine.compile_linked(&source)?;
     let name = |v: &Option<String>| v.as_deref().map_or(Value::Null, Value::str);
     let requests = links.requests.iter().map(|r| Value::str(r)).collect();

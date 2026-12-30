@@ -574,6 +574,13 @@ const MAX_DEPTH: usize = 180;
 /// What has to be left of the stack to go deeper than that.
 const STACK_LEFT: usize = 256 * 1024;
 
+/// Where a script came from. Its text is held so that no other takes its
+/// place in memory.
+struct Origin {
+    address: Rc<str>,
+    _text: Rc<str>,
+}
+
 /// A JavaScript engine with its own heap and globals.
 pub struct Engine {
     pub(crate) heap: Heap,
@@ -643,6 +650,10 @@ pub struct Engine {
     next_private: u64,
     /// Their code, for `Error.stack`.
     trace: Vec<Rc<Chunk>>,
+    /// The address of each script, by that of its text.
+    origins: BTreeMap<usize, Origin>,
+    /// The address of the script about to be compiled.
+    next_origin: Option<Rc<str>>,
     /// `call` and `apply`, which run without nesting.
     call_id: ObjId,
     apply_id: ObjId,
@@ -718,6 +729,8 @@ impl Engine {
             jit_depth: 0,
             next_private: 0,
             trace: Vec::new(),
+            origins: BTreeMap::new(),
+            next_origin: None,
             call_id: ObjId::MAX,
             apply_id: ObjId::MAX,
             has_instance_id: ObjId::MAX,
@@ -1066,6 +1079,36 @@ impl Engine {
         }
     }
 
+    /// [`Self::eval`] for a script that came from `address`: its `import()` and
+    /// its errors say so.
+    pub fn eval_from(&mut self, source: &str, address: &str) -> Result<Value, JsError> {
+        self.next_origin = Some(Rc::from(address));
+        self.eval(source)
+    }
+
+    pub(crate) fn set_next_origin(&mut self, address: Option<Rc<str>>) {
+        self.next_origin = address;
+    }
+
+    /// Remembers where `text` came from, if that was said.
+    fn note_origin(&mut self, text: &Rc<str>) -> usize {
+        let at = text.as_ptr() as usize;
+        // A page that makes functions without end does not fill the memory.
+        if let Some(address) = self.next_origin.take()
+            && self.origins.len() < 8192
+        {
+            let _text = text.clone();
+            self.origins.insert(at, Origin { address, _text });
+        }
+        at
+    }
+
+    /// Where the innermost running script that came from somewhere did.
+    pub fn origin(&self) -> Option<Rc<str>> {
+        let mut scripts = self.trace.iter().rev().map(|chunk| chunk.script);
+        scripts.find_map(|script| Some(self.origins.get(&script)?.address.clone()))
+    }
+
     /// Another script of the same page, run from a native: it shares the global
     /// declarations, and no step reset, microtasks or sweep.
     pub fn eval_script(&mut self, source: &str) -> Result<Value, JsError> {
@@ -1079,9 +1122,13 @@ impl Engine {
     /// step reset, microtasks or sweep.
     pub(crate) fn eval_nested(&mut self, source: &str) -> Result<Value, JsError> {
         let stack = self.stack_base();
+        // `new Function` belongs to whoever calls it.
+        let origin = self.origin();
         let program = crate::parser::parse_from(source, stack)?;
-        let chunk =
+        let mut chunk =
             crate::compiler::Compiler::compile_eval(&program, None, false, false, stack, false)?;
+        self.next_origin = origin;
+        chunk.script = self.note_origin(&program.source);
         drop(program);
         self.run_chunk(chunk)
             .map_err(|unwind| self.js_error(unwind))
@@ -1167,6 +1214,16 @@ impl Engine {
         Ok(())
     }
 
+    /// [`Self::compile_module`] for a module that came from `address`.
+    pub fn compile_module_from(
+        &mut self,
+        source: &str,
+        address: &str,
+    ) -> Result<(Value, Vec<String>, bool), JsError> {
+        self.next_origin = Some(Rc::from(address));
+        self.compile_module(source)
+    }
+
     /// Compile an ES module to its factory function (see
     /// [`crate::parser::Module`]) and list what it imports. The factory is not
     /// rooted: store it before the next `eval`.
@@ -1209,7 +1266,9 @@ impl Engine {
             stars: module.stars.clone(),
             local: module.local.clone(),
         };
-        let chunk = crate::compiler::Compiler::compile_module(module)?;
+        let text = module.source.clone();
+        let mut chunk = crate::compiler::Compiler::compile_module(module)?;
+        chunk.script = self.note_origin(&text);
         self.steps = 0;
         match self.run_chunk(chunk) {
             Ok(factory) => Ok((factory, links)),
@@ -1231,8 +1290,9 @@ impl Engine {
         // The tree is freed before the script runs.
         let chunk = {
             let program = crate::parser::parse_from(source, stack).map_err(Unwind::Error)?;
-            let chunk = crate::compiler::Compiler::compile_program(&program, stack)
+            let mut chunk = crate::compiler::Compiler::compile_program(&program, stack)
                 .map_err(Unwind::Error)?;
+            chunk.script = self.note_origin(&program.source);
             self.declare_script(&program)?;
             chunk
         };
@@ -5578,7 +5638,10 @@ impl Engine {
         for chunk in self.trace.iter().rev().take(10) {
             let name = chunk.name.as_deref().unwrap_or("<anonymous>");
             out.push_str(&alloc::format!(
-                "\n    at {name} (<anonymous>:1:{})",
+                "\n    at {name} ({}:1:{})",
+                self.origins
+                    .get(&chunk.script)
+                    .map_or("<anonymous>", |origin| &origin.address),
                 chunk.at + 1
             ));
         }

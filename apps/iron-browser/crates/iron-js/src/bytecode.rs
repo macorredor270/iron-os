@@ -397,6 +397,9 @@ pub struct Chunk {
     pub name: Option<String>,
     /// Where the function starts in its script, in bytes.
     pub at: usize,
+    /// The address of that script's text, by which the engine knows where it
+    /// came from.
+    pub(crate) script: usize,
     /// Slots that hold `let`/`const` bindings, which start in the TDZ.
     pub let_slots: Vec<u16>,
     /// Slots that move to the frame's registers, as nothing captures them.

@@ -274,7 +274,7 @@
   function calls(error) {
     var stack = error instanceof Error && error.stack;
     return typeof stack !== 'string' ? '' : stack.split('\n').filter(function (line) { return /^ +at /.test(line); })
-      .slice(0, 5).map(function (line) { return ' <' + line.replace(/^ +at|\(<anonymous>:1:|\)$/g, ''); }).join('');
+      .slice(0, 5).map(function (line) { return ' <' + line.replace(/^ +at|\((<anonymous>|[^ ]*):1:|\)$/g, ''); }).join('');
   }
   // As a browser does: the window hears of it, and may say it is dealt with.
   function report(error, where) {
