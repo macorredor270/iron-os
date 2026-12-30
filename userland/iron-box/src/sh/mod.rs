@@ -6,7 +6,7 @@ mod expand;
 mod parser;
 mod run;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-mod tests;
+pub(crate) mod tests;
 
 use crate::cmd::{fetch, live, system};
 use alloc::collections::BTreeMap;

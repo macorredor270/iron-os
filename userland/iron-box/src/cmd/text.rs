@@ -29,26 +29,44 @@ fn head_tail(a: &[&str], tail: bool) -> i32 {
         argv[1] = n;
         argv.insert(1, "-n");
     }
-    let o = opts!(&argv, "n:c:q");
+    let long = [
+        ("lines", 'n'),
+        ("bytes", 'c'),
+        ("quiet", 'q'),
+        ("silent", 'q'),
+        ("verbose", 'v'),
+        ("follow", 'f'),
+    ];
+    let spec = if tail { "n:c:qvfF" } else { "n:c:qv" };
+    let o = match Opts::parse_long(&argv, spec, &long) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
     let bytes = o.get(b'c').is_some();
     let text = o.get(b'c').or(o.get(b'n')).unwrap_or("10");
-    // tail +N starts at line N.
+    // tail +N starts at line N; head -N stops N short of the end.
     let from = tail && text.starts_with('+');
-    let count = match number(a[0], text.trim_start_matches(['+', '-'])) {
-        Ok(n) => n,
-        Err(c) => return c,
+    let short = !tail && text.starts_with('-');
+    let digits = text.trim_start_matches(['+', '-']);
+    let Some(count) = super::files::parse_size(digits) else {
+        warn(a[0], &format!("número no válido: {text}"));
+        return 1;
     };
     let mut out = Out::new();
-    let headers = o.args.len() > 1 && !o.has(b'q');
+    let headers = (o.args.len() > 1 || o.has(b'v')) && !o.has(b'q');
+    let mut shown = false;
     let status = each_input(a[0], &o.args, |path, input| {
         if headers {
-            out.put(format!("==> {path} <==\n").as_bytes());
+            let name = if path == "-" { "standard input" } else { path };
+            let gap = if shown { "\n" } else { "" };
+            out.put(format!("{gap}==> {name} <==\n").as_bytes());
         }
+        shown = true;
         let mut piece = Vec::new();
         let mut seen = 0u64;
         let mut ring: VecDeque<Vec<u8>> = VecDeque::new();
         loop {
-            if !tail && seen >= count {
+            if !tail && !short && seen >= count {
                 break;
             }
             piece.clear();
@@ -67,7 +85,14 @@ fn head_tail(a: &[&str], tail: bool) -> i32 {
                 }
             }
             seen += 1;
-            if !tail || (from && seen >= count) {
+            if short {
+                ring.push_back(piece.clone());
+                if ring.len() as u64 > count
+                    && let Some(oldest) = ring.pop_front()
+                {
+                    out.put(&oldest);
+                }
+            } else if !tail || (from && seen >= count) {
                 out.put(&piece);
             } else if !from && count > 0 {
                 if ring.len() as u64 == count {
@@ -79,8 +104,120 @@ fn head_tail(a: &[&str], tail: bool) -> i32 {
                 break;
             }
         }
-        for piece in ring {
-            out.put(&piece);
+        if !short {
+            for piece in ring {
+                out.put(&piece);
+            }
+        }
+    });
+    if (o.has(b'f') || o.has(b'F')) && !out.failed() {
+        out.flush();
+        follow(a[0], &o.args, headers, &mut out);
+    }
+    out.finish(a[0], status)
+}
+
+/// `tail -f`: prints what is appended to the files until interrupted.
+fn follow(cmd: &str, files: &[&str], headers: bool, out: &mut Out) {
+    let mut seen: Vec<(&str, u64)> = files
+        .iter()
+        .filter(|&&f| f != "-")
+        .filter_map(|&f| Some((f, super::files::stat(f).ok()?.size)))
+        .collect();
+    let mut last = seen.last().map_or("", |f| f.0);
+    while !seen.is_empty() && !out.failed() {
+        for (path, at) in &mut seen {
+            let Ok(st) = super::files::stat(path) else {
+                continue;
+            };
+            if st.size < *at {
+                warn(cmd, &format!("{path}: el archivo se ha recortado"));
+                *at = 0;
+            }
+            if st.size == *at {
+                continue;
+            }
+            let Ok(data) = read_all(path) else {
+                continue;
+            };
+            if headers && last != *path {
+                out.put(format!("\n==> {path} <==\n").as_bytes());
+                last = path;
+            }
+            out.put(data.get(*at as usize..).unwrap_or_default());
+            *at = data.len() as u64;
+            out.flush();
+        }
+        if super::system::pause(200).is_err() {
+            break;
+        }
+    }
+}
+
+pub fn cat(a: &[&str]) -> i32 {
+    let long = [
+        ("number", 'n'),
+        ("number-nonblank", 'b'),
+        ("squeeze-blank", 's'),
+        ("show-ends", 'E'),
+        ("show-tabs", 'T'),
+        ("show-nonprinting", 'v'),
+        ("show-all", 'A'),
+    ];
+    let o = match Opts::parse_long(a, "nbsETvAetu", &long) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let all = o.has(b'A');
+    let ends = all || o.has(b'E') || o.has(b'e');
+    let tabs = all || o.has(b'T') || o.has(b't');
+    let visible = all || o.has(b'v') || o.has(b'e') || o.has(b't');
+    let (numbered, nonblank, squeeze) = (o.has(b'n'), o.has(b'b'), o.has(b's'));
+    let plain = !(ends || tabs || visible || numbered || nonblank || squeeze);
+    let mut out = Out::new();
+    let (mut line, mut at_start, mut blanks) = (0u64, true, 0u32);
+    let status = each_input(a[0], &o.args, |_, input| {
+        while let Some(chunk) = input.chunk() {
+            if plain {
+                // As it arrives: a terminal or a pipe sees each piece at once.
+                out.put(chunk);
+                out.flush();
+            } else {
+                for &b in chunk {
+                    if at_start {
+                        blanks = if b == b'\n' { blanks + 1 } else { 0 };
+                        if squeeze && blanks > 1 {
+                            continue;
+                        }
+                        if (numbered && !nonblank) || (nonblank && b != b'\n') {
+                            line += 1;
+                            out.put(format!("{line:>6}\t").as_bytes());
+                        }
+                    }
+                    at_start = b == b'\n';
+                    match b {
+                        b'\n' => out.put(if ends { b"$\n" } else { b"\n" }),
+                        b'\t' if tabs => out.put(b"^I"),
+                        b'\t' => out.put(b"\t"),
+                        _ if visible => {
+                            let low = b & 0x7f;
+                            if b >= 128 {
+                                out.put(b"M-");
+                            }
+                            match low {
+                                127 => out.put(b"^?"),
+                                0..32 => out.put(&[b'^', low + 64]),
+                                _ => out.put(&[low]),
+                            }
+                        }
+                        _ => out.put(&[b]),
+                    }
+                }
+                out.flush();
+            }
+            if out.failed() {
+                break;
+            }
         }
     });
     out.finish(a[0], status)
@@ -93,20 +230,42 @@ pub fn tail(a: &[&str]) -> i32 {
 }
 
 pub fn wc(a: &[&str]) -> i32 {
-    let o = opts!(a, "lwcm");
-    let pick = [o.has(b'l'), o.has(b'w'), o.has(b'm'), o.has(b'c')];
-    let pick = if pick == [false; 4] {
-        [true, true, false, true]
+    let long = [
+        ("lines", 'l'),
+        ("words", 'w'),
+        ("bytes", 'c'),
+        ("chars", 'm'),
+        ("max-line-length", 'L'),
+    ];
+    let o = match Opts::parse_long(a, "lwcmL", &long) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    // Lines, words, characters, bytes, longest line.
+    let pick = (*b"lwmcL").map(|c| o.has(c));
+    let pick = if pick == [false; 5] {
+        [true, true, false, true, false]
     } else {
         pick
     };
     let mut out = Out::new();
-    let mut total = [0u64; 4];
-    // A lone count is printed bare, so `$(wc -l < file)` compares as text.
+    let mut total = [0u64; 5];
+    // Columns as wide as the biggest size, like GNU; a lone count is bare.
     let lone = o.args.len() < 2 && pick.iter().filter(|&&p| p).count() == 1;
-    let width = if lone { 0 } else { 7 };
-    let row = |out: &mut Out, n: [u64; 4], name: &str| {
-        let cols: Vec<String> = (0..4)
+    let width = if lone {
+        0
+    } else {
+        let sizes = o.args.iter().try_fold(0u64, |sum, &f| {
+            let st = super::files::stat(f).ok()?;
+            (super::files::kind(&st) == sys::S_IFREG).then(|| sum + st.size)
+        });
+        match sizes {
+            Some(sum) if !o.args.is_empty() => sum.to_string().len(),
+            _ => 7,
+        }
+    };
+    let row = |out: &mut Out, n: [u64; 5], name: &str| {
+        let cols: Vec<String> = (0..5)
             .filter(|&i| pick[i])
             .map(|i| format!("{:>width$}", n[i]))
             .collect();
@@ -115,10 +274,17 @@ pub fn wc(a: &[&str]) -> i32 {
         out.line(format!("{}{sep}{name}", cols.join(" ")).as_bytes());
     };
     let status = each_input(a[0], &o.args, |path, input| {
-        let mut n = [0u64; 4];
+        let mut n = [0u64; 5];
         let mut inside = false;
+        let mut column = 0u64;
         while let Some(chunk) = input.chunk() {
             for &b in chunk {
+                column = match b {
+                    b'\n' => 0,
+                    b'\t' => column + 8 - column % 8,
+                    _ => column + u64::from(b & 0xc0 != 0x80),
+                };
+                n[4] = n[4].max(column);
                 n[0] += u64::from(b == b'\n');
                 let space = b.is_ascii_whitespace() || b == 11;
                 n[1] += u64::from(!space && !inside);
@@ -130,6 +296,7 @@ pub fn wc(a: &[&str]) -> i32 {
         for i in 0..4 {
             total[i] += n[i];
         }
+        total[4] = total[4].max(n[4]);
         row(&mut out, n, path);
     });
     if o.args.len() > 1 {
@@ -150,11 +317,14 @@ fn all_lines(cmd: &str, files: &[&str]) -> (Vec<Vec<u8>>, i32) {
     (lines, status)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SortSpec {
     pub numeric: bool,
     pub fold: bool,
     pub blank: bool,
+    pub reverse: bool,
+    /// `h` (human sizes), `V` (versions), `M` (month names) or 0.
+    pub order: u8,
     /// First and last field of `-k`, from 1.
     pub key: Option<(usize, usize)>,
     pub sep: Option<u8>,
@@ -206,52 +376,160 @@ impl SortSpec {
         if self.blank || (self.key.is_some() && self.sep.is_none()) {
             (x, y) = (x.trim_ascii_start(), y.trim_ascii_start());
         }
-        if self.numeric {
+        let order = if self.order == b'V' {
+            super::ls::version_order(x, y)
+        } else if self.order == b'h' {
+            // By suffix first, then by number, as GNU does.
+            let magnitude = |s: &[u8]| {
+                let s = s.trim_ascii_start();
+                let suffix = s
+                    .iter()
+                    .find(|c| !(c.is_ascii_digit() || **c == b'.' || **c == b'-'));
+                let rank = suffix
+                    .and_then(|c| b"KMGTPE".iter().position(|u| u == &c.to_ascii_uppercase()));
+                let number = leading_number(s);
+                let sign = if number < 0.0 {
+                    -1
+                } else {
+                    i32::from(number > 0.0)
+                };
+                (sign * (1 + rank.map_or(0, |r| r as i32 + 1)), number)
+            };
+            let (p, q) = (magnitude(x), magnitude(y));
+            p.0.cmp(&q.0).then_with(|| p.1.total_cmp(&q.1))
+        } else if self.order == b'M' {
+            let month = |s: &[u8]| {
+                let head = s
+                    .trim_ascii_start()
+                    .get(..3)
+                    .map(<[u8]>::to_ascii_uppercase);
+                let names = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC";
+                head.and_then(|h| names.split(' ').position(|m| m.as_bytes() == h))
+                    .map_or(0, |i| i + 1)
+            };
+            month(x).cmp(&month(y))
+        } else if self.numeric {
             leading_number(x).total_cmp(&leading_number(y))
         } else if self.fold {
             x.to_ascii_uppercase().cmp(&y.to_ascii_uppercase())
         } else {
             x.cmp(y)
-        }
+        };
+        if self.reverse { order.reverse() } else { order }
     }
 }
 
-pub fn sort(a: &[&str]) -> i32 {
-    let o = opts!(a, "nrufbk:t:o:");
-    let mut spec = SortSpec {
-        numeric: o.has(b'n'),
-        fold: o.has(b'f'),
-        blank: o.has(b'b'),
-        sep: o.get(b't').and_then(|s| s.bytes().next()),
-        key: None,
-    };
-    if let Some(k) = o.get(b'k') {
-        let mut parts = k.split(',').map(|p| {
-            p.trim_end_matches(|c: char| c.is_alphabetic())
-                .parse::<usize>()
-        });
-        spec.numeric |= k.contains('n');
-        match (parts.next(), parts.next()) {
-            (Some(Ok(f)), None) if f > 0 => spec.key = Some((f, usize::MAX)),
-            (Some(Ok(f)), Some(Ok(l))) if f > 0 => spec.key = Some((f, l)),
-            _ => {
-                warn(a[0], "clave -k no válida");
-                return 2;
+/// `-k F[.C][opts][,F[.C][opts]]`; a key with its own options ignores the
+/// global ones.
+fn sort_key(global: &SortSpec, text: &str) -> Option<SortSpec> {
+    let mut key = global.clone();
+    let flags: String = text.chars().filter(char::is_ascii_alphabetic).collect();
+    if !flags.is_empty() {
+        key = SortSpec {
+            sep: global.sep,
+            ..SortSpec::default()
+        };
+        for c in flags.chars() {
+            match c {
+                'n' | 'g' => key.numeric = true,
+                'f' => key.fold = true,
+                'b' => key.blank = true,
+                'r' => key.reverse = true,
+                'h' | 'V' | 'M' => key.order = c as u8,
+                _ => return None,
             }
         }
     }
-    let (mut lines, status) = all_lines(a[0], &o.args);
-    let reverse = o.has(b'r');
-    let unique = o.has(b'u');
-    lines.sort_by(|x, y| {
-        let mut r = spec.compare(x, y);
-        if r.is_eq() && !unique {
-            r = x.cmp(y);
-        }
-        if reverse { r.reverse() } else { r }
+    // shortcut: character positions (`F.C`) are accepted and ignored.
+    let mut parts = text.split(',').map(|p| {
+        p.trim_end_matches(|c: char| c.is_alphabetic())
+            .split('.')
+            .next()?
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
     });
+    let first = parts.next()??;
+    let last = parts.next().unwrap_or(Some(usize::MAX))?;
+    key.key = Some((first, last));
+    Some(key)
+}
+
+pub fn sort(a: &[&str]) -> i32 {
+    let long = [
+        ("numeric-sort", 'n'),
+        ("reverse", 'r'),
+        ("unique", 'u'),
+        ("ignore-case", 'f'),
+        ("ignore-leading-blanks", 'b'),
+        ("key", 'k'),
+        ("field-separator", 't'),
+        ("output", 'o'),
+        ("human-numeric-sort", 'h'),
+        ("version-sort", 'V'),
+        ("month-sort", 'M'),
+        ("check", 'c'),
+        ("stable", 's'),
+    ];
+    let o = match Opts::parse_long(a, "nrufbk:t:o:hVMcCsg", &long) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
+    let global = SortSpec {
+        numeric: o.has(b'n') || o.has(b'g'),
+        fold: o.has(b'f'),
+        blank: o.has(b'b'),
+        reverse: o.has(b'r'),
+        order: (*b"hVM").into_iter().find(|&c| o.has(c)).unwrap_or(0),
+        sep: o.get(b't').and_then(|s| s.bytes().next()),
+        key: None,
+    };
+    let mut keys = Vec::new();
+    for text in o.all(b'k') {
+        let Some(key) = sort_key(&global, text) else {
+            warn(a[0], &format!("clave -k no válida: {text}"));
+            return 2;
+        };
+        keys.push(key);
+    }
+    if keys.is_empty() {
+        keys.push(global.clone());
+    }
+    let (mut lines, status) = all_lines(a[0], &o.args);
+    let unique = o.has(b'u');
+    let by_keys = |x: &[u8], y: &[u8]| {
+        keys.iter()
+            .map(|k| k.compare(x, y))
+            .find(|r| r.is_ne())
+            .unwrap_or(Ordering::Equal)
+    };
+    // Lines equal by their keys are ordered whole, unless `-s` or `-u`.
+    let whole = |x: &[u8], y: &[u8]| {
+        by_keys(x, y).then_with(|| {
+            let r = if unique || o.has(b's') {
+                Ordering::Equal
+            } else {
+                x.cmp(y)
+            };
+            if global.reverse { r.reverse() } else { r }
+        })
+    };
+    if o.has(b'c') || o.has(b'C') {
+        let bad = lines.windows(2).position(|w| {
+            let r = whole(&w[0], &w[1]);
+            r.is_gt() || (unique && r.is_eq())
+        });
+        let Some(at) = bad else { return status };
+        if o.has(b'c') {
+            let name = o.args.first().copied().unwrap_or("-");
+            let line = String::from_utf8_lossy(&lines[at + 1]);
+            warn(a[0], &format!("{name}:{}: desorden: {line}", at + 2));
+        }
+        return 1;
+    }
+    lines.sort_by(|x, y| whole(x, y));
     if unique {
-        lines.dedup_by(|x, y| spec.compare(x, y).is_eq());
+        lines.dedup_by(|x, y| by_keys(x, y).is_eq());
     }
     let mut out = Out::new();
     // `-o` is opened only after reading, so it may be one of the inputs.
@@ -272,11 +550,47 @@ pub fn sort(a: &[&str]) -> i32 {
 }
 
 pub fn uniq(a: &[&str]) -> i32 {
-    let o = opts!(a, "cdui");
+    let long = [
+        ("count", 'c'),
+        ("repeated", 'd'),
+        ("unique", 'u'),
+        ("ignore-case", 'i'),
+        ("skip-fields", 'f'),
+        ("skip-chars", 's'),
+        ("check-chars", 'w'),
+    ];
+    let o = match Opts::parse_long(a, "cduif:s:w:", &long) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
     if o.args.len() > 1 {
         warn(a[0], "solo admite un archivo de entrada");
         return 2;
     }
+    let value = |c| o.get(c).and_then(|v: &str| v.parse::<usize>().ok());
+    let (fields, skip) = (value(b'f').unwrap_or(0), value(b's').unwrap_or(0));
+    let width = value(b'w').unwrap_or(usize::MAX);
+    // The part of a line that is compared.
+    let part = |line: &[u8]| {
+        let mut rest = line;
+        for _ in 0..fields {
+            rest = rest.trim_ascii_start();
+            let end = rest
+                .iter()
+                .position(u8::is_ascii_whitespace)
+                .unwrap_or(rest.len());
+            rest = &rest[end..];
+        }
+        rest.iter()
+            .skip(skip)
+            .take(width)
+            .copied()
+            .collect::<Vec<u8>>()
+    };
+    let same = |a: &[u8], b: &[u8]| {
+        let (a, b) = (part(a), part(b));
+        a == b || (o.has(b'i') && a.eq_ignore_ascii_case(&b))
+    };
     let mut out = Out::new();
     let status = each_input(a[0], &o.args, |_, input| {
         let mut previous: Option<(Vec<u8>, u64)> = None;
@@ -284,7 +598,7 @@ pub fn uniq(a: &[&str]) -> i32 {
         loop {
             let more = input.line(&mut line);
             if let Some((prev, count)) = &mut previous {
-                if more && (*prev == line || (o.has(b'i') && prev.eq_ignore_ascii_case(&line))) {
+                if more && same(prev, &line) {
                     *count += 1;
                     continue;
                 }
@@ -328,14 +642,27 @@ pub fn ranges(list: &str) -> Option<Vec<(usize, usize)>> {
 }
 
 pub fn cut(a: &[&str]) -> i32 {
-    let o = opts!(a, "d:f:c:b:s");
+    let long = [
+        ("delimiter", 'd'),
+        ("fields", 'f'),
+        ("characters", 'c'),
+        ("bytes", 'b'),
+        ("only-delimited", 's'),
+        ("output-delimiter", 'o'),
+        ("complement", 'x'),
+    ];
+    let o = match Opts::parse_long(a, "d:f:c:b:so:x", &long) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
     let by_field = o.get(b'f');
     let Some(list) = by_field.or(o.get(b'c')).or(o.get(b'b')).and_then(ranges) else {
         warn(a[0], "hace falta una lista válida con -f, -c o -b");
         return 2;
     };
     let delim = o.get(b'd').and_then(|d| d.bytes().next()).unwrap_or(b'\t');
-    let wanted = |n: usize| list.iter().any(|&(l, h)| n >= l && n <= h);
+    let wanted = |n: usize| list.iter().any(|&(l, h)| n >= l && n <= h) != o.has(b'x');
+    let between = o.get(b'o').map(str::as_bytes);
     let mut out = Out::new();
     let status = each_input(a[0], &o.args, |_, input| {
         let mut line = Vec::new();
@@ -357,7 +684,7 @@ pub fn cut(a: &[&str]) -> i32 {
                     .filter(|p| wanted(p.0))
                     .map(|p| p.1)
                     .collect();
-                out.line(&picked.join(&delim));
+                out.line(&picked.join(between.unwrap_or(&[delim])));
             }
         }
     });

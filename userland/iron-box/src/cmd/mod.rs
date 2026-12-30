@@ -6,6 +6,7 @@ pub mod awk;
 pub mod fetch;
 pub mod files;
 pub mod live;
+pub mod ls;
 pub mod regex;
 pub mod system;
 pub mod text;
@@ -217,6 +218,10 @@ impl<'a> Opts<'a> {
     /// `spec` is getopt-like: `"an:"` is flag `a` and option `n` with value.
     /// Options stop at the first operand when `spec` starts with `+`.
     pub fn parse(argv: &[&'a str], spec: &str) -> Result<Self, i32> {
+        Self::parse_long(argv, spec, &[])
+    }
+    /// `long` names each `--option` after the letter of `spec` it stands for.
+    pub fn parse_long(argv: &[&'a str], spec: &str, long: &[(&str, char)]) -> Result<Self, i32> {
         let stop = spec.starts_with('+');
         let mut flags = Vec::new();
         let mut args = Vec::new();
@@ -236,10 +241,37 @@ impl<'a> Opts<'a> {
                 args.push(a);
                 continue;
             }
+            if let Some(word) = a.strip_prefix("--") {
+                let (name, value) = match word.split_once('=') {
+                    Some((name, value)) => (name, Some(value)),
+                    None => (word, None),
+                };
+                let Some(&(_, c)) = long.iter().find(|l| l.0 == name) else {
+                    warn(argv[0], &format!("opción no reconocida: '{a}'"));
+                    return Err(2);
+                };
+                let takes = spec
+                    .find(c)
+                    .is_some_and(|k| spec.as_bytes().get(k + 1) == Some(&b':'));
+                let value = match value {
+                    Some(value) => value,
+                    None if takes && i < argv.len() => {
+                        i += 1;
+                        argv[i - 1]
+                    }
+                    None if takes => {
+                        warn(argv[0], &format!("falta el valor de {a}"));
+                        return Err(2);
+                    }
+                    None => "",
+                };
+                flags.push((c as u8, value));
+                continue;
+            }
             for (at, c) in a.bytes().enumerate().skip(1) {
                 let known = spec.bytes().position(|s| s == c && c != b':' && c != b'+');
                 let Some(k) = known else {
-                    warn(argv[0], &format!("opción no válida: {a}"));
+                    warn(argv[0], &format!("opción no válida -- '{}'", c as char));
                     return Err(2);
                 };
                 if spec.as_bytes().get(k + 1) != Some(&b':') {
@@ -293,6 +325,9 @@ pub fn run(tool: fn(&[&str]) -> i32, help: &str, args: &[&str]) -> i32 {
     }
     tool(args)
 }
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod compare;
 
 #[cfg(test)]
 mod io_tests {

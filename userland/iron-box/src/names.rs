@@ -3,7 +3,7 @@
 macro_rules! tool_table {
     ($m:ident) => {
         $m! {
-            ("listar","ls",legacy,"lista archivos"), ("ver","cat",legacy,"muestra archivos"),
+            ("listar","ls",ls::ls,"lista archivos"), ("ver","cat",text::cat,"muestra archivos"),
             ("decir","echo",legacy,"escribe sus argumentos"), ("donde","pwd",legacy,"carpeta actual"),
             ("crear","mkdir",legacy,"crea carpetas"), ("quitardir","rmdir",legacy,"borra carpetas vacías"),
             ("borrar","rm",legacy,"borra archivos"), ("mover","mv",legacy,"mueve o renombra"),

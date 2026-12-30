@@ -146,11 +146,16 @@ const CASES: &[(&str, &str)] = &[
     ),
 ];
 
-fn shell() -> std::path::PathBuf {
+pub(crate) fn shell() -> std::path::PathBuf {
+    build("iron-shell")
+}
+
+/// Builds one of the freestanding binaries so that it can run on the host.
+pub(crate) fn build(bin: &str) -> std::path::PathBuf {
     // Cargo locks the target directory, so both tests may call this.
     let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/sh-test");
     let status = Command::new(env!("CARGO"))
-        .args(["build", "--release", "--bin", "iron-shell"])
+        .args(["build", "--release", "--bin", bin])
         .args(["--target", "x86_64-unknown-none", "--target-dir"])
         .arg(&target)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -163,7 +168,7 @@ fn shell() -> std::path::PathBuf {
         .status()
         .unwrap();
     assert!(status.success());
-    target.join("x86_64-unknown-none/release/iron-shell")
+    target.join("x86_64-unknown-none/release").join(bin)
 }
 
 #[test]
