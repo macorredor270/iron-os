@@ -24,6 +24,68 @@ pub struct Info {
     pub pitch: u32,
 }
 
+/// Boot option for the screen size (`-fw_cfg name=…,string=WxH`, or `auto`
+/// for the mode the display's EDID prefers).
+pub const RESOLUTION_OPTION: &str = "opt/iron/resolution";
+const DEFAULT_MODE: (u32, u32) = (1024, 768);
+
+/// Bytes of a `width`×`height` picture, or `None` for a size not accepted.
+pub fn mode_bytes(width: u32, height: u32) -> Option<u64> {
+    // The Bochs adapter rounds widths down to a multiple of 8.
+    ((640..=4096).contains(&width) && (480..=2160).contains(&height) && width.is_multiple_of(8))
+        .then(|| u64::from(width) * 4 * u64::from(height))
+}
+
+/// `1920x1080`.
+pub fn parse_mode(text: &[u8]) -> Option<(u32, u32)> {
+    let text = core::str::from_utf8(text).ok()?.trim();
+    let (width, height) = text.split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+/// Size of the first detailed timing of an EDID block (the preferred mode).
+pub fn edid_preferred(edid: &[u8]) -> Option<(u32, u32)> {
+    let block = edid.get(..128)?;
+    if block[..8] != [0, 255, 255, 255, 255, 255, 255, 0]
+        || block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b)) != 0
+    {
+        return None;
+    }
+    let d = &block[54..72];
+    if d[0] == 0 && d[1] == 0 {
+        return None; // a display descriptor, not a timing
+    }
+    let width = u32::from(d[2]) | (u32::from(d[4] & 0xf0) << 4);
+    let height = u32::from(d[5]) | (u32::from(d[7] & 0xf0) << 4);
+    Some((width, height))
+}
+
+/// The mode to set: what the boot option asks for when it is sane and `fits`
+/// in video memory, else 1024x768 (and `log` says why).
+pub fn choose_mode(
+    option: &[u8],
+    edid: Option<(u32, u32)>,
+    fits: impl Fn(u32, u32) -> bool,
+    log: fn(&str),
+) -> (u32, u32) {
+    if option.is_empty() {
+        return DEFAULT_MODE;
+    }
+    let auto = option.trim_ascii() == b"auto";
+    let wanted = if auto { edid } else { parse_mode(option) };
+    match wanted {
+        Some((w, h)) if mode_bytes(w, h).is_some() && fits(w, h) => (w, h),
+        _ => {
+            log(if auto {
+                "[INFO] No usable preferred mode from the display: using 1024x768\n"
+            } else {
+                "[FAIL] opt/iron/resolution is not a mode this display can show: using 1024x768\n"
+            });
+            DEFAULT_MODE
+        }
+    }
+}
+
 /// Hooks of the architecture's display adapter.
 #[derive(Clone, Copy)]
 pub struct Adapter {
@@ -257,6 +319,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modes_come_from_the_option_or_the_edid() {
+        let any = |_, _| true;
+        let quiet: fn(&str) = |_| {};
+        assert_eq!(
+            choose_mode(b"", Some((1920, 1080)), any, quiet),
+            (1024, 768)
+        );
+        assert_eq!(choose_mode(b"1920x1200", None, any, quiet), (1920, 1200));
+        for bad in [&b"1x1"[..], b"99999x99999", b"1366x768", b"big", b"1280x"] {
+            assert_eq!(choose_mode(bad, None, any, quiet), (1024, 768));
+        }
+        let narrow = |w, _| w < 1280;
+        assert_eq!(choose_mode(b"1920x1080", None, narrow, quiet), (1024, 768));
+        let mut edid = [0u8; 128];
+        edid[1..7].fill(255);
+        edid[54] = 1;
+        (edid[56], edid[58], edid[59], edid[61]) = (0x00, 0x50, 0x20, 0x30); // 1280x800
+        edid[127] = 0u8.wrapping_sub(edid.iter().fold(0u8, |s, &b| s.wrapping_add(b)));
+        assert_eq!(edid_preferred(&edid), Some((1280, 800)));
+        let preferred = edid_preferred(&edid);
+        assert_eq!(choose_mode(b"auto", preferred, any, quiet), (1280, 800));
+        edid[127] = edid[127].wrapping_add(1);
+        assert_eq!(edid_preferred(&edid), None);
+    }
+
+    #[test]
     fn ps2_packets_and_screeninfo() {
         let mut d = Ps2Decoder::new();
         d.size = 4;
@@ -297,9 +385,30 @@ pub mod x86 {
     use crate::sync::SpinLock;
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    /// True when QEMU's fw_cfg (I/O ports 0x510/0x511) carries the file
-    /// `name`, e.g. a boot option given with `-fw_cfg name=opt/…,string=1`.
+    /// True when QEMU's fw_cfg carries the file `name`, e.g. a boot option
+    /// given with `-fw_cfg name=opt/…,string=1`.
     pub fn fw_cfg_has_file(name: &str) -> bool {
+        fw_cfg_find(name).is_some()
+    }
+
+    /// Reads the fw_cfg file `name` into `out`; returns the bytes read.
+    fn fw_cfg_read(name: &str, out: &mut [u8]) -> usize {
+        let Some((select, size)) = fw_cfg_find(name) else {
+            return 0;
+        };
+        let n = out.len().min(size as usize);
+        // SAFETY: the fw_cfg selector and data ports found above.
+        unsafe {
+            outw(0x510, select);
+            for b in out[..n].iter_mut() {
+                *b = inb(0x511);
+            }
+        }
+        n
+    }
+
+    /// Selector and size of the fw_cfg (I/O ports 0x510/0x511) file `name`.
+    fn fw_cfg_find(name: &str) -> Option<(u16, u32)> {
         // SAFETY: fw_cfg selector and data ports; a missing device reads 0xff.
         unsafe {
             outw(0x510, 0);
@@ -308,7 +417,7 @@ pub mod x86 {
                 *b = inb(0x511);
             }
             if &signature != b"QEMU" {
-                return false;
+                return None;
             }
             outw(0x510, 0x19);
             let mut word = [0u8; 4];
@@ -323,11 +432,12 @@ pub mod x86 {
                 }
                 let end = entry[8..].iter().position(|&c| c == 0).unwrap_or(56);
                 if &entry[8..8 + end] == name.as_bytes() {
-                    return true;
+                    let size = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
+                    return Some((u16::from_be_bytes([entry[4], entry[5]]), size));
                 }
             }
         }
-        false
+        None
     }
 
     fn dispi_write(index: u16, value: u16) {
@@ -345,17 +455,34 @@ pub mod x86 {
         }
     }
 
-    pub const WIDTH: u32 = 1024;
-    pub const HEIGHT: u32 = 768;
-    /// Rows skipped at the start of video memory: the VGA text console
-    /// (characters and the font in planes 0–2) lives in the first 256 KiB
-    /// and must survive graphics mode so the console comes back intact.
-    const SKIP_ROWS: u32 = 64;
-    static HEIGHT_TOTAL: AtomicU32 = AtomicU32::new(HEIGHT + SKIP_ROWS);
+    static WIDTH: AtomicU32 = AtomicU32::new(super::DEFAULT_MODE.0);
+    static HEIGHT: AtomicU32 = AtomicU32::new(super::DEFAULT_MODE.1);
 
-    /// Finds the adapter: (framebuffer physical address, bytes needed,
-    /// offset of the visible picture).
-    pub fn bga_find() -> Option<(u64, u64, u64)> {
+    /// The VGA text console (characters and the font in planes 0–2) lives in
+    /// the first 256 KiB of video memory and must survive graphics mode, so
+    /// the picture starts after these rows.
+    fn skip_rows(width: u32) -> u32 {
+        (256u32 << 10).div_ceil(width * 4)
+    }
+
+    /// Preferred mode in the EDID of the adapter's MMIO BAR.
+    fn edid_mode(slot: u8, map: fn(u64, u64) -> Option<u64>) -> Option<(u32, u32)> {
+        let bar = crate::virtio::pci::read32(0, slot, 0, 0x18);
+        if bar & 1 != 0 || bar & !0xf == 0 {
+            return None;
+        }
+        let at = map(u64::from(bar & !0xf), 0x1000)? as usize;
+        let mut edid = [0u8; 128];
+        for (i, b) in edid.iter_mut().enumerate() {
+            // SAFETY: the first bytes of the mapped MMIO page.
+            *b = unsafe { ((at + i) as *const u8).read_volatile() };
+        }
+        super::edid_preferred(&edid)
+    }
+
+    /// Finds the adapter and picks its mode: (framebuffer physical address,
+    /// bytes needed, offset of the visible picture).
+    pub fn bga_find(map: fn(u64, u64) -> Option<u64>, log: fn(&str)) -> Option<(u64, u64, u64)> {
         for slot in 0..32u8 {
             let id = crate::virtio::pci::read32(0, slot, 0, 0);
             if id == 0x1111_1234 {
@@ -364,9 +491,20 @@ pub mod x86 {
                 if !(0xb0c2..=0xb0cf).contains(&dispi_read(0)) {
                     return None;
                 }
-                let pitch = WIDTH as u64 * 4;
-                let offset = SKIP_ROWS as u64 * pitch;
-                return Some((bar, offset + pitch * HEIGHT as u64, offset));
+                // Video memory, in 64 KiB units.
+                let vram = u64::from(dispi_read(0xa)) << 16;
+                let fits = |w: u32, h: u32| {
+                    u64::from(w) * 4 * u64::from(skip_rows(w) + h) <= vram.max(4 << 20)
+                };
+                let mut option = [0u8; 16];
+                let n = fw_cfg_read(super::RESOLUTION_OPTION, &mut option);
+                let edid = edid_mode(slot, map);
+                let (width, height) = super::choose_mode(&option[..n], edid, fits, log);
+                WIDTH.store(width, Ordering::Relaxed);
+                HEIGHT.store(height, Ordering::Relaxed);
+                let pitch = u64::from(width) * 4;
+                let offset = u64::from(skip_rows(width)) * pitch;
+                return Some((bar, offset + pitch * u64::from(height), offset));
             }
         }
         None
@@ -464,16 +602,18 @@ pub mod x86 {
             if saved.is_none() {
                 *saved = Some(vga_save());
             }
+            let Info { width, height, .. } = info();
+            let skip = skip_rows(width);
             dispi_write(4, 0);
-            dispi_write(1, WIDTH as u16);
-            dispi_write(2, HEIGHT as u16);
+            dispi_write(1, width as u16);
+            dispi_write(2, height as u16);
             dispi_write(3, 32);
-            dispi_write(6, WIDTH as u16); // virtual width
-            dispi_write(7, HEIGHT_TOTAL.load(Ordering::Relaxed) as u16);
+            dispi_write(6, width as u16); // virtual width
+            dispi_write(7, (height + skip) as u16);
             dispi_write(4, 0x01 | 0x40); // enabled, linear framebuffer
             // Offsets after enabling (enabling resets them).
             dispi_write(8, 0);
-            dispi_write(9, SKIP_ROWS as u16);
+            dispi_write(9, skip as u16);
         } else {
             dispi_write(4, 0);
             if let Some(st) = SAVED.lock().take() {
@@ -483,10 +623,11 @@ pub mod x86 {
     }
 
     pub fn info() -> Info {
+        let width = WIDTH.load(Ordering::Relaxed);
         Info {
-            width: WIDTH,
-            height: HEIGHT,
-            pitch: WIDTH * 4,
+            width,
+            height: HEIGHT.load(Ordering::Relaxed),
+            pitch: width * 4,
         }
     }
 
@@ -621,9 +762,6 @@ pub mod ramfb {
     use crate::virtio::DmaHal;
     use core::sync::atomic::{Ordering, fence};
 
-    pub const WIDTH: u32 = 1024;
-    pub const HEIGHT: u32 = 768;
-
     fn w16(base: usize, off: usize, v: u16) {
         // SAFETY: fw_cfg MMIO registers at `base` (the selector is write-only).
         unsafe { core::ptr::write_volatile((base + off) as *mut u16, v) }
@@ -662,12 +800,21 @@ pub mod ramfb {
         find_file(base, name).is_some()
     }
 
-    /// Sets up a WIDTH×HEIGHT XRGB framebuffer. `fw_cfg` is the mapped
-    /// register window. Returns (kernel virtual address, geometry).
-    pub fn init(fw_cfg: usize, hal: DmaHal) -> Result<(usize, Info), &'static str> {
+    /// Sets up an XRGB framebuffer of the size the boot option asks for
+    /// (ramfb has no EDID). `fw_cfg` is the mapped register window. Returns
+    /// (kernel virtual address, geometry).
+    pub fn init(fw_cfg: usize, hal: DmaHal, log: fn(&str)) -> Result<(usize, Info), &'static str> {
         let select = find_file(fw_cfg, "etc/ramfb").ok_or("no ramfb device (fw_cfg etc/ramfb)")?;
-        let pitch = WIDTH * 4;
-        let pages = (pitch * HEIGHT).div_ceil(4096) as usize;
+        let mut option = [0u8; 16];
+        if let Some(file) = find_file(fw_cfg, super::RESOLUTION_OPTION) {
+            w16(fw_cfg, 8, file.to_be());
+            // Short strings only: the device reads zeros past the end.
+            option.fill_with(|| r8(fw_cfg));
+        }
+        let n = option.iter().position(|&c| c == 0).unwrap_or(option.len());
+        let (width, height) = super::choose_mode(&option[..n], None, |_, _| true, log);
+        let pitch = width * 4;
+        let pages = (pitch * height).div_ceil(4096) as usize;
         let fb =
             (hal.allocate_contiguous)(pages).ok_or("no contiguous memory for the framebuffer")?;
         let virt = (hal.phys_to_virt)(fb);
@@ -679,8 +826,8 @@ pub mod ramfb {
         let mut cfg = [0u8; 28];
         cfg[0..8].copy_from_slice(&fb.to_be_bytes());
         cfg[8..12].copy_from_slice(&0x3432_5258u32.to_be_bytes()); // 'XR24'
-        cfg[16..20].copy_from_slice(&WIDTH.to_be_bytes());
-        cfg[20..24].copy_from_slice(&HEIGHT.to_be_bytes());
+        cfg[16..20].copy_from_slice(&width.to_be_bytes());
+        cfg[20..24].copy_from_slice(&height.to_be_bytes());
         cfg[24..28].copy_from_slice(&pitch.to_be_bytes());
         let mut dma = [0u8; 16];
         let control = ((select as u32) << 16) | 0x08 | 0x10; // select + write
@@ -710,8 +857,8 @@ pub mod ramfb {
                     Ok((
                         virt as usize,
                         Info {
-                            width: WIDTH,
-                            height: HEIGHT,
+                            width,
+                            height,
                             pitch,
                         },
                     ))

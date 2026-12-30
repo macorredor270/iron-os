@@ -553,7 +553,7 @@ fn start_network() {
     }
     match fw_cfg
         .ok_or("cannot map fw_cfg")
-        .and_then(|b| iron_core::fb::ramfb::init(b as usize, hal))
+        .and_then(|b| iron_core::fb::ramfb::init(b as usize, hal, puts))
     {
         Ok((base, info)) => {
             iron_core::fb::register(iron_core::fb::Adapter {
@@ -561,7 +561,10 @@ fn start_network() {
                 info,
                 set_graphics: iron_core::fb::ramfb::set_graphics,
             });
-            puts("[OK] Framebuffer: QEMU ramfb 1024x768x32 as /dev/fb0\n");
+            puts(&alloc::format!(
+                "[OK] Framebuffer: QEMU ramfb {}x{}x32 as /dev/fb0\n",
+                info.width, info.height
+            ));
         }
         Err(message) => {
             puts("[INFO] No framebuffer: ");
