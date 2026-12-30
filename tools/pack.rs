@@ -252,11 +252,13 @@ pub fn pack(data: &[u8], machine: Machine) -> Vec<u8> {
             .checked_sub(model.last_distance())
             .map_or(0, |from| data[from]);
         model.step(&mut encoder, at, previous, guess, step);
+        let from = at;
         at += match step {
             Step::Literal(_) => 1,
             Step::Match { length, .. } => length,
         };
         previous = data[at - 1];
+        model.saw(&data[from..at]);
     }
     for _ in 0..5 {
         encoder.shift();
