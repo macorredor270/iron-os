@@ -3,6 +3,7 @@
 mod builtins;
 mod editor;
 mod expand;
+mod extra;
 mod parser;
 mod run;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -14,7 +15,7 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use iron_rt::sys;
 use parser::{INCOMPLETE, Node, assignment};
 
@@ -40,16 +41,94 @@ fn install_signal(signal: usize, action: Option<&str>) {
     let _ = sys::sigaction(signal, handler, 0);
 }
 
+/// Options of `shopt`, in the order of `SHOPT`.
+const SHOPT_NAMES: [&str; 8] = [
+    "dotglob",
+    "extglob",
+    "failglob",
+    "globstar",
+    "nocaseglob",
+    "nocasematch",
+    "nullglob",
+    "lastpipe",
+];
+static SHOPT: [AtomicBool; 8] = [
+    AtomicBool::new(false),
+    // Extended patterns are always understood.
+    AtomicBool::new(true),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+const DOTGLOB: usize = 0;
+const FAILGLOB: usize = 2;
+const GLOBSTAR: usize = 3;
+const NOCASEGLOB: usize = 4;
+const NOCASEMATCH: usize = 5;
+const NULLGLOB: usize = 6;
+
+fn shopt(index: usize) -> bool {
+    SHOPT[index].load(Ordering::Relaxed)
+}
+
+static SEED: AtomicU32 = AtomicU32::new(0);
+
+/// `$RANDOM`: xorshift, seeded from the clock and the process.
+fn random() -> u32 {
+    let mut x = SEED.load(Ordering::Relaxed);
+    if x == 0 {
+        let nanoseconds = sys::clock_gettime(1).map_or(1, |t| t.nsec as u32);
+        x = (nanoseconds ^ (sys::getpid() as u32).wrapping_mul(0x9e37_79b9)) | 1;
+    }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    SEED.store(x, Ordering::Relaxed);
+    x >> 1
+}
+
 #[derive(Clone)]
 enum Value {
     Scalar(String),
     Array(BTreeMap<i64, String>),
+    /// `declare -A`.
+    Map(BTreeMap<String, String>),
 }
 
+impl Default for Value {
+    fn default() -> Value {
+        Value::Scalar(String::new())
+    }
+}
+
+/// The subscript of an array element.
 #[derive(Clone)]
+enum Key {
+    Index(i64),
+    Name(String),
+}
+
+#[derive(Clone, Default)]
 struct Variable {
     value: Value,
     exported: bool,
+    readonly: bool,
+    /// `declare -i`: values are arithmetic.
+    integer: bool,
+    /// `declare -n`: the value is the name of another variable.
+    reference: bool,
+    /// `declare -u` and `declare -l`.
+    upper: Option<bool>,
+}
+
+/// An assignment whose words have been expanded.
+enum Assigned {
+    One(Option<String>, String),
+    /// The elements of `(...)` with the subscripts that were given.
+    List(Vec<(Option<String>, String)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +147,10 @@ struct Options {
     nounset: bool,
     xtrace: bool,
     pipefail: bool,
+    noglob: bool,
+    noclobber: bool,
+    allexport: bool,
+    noexec: bool,
 }
 
 struct Job {
@@ -81,6 +164,8 @@ struct Job {
     status: i32,
     /// Status of the last process that failed, for `pipefail`.
     failure: i32,
+    /// Every process and its status, for `PIPESTATUS`.
+    order: Vec<(isize, i32)>,
     terminal_modes: Option<sys::Termios>,
 }
 
@@ -113,6 +198,20 @@ struct Shell {
     /// The next simple command may replace this process.
     exec_here: bool,
     background: bool,
+    /// Descriptors of `<(...)` that the running command uses.
+    extras: Vec<usize>,
+    /// The stack of `pushd`, without the current directory.
+    directories: Vec<String>,
+    /// Status of each command of the last pipeline.
+    pipe: Vec<i32>,
+    /// Functions being run, for `FUNCNAME`.
+    calls: Vec<String>,
+    /// `getopts`: position inside the current word, and `OPTIND` as it left it.
+    option_at: usize,
+    option_index: usize,
+    /// Monotonic milliseconds from which `SECONDS` counts.
+    started: i64,
+    trapping: bool,
 }
 
 fn write(fd: usize, text: &str) {
@@ -147,37 +246,92 @@ impl Shell {
         if let Ok(position) = name.parse::<usize>() {
             return self.positional.get(position.checked_sub(1)?).cloned();
         }
-        match &self.variables.get(name)?.value {
+        let name = self.target(name);
+        let Some(variable) = self.variables.get(name) else {
+            if let Some((array, Some(subscript))) = extra::split_reference(name) {
+                let key = match self.variables.get(array).map(|v| &v.value) {
+                    Some(Value::Map(_)) => Key::Name(subscript.to_string()),
+                    _ => Key::Index(subscript.parse().ok()?),
+                };
+                return self.element(array, &key);
+            }
+            return self.dynamic(name);
+        };
+        match &variable.value {
             Value::Scalar(value) => Some(value.clone()),
             Value::Array(elements) => elements.get(&0).cloned(),
+            Value::Map(elements) => elements.get("0").cloned(),
         }
     }
 
+    /// The variable a name stands for, following `declare -n`.
+    fn target<'a>(&'a self, name: &'a str) -> &'a str {
+        let mut name = name;
+        for _ in 0..8 {
+            match self.variables.get(name) {
+                Some(variable) if variable.reference => match &variable.value {
+                    Value::Scalar(other) if !other.is_empty() => name = other,
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        name
+    }
+
+    /// What a variable makes of a value: `declare -i`, `-u`, `-l`, `-r`.
+    fn convert(&mut self, name: &str, value: &str) -> Result<String, String> {
+        let Some(variable) = self.variables.get(name) else {
+            return Ok(value.to_string());
+        };
+        if variable.readonly {
+            return Err(format!("{name}: readonly variable"));
+        }
+        Ok(match (variable.integer, variable.upper) {
+            (true, _) => self.arithmetic(value)?.to_string(),
+            (_, Some(true)) => value.to_uppercase(),
+            (_, Some(false)) => value.to_lowercase(),
+            _ => value.to_string(),
+        })
+    }
+
+    /// Sets a variable, or one element when the name has a subscript.
     fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
-        if !parser::is_name(name) {
+        let name = self.target(name).to_string();
+        if let Some((array, Some(subscript))) = extra::split_reference(&name) {
+            let key = self.key(array, subscript)?;
+            return self.set_element(array, key, value, false);
+        }
+        if !parser::is_name(&name) {
             return Err(format!("{name}: not a valid name"));
         }
-        let variable = self.variables.entry(name.to_string()).or_insert(Variable {
-            value: Value::Scalar(String::new()),
-            exported: false,
-        });
+        if name == "SECONDS" || name == "RANDOM" {
+            let number: i64 = value.parse().unwrap_or(0);
+            if name == "RANDOM" {
+                SEED.store(number as u32, Ordering::Relaxed);
+            } else {
+                self.started = system::monotonic_ms() as i64 - number.saturating_mul(1000);
+            }
+            return Ok(());
+        }
+        let value = self.convert(&name, value)?;
+        let export = self.options.allexport;
+        let variable = self.variables.entry(name).or_default();
+        variable.exported |= export;
         match &mut variable.value {
-            Value::Scalar(old) => *old = value.to_string(),
+            Value::Scalar(old) => *old = value,
             Value::Array(elements) => {
-                elements.insert(0, value.to_string());
+                elements.insert(0, value);
+            }
+            Value::Map(elements) => {
+                elements.insert("0".to_string(), value);
             }
         }
         Ok(())
     }
 
     fn export(&mut self, name: &str) {
-        self.variables
-            .entry(name.to_string())
-            .or_insert(Variable {
-                value: Value::Scalar(String::new()),
-                exported: false,
-            })
-            .exported = true;
+        self.variables.entry(name.to_string()).or_default().exported = true;
     }
 
     fn environment(&self) -> Vec<String> {
@@ -186,20 +340,37 @@ impl Shell {
             .filter(|(_, v)| v.exported)
             .filter_map(|(name, v)| match &v.value {
                 Value::Scalar(value) => Some(format!("{name}={value}")),
-                Value::Array(_) => None,
+                _ => None,
             })
             .collect()
     }
 
     fn elements(&self, name: &str) -> Option<Vec<(String, String)>> {
-        match &self.variables.get(name)?.value {
-            Value::Scalar(value) => Some(alloc::vec![("0".to_string(), value.clone())]),
-            Value::Array(elements) => Some(
-                elements
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.clone()))
-                    .collect(),
-            ),
+        let name = self.target(name);
+        let Some(variable) = self.variables.get(name) else {
+            let list = self.dynamic_list(name)?.into_iter().enumerate();
+            return Some(list.map(|(i, v)| (i.to_string(), v)).collect());
+        };
+        Some(match &variable.value {
+            Value::Scalar(value) => alloc::vec![("0".to_string(), value.clone())],
+            Value::Array(elements) => elements
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            Value::Map(elements) => elements
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        })
+    }
+
+    /// The key a subscript means: text for `declare -A`, else arithmetic.
+    fn key(&mut self, name: &str, subscript: &str) -> Result<Key, String> {
+        let value = self.variables.get(self.target(name)).map(|v| &v.value);
+        if matches!(value, Some(Value::Map(_))) {
+            Ok(Key::Name(self.single(subscript)?))
+        } else {
+            Ok(Key::Index(self.arithmetic(subscript)?))
         }
     }
 
@@ -214,20 +385,31 @@ impl Shell {
         }
     }
 
-    fn element(&self, name: &str, index: i64) -> Option<String> {
-        let index = self.index(name, index);
-        match &self.variables.get(name)?.value {
-            Value::Scalar(value) => (index == 0).then(|| value.clone()),
-            Value::Array(elements) => elements.get(&index).cloned(),
+    fn element(&self, name: &str, key: &Key) -> Option<String> {
+        let name = self.target(name);
+        let Some(variable) = self.variables.get(name) else {
+            let Key::Index(index) = key else { return None };
+            let mut list = self.dynamic_list(name)?;
+            let index = usize::try_from(*index).ok().filter(|i| *i < list.len())?;
+            return Some(list.swap_remove(index));
+        };
+        match (&variable.value, key) {
+            (Value::Scalar(value), Key::Index(0 | -1)) => Some(value.clone()),
+            (Value::Array(elements), Key::Index(index)) => {
+                elements.get(&self.index(name, *index)).cloned()
+            }
+            (Value::Map(elements), Key::Name(key)) => elements.get(key).cloned(),
+            _ => None,
         }
     }
 
     fn declare_array(&mut self, name: &str) {
-        let variable = self.variables.entry(name.to_string()).or_insert(Variable {
-            value: Value::Array(BTreeMap::new()),
-            exported: false,
-        });
-        if let Value::Scalar(old) = &variable.value {
+        let name = self.target(name).to_string();
+        let new = !self.variables.contains_key(&name);
+        let variable = self.variables.entry(name).or_default();
+        if new {
+            variable.value = Value::Array(BTreeMap::new());
+        } else if let Value::Scalar(old) = &variable.value {
             let elements = [(0, old.clone())].into_iter().collect();
             variable.value = Value::Array(elements);
         }
@@ -236,67 +418,142 @@ impl Shell {
     fn set_element(
         &mut self,
         name: &str,
-        index: i64,
+        key: Key,
         value: &str,
         append: bool,
     ) -> Result<(), String> {
-        self.declare_array(name);
-        let index = self.index(name, index);
-        if index < 0 {
-            return Err(format!("{name}: bad array subscript"));
+        let name = self.target(name).to_string();
+        self.declare_array(&name);
+        let integer = self.variables.get(&name).is_some_and(|v| v.integer);
+        let mut value = value.to_string();
+        if append && let Some(old) = self.element(&name, &key) {
+            value = if integer {
+                format!("{old}+({value})")
+            } else {
+                old + &value
+            };
         }
-        if let Some(Value::Array(elements)) = self.variables.get_mut(name).map(|v| &mut v.value) {
-            let slot = elements.entry(index).or_default();
-            if !append {
-                slot.clear();
+        let value = self.convert(&name, &value)?;
+        let key = match key {
+            Key::Index(index) => Key::Index(self.index(&name, index)),
+            key => key,
+        };
+        match (self.variables.get_mut(&name).map(|v| &mut v.value), key) {
+            (Some(Value::Array(elements)), Key::Index(index)) if index >= 0 => {
+                elements.insert(index, value);
             }
-            slot.push_str(value);
+            (Some(Value::Map(elements)), Key::Name(key)) => {
+                elements.insert(key, value);
+            }
+            (Some(Value::Map(elements)), Key::Index(index)) => {
+                elements.insert(index.to_string(), value);
+            }
+            _ => return Err(format!("{name}: bad array subscript")),
         }
         Ok(())
     }
 
     fn set_array(&mut self, name: &str, values: Vec<String>) {
-        let exported = self.variables.get(name).is_some_and(|v| v.exported);
-        let value = Value::Array((0..).zip(values).collect());
-        self.variables
-            .insert(name.to_string(), Variable { value, exported });
+        let name = self.target(name).to_string();
+        self.variables.entry(name).or_default().value = Value::Array((0..).zip(values).collect());
     }
 
     /// Performs one `name=value`, `name+=value`, `name[i]=value` or array word.
     fn assign(&mut self, word: &str) -> Result<(), String> {
-        let (name, subscript, append, value) =
+        let value = self.evaluate(word)?;
+        self.store(word, value)
+    }
+
+    /// Expands the right side of an assignment without performing it.
+    fn evaluate(&mut self, word: &str) -> Result<Assigned, String> {
+        let (_, subscript, _, value) =
             assignment(word).ok_or_else(|| format!("{word}: bad assignment"))?;
-        if let Some(inner) = value.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
-            let aliases = BTreeMap::new();
-            let words = parser::Parser::new(inner, &aliases).words()?;
-            let mut values = self.fields(&words)?;
-            if append {
-                self.declare_array(name);
-                if let Some(Value::Array(old)) = self.variables.get(name).map(|v| &v.value) {
-                    let mut all: Vec<String> = old.values().cloned().collect();
-                    all.append(&mut values);
-                    values = all;
+        let Some(inner) = value.strip_prefix('(').and_then(|v| v.strip_suffix(')')) else {
+            let subscript = subscript.map(str::to_string);
+            return Ok(Assigned::One(subscript, self.single(value)?));
+        };
+        let aliases = BTreeMap::new();
+        let mut list = Vec::new();
+        for word in parser::Parser::new(inner, &aliases).words()? {
+            if let Some((subscript, value)) = word
+                .strip_prefix('[')
+                .and_then(|w| w.split_once("]="))
+                .filter(|(subscript, _)| !subscript.is_empty())
+            {
+                list.push((Some(subscript.to_string()), self.single(value)?));
+            } else {
+                let values = self.fields(core::slice::from_ref(&word))?;
+                list.extend(values.into_iter().map(|v| (None, v)));
+            }
+        }
+        Ok(Assigned::List(list))
+    }
+
+    fn store(&mut self, word: &str, value: Assigned) -> Result<(), String> {
+        let (name, _, append, _) =
+            assignment(word).ok_or_else(|| format!("{word}: bad assignment"))?;
+        let name = self.target(name).to_string();
+        let list = match value {
+            Assigned::One(Some(subscript), value) => {
+                let key = self.key(&name, &subscript)?;
+                return self.set_element(&name, key, &value, append);
+            }
+            Assigned::One(None, value) => {
+                if !append {
+                    return self.set(&name, &value);
+                }
+                let old = self.get(&name).unwrap_or_default();
+                let integer = self.variables.get(&name).is_some_and(|v| v.integer);
+                return if integer {
+                    self.set(&name, &format!("{old}+({value})"))
+                } else {
+                    self.set(&name, &(old + &value))
+                };
+            }
+            Assigned::List(list) => list,
+        };
+        self.convert(&name, "")?;
+        if append {
+            self.declare_array(&name);
+        }
+        let variable = self.variables.entry(name.clone()).or_default();
+        let map = matches!(variable.value, Value::Map(_));
+        let mut next = 0;
+        match &mut variable.value {
+            Value::Array(old) if append => {
+                next = old.keys().next_back().map_or(0, |last| last + 1);
+            }
+            Value::Map(old) => {
+                if !append {
+                    old.clear();
                 }
             }
-            self.set_array(name, values);
-            return Ok(());
+            value => *value = Value::Array(BTreeMap::new()),
         }
-        let mut value = self.single(value)?;
-        if let Some(subscript) = subscript {
-            let index = self.arithmetic(subscript)?;
-            return self.set_element(name, index, &value, append);
+        let mut list = list.into_iter();
+        while let Some((subscript, value)) = list.next() {
+            let (key, value) = match subscript {
+                Some(subscript) => (self.key(&name, &subscript)?, value),
+                // `declare -A m=(key value key value)`
+                None if map => {
+                    let next = list.next().map(|(_, v)| v).unwrap_or_default();
+                    (Key::Name(value), next)
+                }
+                None => (Key::Index(next), value),
+            };
+            if let Key::Index(index) = key {
+                next = index + 1;
+            }
+            self.set_element(&name, key, &value, false)?;
         }
-        if append {
-            value.insert_str(0, &self.get(name).unwrap_or_default());
-        }
-        self.set(name, &value)
+        Ok(())
     }
 
     /// Names offered by completion and accepted by the highlighter.
     fn context(&self) -> editor::Context {
         let mut commands: Vec<String> = [
             "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case",
-            "esac", "function", "[[", "{", "}", "!",
+            "esac", "function", "select", "time", "[[", "{", "}", "!",
         ]
         .iter()
         .chain(&builtins::BUILTINS)
@@ -508,6 +765,7 @@ pub fn main() -> i32 {
         pid: sys::getpid(),
         modes: sys::tcgetattr(0).ok(),
         name: String::from("iron-shell"),
+        started: system::monotonic_ms() as i64,
         ..Shell::default()
     };
     for entry in iron_rt::envs() {

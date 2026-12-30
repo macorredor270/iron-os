@@ -57,10 +57,19 @@ pub enum Node {
         step: String,
         body: Box<Node>,
     },
-    /// Each arm: patterns, body, and whether it falls through (`;&`).
+    /// `select name in words`.
+    Select {
+        name: String,
+        words: Option<Vec<String>>,
+        body: Box<Node>,
+    },
+    /// `time`, and whether it had `-p`.
+    Time(Box<Node>, bool),
+    /// Each arm: patterns, body, and what ends it: `;;`, `;&` (go into the next
+    /// arm) or `;;&` (go on testing).
     Case {
         word: String,
-        arms: Vec<(Vec<String>, Node, bool)>,
+        arms: Vec<(Vec<String>, Node, &'static str)>,
     },
     Function {
         name: String,
@@ -81,10 +90,10 @@ enum Tok {
     Eof,
 }
 
-const REDIRECTIONS: [&str; 11] = [
-    "<<<", "<<-", "&>>", "<<", ">>", "<&", ">&", "&>", ">|", "<", ">",
+const REDIRECTIONS: [&str; 12] = [
+    "<>", "<<<", "<<-", "&>>", "<<", ">>", "<&", ">&", "&>", ">|", "<", ">",
 ];
-const OPERATORS: [&str; 9] = ["||", "&&", ";;", ";&", "|", "&", ";", "(", ")"];
+const OPERATORS: [&str; 11] = ["||", "&&", ";;&", ";;", ";&", "|&", "|", "&", ";", "(", ")"];
 
 pub fn is_name(text: &str) -> bool {
     !text.is_empty()
@@ -103,7 +112,19 @@ pub fn assignment(word: &str) -> Option<(&str, Option<&str>, bool, &str)> {
     }
     let mut subscript = None;
     if let Some(inner) = rest.strip_prefix('[') {
-        let close = inner.find(']')?;
+        // `a[b[1]]` and `a["x]"]`.
+        let (mut depth, mut quote) = (0, 0);
+        let close = inner.bytes().position(|b| {
+            match b {
+                b'\'' | b'"' if quote == 0 => quote = b,
+                _ if quote != 0 => quote *= u8::from(b != quote),
+                b'[' => depth += 1,
+                b']' if depth == 0 => return true,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            false
+        })?;
         subscript = Some(&inner[..close]);
         rest = &inner[close + 1..];
     }
@@ -221,14 +242,7 @@ impl<'a> Parser<'a> {
         if self.rest().starts_with("((") {
             self.skip_arithmetic()?;
         } else if self.byte(self.pos) == b'(' {
-            // Parsing the commands is the only reliable way to find the `)`.
-            self.pos += 1;
-            let peeked = self.peeked.take();
-            let heredocs = core::mem::take(&mut self.heredocs);
-            self.list(&[")"])?;
-            self.expect_op(")")?;
-            self.peeked = peeked;
-            self.heredocs = heredocs;
+            self.skip_commands()?;
         } else if self.byte(self.pos) == b'{' {
             self.pos += 1;
             self.skip_until(b'}')?;
@@ -237,10 +251,160 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// At the `(` of `$(` or `<(`: skips to after its `)`.
+    fn skip_commands(&mut self) -> Result<()> {
+        // Parsing the commands is the only reliable way to find the `)`.
+        self.pos += 1;
+        let peeked = self.peeked.take();
+        let heredocs = core::mem::take(&mut self.heredocs);
+        self.list(&[")"])?;
+        self.expect_op(")")?;
+        self.peeked = peeked;
+        self.heredocs = heredocs;
+        Ok(())
+    }
+
+    /// `$'...'`, where a backslash also protects the quote.
+    fn skip_ansi(&mut self) -> Result<()> {
+        self.pos += 2;
+        while self.pos < self.src.len() {
+            match self.byte(self.pos) {
+                b'\\' => {
+                    self.pos += 1;
+                    self.advance_char();
+                }
+                b'\'' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => self.advance_char(),
+            }
+        }
+        Err(INCOMPLETE)
+    }
+
+    /// `[...]` in a pattern, which may hold parentheses; a lone `[` is a letter.
+    fn skip_bracket(&mut self) {
+        let rest = &self.rest()[1..];
+        let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+        let first = line.len() - line.trim_start_matches(['^', '!']).len();
+        let mut at = first + usize::from(line[first..].starts_with(']'));
+        while let Some(offset) = line[at..].find([']', '[', ' ']) {
+            at += offset + 1;
+            match line.as_bytes()[at - 1] {
+                b']' => {
+                    self.pos += at + 1;
+                    return;
+                }
+                b'[' if line[at..].starts_with(':') => match line[at..].find(":]") {
+                    Some(end) => at += end + 2,
+                    None => break,
+                },
+                b' ' => break,
+                _ => {}
+            }
+        }
+        self.pos += 1;
+    }
+
+    /// After the `(` of a pattern group: skips to after its `)`.
+    fn skip_group(&mut self) -> Result<()> {
+        while self.pos < self.src.len() {
+            match self.byte(self.pos) {
+                b')' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                b'(' => {
+                    self.pos += 1;
+                    self.depth += 1;
+                    if self.depth > MAX_NESTING {
+                        return Err("pattern nested too deeply");
+                    }
+                    self.skip_group()?;
+                    self.depth -= 1;
+                }
+                b'[' => self.skip_bracket(),
+                b'\\' => {
+                    self.pos += 1;
+                    self.advance_char();
+                }
+                b'\'' => {
+                    self.pos += 1;
+                    self.skip_single()?;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    self.skip_until(b'"')?;
+                }
+                b'$' => self.skip_dollar()?,
+                _ => self.advance_char(),
+            }
+        }
+        Err(INCOMPLETE)
+    }
+
+    /// The regular expression after `=~`: blanks end it only outside groups.
+    fn regex(&mut self) -> Result<String> {
+        while matches!(self.byte(self.pos), b' ' | b'\t' | b'\n') {
+            self.pos += 1;
+        }
+        let start = self.pos;
+        while self.pos < self.src.len() {
+            match self.byte(self.pos) {
+                b' ' | b'\t' | b'\n' => break,
+                b'(' => {
+                    self.pos += 1;
+                    self.skip_group()?;
+                }
+                b'[' => self.skip_bracket(),
+                b'\\' => {
+                    self.pos += 1;
+                    self.advance_char();
+                }
+                b'\'' => {
+                    self.pos += 1;
+                    self.skip_single()?;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    self.skip_until(b'"')?;
+                }
+                b'$' => self.skip_dollar()?,
+                _ => self.advance_char(),
+            }
+        }
+        Ok(self.src[start..self.pos].to_string())
+    }
+
+    /// Whether the `(` here opens a pattern group such as `@(a|b)`.
+    fn opens_group(&self, start: usize) -> bool {
+        let head = &self.src[start..self.pos];
+        if !head.ends_with(['?', '*', '+', '@', '!']) || head.ends_with("$?") {
+            return false;
+        }
+        // `!(` where a command starts is a negated subshell.
+        let before = self.src[..start].trim_end_matches([' ', '\t']);
+        let word = before.rsplit([' ', '\t', '\n', ';']).next().unwrap_or("");
+        head != "!"
+            || !(before.is_empty()
+                || before.ends_with(['\n', ';', '|', '&', '(', '{'])
+                || ["if", "while", "until", "then", "do", "else", "elif", "!"].contains(&word))
+    }
+
     fn word(&mut self) -> Result<String> {
         let start = self.pos;
         while self.pos < self.src.len() {
             match self.byte(self.pos) {
+                b'<' | b'>' if self.byte(self.pos + 1) == b'(' => {
+                    self.pos += 1;
+                    self.skip_commands()?;
+                }
+                b'(' if self.opens_group(start) => {
+                    self.pos += 1;
+                    self.skip_group()?;
+                }
+                b'$' if self.byte(self.pos + 1) == b'\'' => self.skip_ansi()?,
                 b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b')' => break,
                 b'(' => {
                     // `name=(...)` is one word.
@@ -330,11 +494,14 @@ impl<'a> Parser<'a> {
             self.read_heredocs()?;
             return Ok((Tok::Op("\n"), start));
         }
-        let digit = self.byte(self.pos);
-        let fd = (digit.is_ascii_digit() && matches!(self.byte(self.pos + 1), b'<' | b'>'))
-            .then(|| (digit - b'0') as usize);
+        if self.rest().starts_with("<(") || self.rest().starts_with(">(") {
+            return Ok((Tok::Word(self.word()?), start));
+        }
+        let digits = self.rest().bytes().take_while(u8::is_ascii_digit).count();
+        let fd = (matches!(digits, 1..=3) && matches!(self.byte(self.pos + digits), b'<' | b'>'))
+            .then(|| self.rest()[..digits].parse().unwrap_or(0));
         if fd.is_some() {
-            self.pos += 1;
+            self.pos += digits;
         }
         if let Some(op) = REDIRECTIONS.iter().find(|op| self.rest().starts_with(**op)) {
             self.pos += op.len();
@@ -441,7 +608,7 @@ impl<'a> Parser<'a> {
             }
             // `(` may only follow a separator: `a; (b)`, never `a (b)`.
             let unexpected = match self.peek()? {
-                Tok::Op(")" | ";;" | ";&") => true,
+                Tok::Op(")" | ";;" | ";&" | ";;&") => true,
                 Tok::Op("(") => {
                     let start = self.peeked.as_ref().map_or(0, |(_, start)| *start);
                     !self.src[..start].trim_end().ends_with([';', '&'])
@@ -497,8 +664,48 @@ impl<'a> Parser<'a> {
             self.take()?;
             return Ok(Node::Not(Box::new(self.pipeline()?)));
         }
+        if self.at_word("time")? {
+            self.take()?;
+            let posix = self.at_word("-p")?;
+            if posix {
+                self.take()?;
+            }
+            if matches!(self.peek()?, Tok::Eof | Tok::Op("\n" | ";")) {
+                return Ok(Node::Time(Box::new(Node::Seq(Vec::new())), posix));
+            }
+            return Ok(Node::Time(Box::new(self.pipeline()?), posix));
+        }
         let mut commands = alloc::vec![self.command()?];
-        while self.eat_op("|")? {
+        loop {
+            // `|&` also sends the errors.
+            if self.eat_op("|&")? {
+                let errors = Redir {
+                    fd: 2,
+                    op: ">&",
+                    target: "1".to_string(),
+                    body: None,
+                };
+                match commands.pop() {
+                    Some(Node::Simple {
+                        assigns,
+                        words,
+                        mut redirs,
+                    }) => {
+                        redirs.push(errors);
+                        commands.push(Node::Simple {
+                            assigns,
+                            words,
+                            redirs,
+                        });
+                    }
+                    Some(node) => {
+                        commands.push(Node::Redirected(Box::new(node), alloc::vec![errors]));
+                    }
+                    None => {}
+                }
+            } else if !self.eat_op("|")? {
+                break;
+            }
             self.newlines()?;
             commands.push(self.command()?);
         }
@@ -601,7 +808,7 @@ impl<'a> Parser<'a> {
                         until: word == "until",
                     }
                 }
-                "for" => self.for_command()?,
+                "for" | "select" => self.for_command(word == "select")?,
                 "case" => self.case_command()?,
                 "function" => {
                     self.take()?;
@@ -617,7 +824,13 @@ impl<'a> Parser<'a> {
                     loop {
                         match self.take()? {
                             Tok::Word(w) if w == "]]" => break,
-                            Tok::Word(w) => words.push(w),
+                            Tok::Word(w) => {
+                                let regex = w == "=~";
+                                words.push(w);
+                                if regex {
+                                    words.push(self.regex()?);
+                                }
+                            }
                             Tok::Op("\n") => {}
                             Tok::Op(op) => words.push(op.to_string()),
                             Tok::Redir(_, op) => words.push(op.to_string()),
@@ -714,9 +927,9 @@ impl<'a> Parser<'a> {
         Ok(Node::If { arms, otherwise })
     }
 
-    fn for_command(&mut self) -> Result<Node> {
+    fn for_command(&mut self, select: bool) -> Result<Node> {
         self.take()?;
-        if self.eat_op("(")? {
+        if !select && self.eat_op("(")? {
             if self.byte(self.pos) != b'(' {
                 return Err("syntax error: expected '((' after for");
             }
@@ -753,10 +966,11 @@ impl<'a> Parser<'a> {
         }
         self.eat_op(";")?;
         self.newlines()?;
-        Ok(Node::For {
-            name,
-            words,
-            body: self.do_group()?,
+        let body = self.do_group()?;
+        Ok(if select {
+            Node::Select { name, words, body }
+        } else {
+            Node::For { name, words, body }
         })
     }
 
@@ -777,12 +991,15 @@ impl<'a> Parser<'a> {
                 patterns.push(self.take_word()?);
             }
             self.expect_op(")")?;
-            let body = self.list(&[";;", ";&", "esac"])?;
-            let falls = self.eat_op(";&")?;
-            if !falls {
-                self.eat_op(";;")?;
+            let body = self.list(&[";;", ";&", ";;&", "esac"])?;
+            let mut end = ";;";
+            for operator in [";;&", ";&", ";;"] {
+                if self.eat_op(operator)? {
+                    end = operator;
+                    break;
+                }
             }
-            arms.push((patterns, body, falls));
+            arms.push((patterns, body, end));
         }
     }
 }

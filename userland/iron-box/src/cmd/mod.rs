@@ -4,10 +4,13 @@
 pub mod archive;
 pub mod awk;
 pub mod fetch;
+pub mod fileops;
 pub mod files;
 pub mod live;
 pub mod ls;
 pub mod regex;
+pub mod search;
+pub mod sed;
 pub mod system;
 pub mod text;
 
@@ -128,6 +131,14 @@ impl Input {
                 self.error = e;
                 false
             }
+        }
+    }
+    /// What is buffered next, without taking it; empty at end of file.
+    pub fn peek(&mut self) -> &[u8] {
+        if self.fill() {
+            &self.buf[self.pos..self.len]
+        } else {
+            &[]
         }
     }
     /// Next buffered piece; `None` at end of file or on error.
@@ -349,10 +360,10 @@ mod io_tests {
         std::os::unix::fs::symlink("/etc", format!("{dir}/src/link")).unwrap();
         let p = |s: &str| format!("{dir}/{s}");
 
-        assert_eq!(files::cp(&["cp", "-r", &p("src"), &p("copy")]), 0);
+        assert_eq!(fileops::cp(&["cp", "-r", &p("src"), &p("copy")]), 0);
         assert_eq!(fs::read_to_string(p("copy/sub/a")).unwrap(), data);
         assert!(fs::symlink_metadata(p("copy/link")).unwrap().is_symlink());
-        assert_eq!(files::cp(&["cp", "-r", &p("src"), &p("src/sub")]), 1);
+        assert_eq!(fileops::cp(&["cp", "-r", &p("src"), &p("src/sub")]), 1);
 
         fs::write(p("unsorted"), "b\n10\na\n").unwrap();
         assert_eq!(

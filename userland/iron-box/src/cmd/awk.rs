@@ -672,7 +672,7 @@ enum Value {
 }
 
 /// `%g` with `precision` significant digits.
-fn general(n: f64, precision: usize) -> String {
+pub fn general(n: f64, precision: usize) -> String {
     if !n.is_finite() {
         return format!("{n}").to_ascii_lowercase();
     }

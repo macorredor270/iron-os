@@ -1,9 +1,11 @@
 //! Word expansion: braces, tilde, parameters, command substitution, arithmetic,
 //! field splitting, patterns and file name generation.
 
-use super::Shell;
 use super::editor::directory;
 use super::parser::{self, is_name};
+use super::{
+    DOTGLOB, FAILGLOB, GLOBSTAR, Key, NOCASEGLOB, NOCASEMATCH, NULLGLOB, Shell, Value, shopt,
+};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -22,6 +24,8 @@ enum Mode {
     Single,
     /// One pattern: quoted characters are escaped with a backslash.
     Pattern,
+    /// A regular expression, with the same rule.
+    Regex,
 }
 
 struct Out {
@@ -31,6 +35,9 @@ struct Out {
     pattern: String,
     started: bool,
     magic: bool,
+    globs: bool,
+    /// Some pattern matched no file.
+    unmatched: bool,
 }
 
 impl Out {
@@ -42,12 +49,16 @@ impl Out {
             pattern: String::new(),
             started: false,
             magic: false,
+            globs: true,
+            unmatched: false,
         }
     }
 
     fn literal(&mut self, ch: char) {
         self.text.push(ch);
-        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|')
+            || (self.mode == Mode::Regex && matches!(ch, '.' | '^' | '$' | '+' | '{' | '}'))
+        {
             self.pattern.push('\\');
         }
         self.pattern.push(ch);
@@ -57,7 +68,7 @@ impl Out {
     fn plain(&mut self, ch: char) {
         self.text.push(ch);
         self.pattern.push(ch);
-        self.magic |= matches!(ch, '*' | '?' | '[');
+        self.magic |= matches!(ch, '*' | '?' | '[' | '(');
         self.started = true;
     }
 
@@ -72,13 +83,13 @@ impl Out {
         if self.fields.len() >= MAX_FIELDS {
             return;
         }
-        let found = if magic && has_magic(&pattern) {
-            glob(&pattern)
-        } else {
-            Vec::new()
-        };
+        let magic = magic && self.globs && has_magic(&pattern);
+        let found = if magic { glob(&pattern) } else { Vec::new() };
         if found.is_empty() {
-            self.fields.push(text);
+            self.unmatched |= magic;
+            if !(magic && shopt(NULLGLOB)) {
+                self.fields.push(text);
+            }
         } else {
             self.fields.extend(found);
         }
@@ -300,7 +311,131 @@ fn class(pattern: &[char], ch: char) -> Option<(usize, bool)> {
     }
 }
 
+/// End of the group `(...)` whose `(` is at `at`.
+fn group_end(pattern: &[char], at: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut i = at;
+    while i < pattern.len() {
+        match pattern[i] {
+            '\\' => i += 1,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn group_at(pattern: &[char], at: usize) -> Option<usize> {
+    let opens = matches!(pattern.get(at), Some('?' | '*' | '+' | '@' | '!'))
+        && pattern.get(at + 1) == Some(&'(');
+    if opens {
+        group_end(pattern, at + 1)
+    } else {
+        None
+    }
+}
+
+fn has_groups(pattern: &[char]) -> bool {
+    let mut at = 0;
+    while at < pattern.len() {
+        if pattern[at] == '\\' {
+            at += 2;
+        } else if group_at(pattern, at).is_some() {
+            return true;
+        } else {
+            at += 1;
+        }
+    }
+    false
+}
+
+/// Matches a pattern with groups: `?(a|b)`, `*(...)`, `+(...)`, `@(...)`, `!(...)`.
+fn match_groups(pattern: &[char], text: &[char], fuel: &mut usize) -> bool {
+    let (mut p, mut t) = (0, 0);
+    loop {
+        *fuel = fuel.saturating_sub(1);
+        if *fuel == 0 {
+            return false;
+        }
+        let Some(&c) = pattern.get(p) else {
+            return t == text.len();
+        };
+        if let Some(end) = group_at(pattern, p) {
+            let rest = &pattern[end + 1..];
+            let text = &text[t..];
+            let mut choices = Vec::new();
+            let (mut from, mut i) = (p + 2, p + 2);
+            while i < end {
+                match pattern[i] {
+                    '\\' => i += 1,
+                    '(' => i = group_end(pattern, i).unwrap_or(i),
+                    '|' => {
+                        choices.push(&pattern[from..i]);
+                        from = i + 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            choices.push(&pattern[from..end]);
+            let mut again = Vec::new();
+            if matches!(c, '*' | '+') {
+                again.push('*');
+                again.extend_from_slice(&pattern[p + 1..]);
+            }
+            if matches!(c, '?' | '*') && match_groups(rest, text, fuel) {
+                return true;
+            }
+            for cut in 0..=text.len() {
+                let (head, tail) = text.split_at(cut);
+                let hit = choices
+                    .iter()
+                    .any(|choice| match_groups(choice, head, fuel));
+                if hit != (c != '!') {
+                    continue;
+                }
+                if match_groups(rest, tail, fuel)
+                    || (cut > 0 && !again.is_empty() && match_groups(&again, tail, fuel))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if c == '*' {
+            return (t..=text.len()).any(|i| match_groups(&pattern[p + 1..], &text[i..], fuel));
+        }
+        let Some(&letter) = text.get(t) else {
+            return false;
+        };
+        let step = match c {
+            '?' => Some(1),
+            '[' => match class(&pattern[p..], letter) {
+                Some((length, found)) => found.then_some(length),
+                None => (letter == '[').then_some(1),
+            },
+            '\\' if p + 1 < pattern.len() => (pattern[p + 1] == letter).then_some(2),
+            c => (c == letter).then_some(1),
+        };
+        let Some(step) = step else {
+            return false;
+        };
+        p += step;
+        t += 1;
+    }
+}
+
 fn match_chars(pattern: &[char], text: &[char]) -> bool {
+    if has_groups(pattern) {
+        return match_groups(pattern, text, &mut 2_000_000);
+    }
     let (mut p, mut t) = (0, 0);
     // Backtracking to the last `*` only keeps this polynomial.
     let mut star = None;
@@ -334,6 +469,15 @@ fn match_chars(pattern: &[char], text: &[char]) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
+/// `matches` for `case` and `[[`, which `nocasematch` affects.
+pub fn match_name(pattern: &str, text: &str) -> bool {
+    if shopt(NOCASEMATCH) {
+        matches(&pattern.to_lowercase(), &text.to_lowercase())
+    } else {
+        matches(pattern, text)
+    }
+}
+
 pub fn matches(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
@@ -356,6 +500,9 @@ fn unescape_pattern(pattern: &str) -> String {
 
 /// An unescaped `*`, `?` or `[...]` (a lone `[` is the `test` command).
 fn has_magic(pattern: &str) -> bool {
+    if pattern.contains('(') && has_groups(&pattern.chars().collect::<Vec<_>>()) {
+        return true;
+    }
     let mut escaped = false;
     let mut bracket = false;
     pattern.chars().any(|ch| {
@@ -364,6 +511,31 @@ fn has_magic(pattern: &str) -> bool {
         bracket |= live && ch == '[';
         live && (matches!(ch, '*' | '?') || (ch == ']' && bracket))
     })
+}
+
+/// `**`: `base` itself and every directory below it, or everything.
+fn descend(base: &str, everything: bool, depth: usize, out: &mut Vec<String>) {
+    if !everything || depth == 0 && !base.is_empty() {
+        out.push(base.to_string());
+    }
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    for (name, is_dir) in directory(if base.is_empty() { "." } else { base }) {
+        if (name.starts_with('.') && !shopt(DOTGLOB)) || out.len() >= MAX_FIELDS {
+            continue;
+        }
+        let path = format!("{base}{name}");
+        // Links are listed but not followed.
+        let link = sys::fstatat(sys::AT_FDCWD, &path, false)
+            .is_ok_and(|s| s.mode & 0o170_000 == 0o120_000);
+        if everything {
+            out.push(path.clone());
+        }
+        if is_dir && !link {
+            descend(&(path + "/"), everything, depth + 1, out);
+        }
+    }
 }
 
 /// Sorted paths that match; empty when none do.
@@ -377,12 +549,18 @@ fn glob(pattern: &str) -> Vec<String> {
         let last = i + 1 == parts.len() && !pattern.ends_with('/');
         let mut next = Vec::new();
         for base in &paths {
-            if has_magic(part) {
+            if *part == "**" && shopt(GLOBSTAR) {
+                descend(base, last, 0, &mut next);
+            } else if has_magic(part) {
                 let dir = if base.is_empty() { "." } else { base };
                 for (name, is_dir) in directory(dir) {
                     if (last || is_dir)
-                        && (!name.starts_with('.') || part.starts_with('.'))
-                        && matches(part, &name)
+                        && (!name.starts_with('.') || part.starts_with('.') || shopt(DOTGLOB))
+                        && if shopt(NOCASEGLOB) {
+                            matches(&part.to_lowercase(), &name.to_lowercase())
+                        } else {
+                            matches(part, &name)
+                        }
                         && next.len() < MAX_FIELDS
                     {
                         next.push(format!("{base}{name}{}", if last { "" } else { "/" }));
@@ -420,10 +598,28 @@ fn trim(value: &str, pattern: &str, suffix: bool, longest: bool) -> String {
 }
 
 fn replace(value: &str, pattern: &str, with: &str, all: bool, anchor: char) -> String {
+    if !has_magic(pattern) {
+        let plain = unescape_pattern(pattern);
+        return match anchor {
+            _ if plain.is_empty() && anchor == '#' => format!("{with}{value}"),
+            _ if plain.is_empty() && anchor == '%' => format!("{value}{with}"),
+            _ if plain.is_empty() => value.to_string(),
+            '#' => match value.strip_prefix(&plain) {
+                Some(rest) => format!("{with}{rest}"),
+                None => value.to_string(),
+            },
+            '%' => match value.strip_suffix(&plain) {
+                Some(rest) => format!("{rest}{with}"),
+                None => value.to_string(),
+            },
+            _ if all => value.replace(&plain, with),
+            _ => value.replacen(&plain, with, 1),
+        };
+    }
     let chars: Vec<char> = value.chars().collect();
     let pattern: Vec<char> = pattern.chars().collect();
-    // shortcut: quadratic in the value length; index literal patterns if large values matter.
-    if pattern.is_empty() || chars.len() > 4096 {
+    // shortcut: quadratic in the value length for patterns with `*`.
+    if pattern.is_empty() || chars.len() > 16_384 {
         return value.to_string();
     }
     let mut out = String::new();
@@ -452,6 +648,16 @@ fn replace(value: &str, pattern: &str, with: &str, all: bool, anchor: char) -> S
     out
 }
 
+/// The home directory of a user of `/etc/passwd`.
+fn home_of(user: &str) -> Option<String> {
+    super::read_script("/etc/passwd")
+        .ok()?
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>())
+        .find(|fields| fields.len() > 5 && fields[0] == user)
+        .map(|fields| fields[5].to_string())
+}
+
 impl Shell {
     fn ifs(&self) -> String {
         self.get("IFS").unwrap_or_else(|| " \t\n".to_string())
@@ -460,6 +666,7 @@ impl Shell {
     /// Expands the words of a command into its arguments.
     pub fn fields(&mut self, words: &[String]) -> Result<Vec<String>> {
         let mut out = Out::new(Mode::Fields);
+        out.globs = !self.options.noglob;
         for word in words {
             let mut alternatives = Vec::new();
             braces(word, &mut alternatives);
@@ -467,6 +674,9 @@ impl Shell {
                 self.walk_word(&alternative, &mut out)?;
                 out.end_field();
             }
+        }
+        if out.unmatched && shopt(FAILGLOB) {
+            return Err(format!("no match: {}", words.join(" ")));
         }
         Ok(out.fields)
     }
@@ -483,6 +693,12 @@ impl Shell {
         Ok(out.pattern)
     }
 
+    pub fn regex(&mut self, word: &str) -> Result<String> {
+        let mut out = Out::new(Mode::Regex);
+        self.walk_word(word, &mut out)?;
+        Ok(out.pattern)
+    }
+
     /// A here-document body: expansions, but quotes are ordinary characters.
     pub fn heredoc(&mut self, body: &str) -> Result<String> {
         let chars: Vec<char> = body.chars().collect();
@@ -494,11 +710,26 @@ impl Shell {
     fn walk_word(&mut self, word: &str, out: &mut Out) -> Result<()> {
         let chars: Vec<char> = word.chars().collect();
         let mut start = 0;
-        if chars.first() == Some(&'~') && matches!(chars.get(1), None | Some('/')) {
-            for ch in self.get("HOME").unwrap_or_default().chars() {
-                out.literal(ch);
+        if chars.first() == Some(&'~') {
+            let end = chars.iter().position(|c| *c == '/').unwrap_or(chars.len());
+            let home = match string(&chars[1..end]).as_str() {
+                "" => Some(self.get("HOME").unwrap_or_default()),
+                "+" => Some(super::cwd()),
+                "-" => self.get("OLDPWD"),
+                user if user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) =>
+                {
+                    home_of(user)
+                }
+                _ => None,
+            };
+            if let Some(home) = home {
+                for ch in home.chars() {
+                    out.literal(ch);
+                }
+                start = end;
             }
-            start = 1;
         }
         self.walk(&chars[start..], false, false, out)
     }
@@ -555,6 +786,29 @@ impl Shell {
                     out.started |= !(vanishes && out.text.is_empty() && out.fields.len() == before);
                     at = end + 1;
                 }
+                '$' if !quoted && chars.get(at) == Some(&'\'') => {
+                    out.started = true;
+                    let start = at + 1;
+                    at = start;
+                    while at < chars.len() && chars[at] != '\'' {
+                        at += 1 + usize::from(chars[at] == '\\');
+                    }
+                    let end = at.min(chars.len());
+                    let mut bytes = Vec::new();
+                    super::builtins::unescape(&string(&chars[start..end]), &mut bytes, true);
+                    for ch in String::from_utf8_lossy(&bytes).chars() {
+                        out.literal(ch);
+                    }
+                    at = end + 1;
+                }
+                '<' | '>' if !quoted && chars.get(at) == Some(&'(') => {
+                    let end = closing(chars, at + 1, '(', ')').ok_or("unterminated <(")?;
+                    let source = string(&chars[at + 1..end]);
+                    for c in self.process_substitution(&source, ch == '<')?.chars() {
+                        out.literal(c);
+                    }
+                    at = end + 1;
+                }
                 '$' => at = self.dollar(chars, at, quoted, out)?,
                 '`' => {
                     let mut source = String::new();
@@ -581,8 +835,16 @@ impl Shell {
     /// Expands the `$` sequence at `at` and returns where to continue.
     fn dollar(&mut self, chars: &[char], at: usize, quoted: bool, out: &mut Out) -> Result<usize> {
         let ifs = self.ifs();
+        // In a regular expression a lone `$` is the end of the text.
+        let lone = |out: &mut Out| {
+            if out.mode == Mode::Regex && !quoted {
+                out.plain('$');
+            } else {
+                out.literal('$');
+            }
+        };
         let Some(&next) = chars.get(at) else {
-            out.literal('$');
+            lone(out);
             return Ok(at);
         };
         if next == '(' {
@@ -610,7 +872,7 @@ impl Shell {
             end = at + 1;
         }
         if end == at {
-            out.literal('$');
+            lone(out);
             return Ok(at);
         }
         let name = string(&chars[at..end]);
@@ -632,8 +894,9 @@ impl Shell {
     fn parameter(&mut self, body: &[char], quoted: bool, out: &mut Out) -> Result<()> {
         let bad = || format!("${{{}}}: bad substitution", string(body));
         let length = body.len() > 1 && body[0] == '#';
-        let keys = body.len() > 1 && body[0] == '!';
-        let start = usize::from(length || keys);
+        let bang = body.len() > 1 && body[0] == '!';
+        let mut keys = bang;
+        let start = usize::from(length || bang);
         let mut at = start;
         while at < body.len() && (body[at].is_ascii_alphanumeric() || body[at] == '_') {
             at += 1;
@@ -641,15 +904,44 @@ impl Shell {
         if at == start && at < body.len() && "?$#!@*-".contains(body[at]) {
             at += 1;
         }
-        let name = string(&body[start..at]);
+        let mut name = string(&body[start..at]);
         if name.is_empty() {
             return Err(bad());
+        }
+        // `${!prefix*}`: the names of variables.
+        if bang && at + 1 == body.len() && matches!(body[at], '*' | '@') {
+            let names = self.names_from(&name);
+            let ifs = self.ifs();
+            out.values(&names, quoted, body[at] == '@', &ifs);
+            return Ok(());
         }
         let mut subscript = None;
         if body.get(at) == Some(&'[') {
             let end = closing(body, at + 1, '[', ']').ok_or_else(bad)?;
             subscript = Some(string(&body[at + 1..end]));
             at = end + 1;
+        }
+        if bang && !matches!(subscript.as_deref(), Some("@" | "*")) {
+            keys = false;
+            if subscript.is_none() && self.variables.get(&name).is_some_and(|v| v.reference) {
+                // The name that a `declare -n` variable refers to.
+                let target = self.target(&name).to_string();
+                let ifs = self.ifs();
+                out.value(&target, quoted, &ifs);
+                return Ok(());
+            }
+            let target = match &subscript {
+                Some(subscript) => {
+                    let key = self.key(&name, subscript)?;
+                    self.element(&name, &key)
+                }
+                None => self.get(&name),
+            }
+            .unwrap_or_default();
+            let Some((other, inner)) = super::extra::split_reference(&target) else {
+                return Err(format!("{name}: invalid indirect expansion"));
+            };
+            (name, subscript) = (other.to_string(), inner.map(str::to_string));
         }
         let all = name == "@" || name == "*" || matches!(subscript.as_deref(), Some("@" | "*"));
         let separate = name == "@" || subscript.as_deref() == Some("@");
@@ -663,8 +955,8 @@ impl Shell {
                     .collect()
             })
         } else if let Some(subscript) = &subscript {
-            let index = self.arithmetic(subscript)?;
-            self.element(&name, index).map(|v| alloc::vec![v])
+            let key = self.key(&name, subscript)?;
+            self.element(&name, &key).map(|v| alloc::vec![v])
         } else {
             self.get(&name).map(|v| alloc::vec![v])
         };
@@ -704,7 +996,13 @@ impl Shell {
                             if !is_name(&name) {
                                 return Err(bad());
                             }
-                            self.set(&name, &value)?;
+                            match &subscript {
+                                Some(subscript) => {
+                                    let key = self.key(&name, subscript)?;
+                                    self.set_element(&name, key, &value, false)?;
+                                }
+                                None => self.set(&name, &value)?,
+                            }
                             out.value(&value, quoted, &ifs);
                         }
                         _ => {
@@ -745,11 +1043,14 @@ impl Shell {
             }
             '^' | ',' => {
                 let every = rest.first() == Some(&op);
+                let pattern = self.pattern(&string(&rest[usize::from(every)..]))?;
+                let chosen =
+                    |c: char| pattern.is_empty() || matches(&pattern, c.encode_utf8(&mut [0; 4]));
                 for value in &mut values {
                     *value = value
                         .chars()
                         .enumerate()
-                        .map(|(i, c)| match (every || i == 0, op) {
+                        .map(|(i, c)| match ((every || i == 0) && chosen(c), op) {
                             (false, _) => c,
                             (true, '^') => c.to_uppercase().next().unwrap_or(c),
                             (true, _) => c.to_lowercase().next().unwrap_or(c),
@@ -798,6 +1099,43 @@ impl Shell {
                     alloc::vec![items.concat()]
                 };
             }
+            '@' if rest.len() == 1 => {
+                let first = |value: &str, upper: bool| {
+                    let mut chars = value.chars();
+                    match chars.next() {
+                        Some(c) if upper => c.to_uppercase().chain(chars).collect(),
+                        Some(c) => c.to_lowercase().chain(chars).collect(),
+                        None => String::new(),
+                    }
+                };
+                match rest[0] {
+                    'A' if !all => {
+                        values = self.declaration(&name).into_iter().collect();
+                    }
+                    'a' => {
+                        let text = self.declaration(&name).unwrap_or_default();
+                        let flags = text.split(' ').nth(1).unwrap_or("").replace('-', "");
+                        values = alloc::vec![flags];
+                    }
+                    kind => {
+                        for value in &mut values {
+                            *value = match kind {
+                                'Q' => super::builtins::quoted(value),
+                                'U' => value.to_uppercase(),
+                                'L' => value.to_lowercase(),
+                                'u' => first(value, true),
+                                'E' => {
+                                    let mut bytes = Vec::new();
+                                    super::builtins::unescape(value, &mut bytes, true);
+                                    String::from_utf8_lossy(&bytes).into_owned()
+                                }
+                                'P' => value.clone(),
+                                _ => return Err(bad()),
+                            };
+                        }
+                    }
+                }
+            }
             _ => return Err(bad()),
         }
         out.values(&values, quoted, separate, &ifs);
@@ -809,7 +1147,11 @@ impl Shell {
     pub fn arithmetic(&mut self, text: &str) -> Result<i64> {
         // `$` expansions first, then evaluation, which runs no commands.
         let text = if text.contains(['$', '`', '"']) {
-            self.single(text)?
+            // As inside quotes: `<(` and `~` are operators here.
+            let chars: Vec<char> = text.chars().collect();
+            let mut out = Out::new(Mode::Single);
+            self.walk(&chars, true, false, &mut out)?;
+            out.text
         } else {
             text.to_string()
         };
@@ -953,14 +1295,24 @@ impl Arithmetic {
     }
 
     /// A variable with an optional `[index]`.
-    fn variable(&mut self, shell: &mut Shell) -> Result<Option<(String, Option<i64>)>> {
+    fn variable(&mut self, shell: &mut Shell) -> Result<Option<(String, Option<Key>)>> {
         let Some(name) = self.name() else {
             return Ok(None);
         };
         let mut index = None;
         if self.chars.get(self.at) == Some(&'[') {
             self.at += 1;
-            index = Some(self.comma(shell)?);
+            let value = shell.variables.get(shell.target(&name)).map(|v| &v.value);
+            if matches!(value, Some(Value::Map(_))) {
+                let start = self.at;
+                while self.chars.get(self.at).is_some_and(|c| *c != ']') {
+                    self.at += 1;
+                }
+                let key = string(&self.chars[start..self.at]);
+                index = Some(Key::Name(key.trim_matches('\'').to_string()));
+            } else {
+                index = Some(Key::Index(self.comma(shell)?));
+            }
             if self.peek() != Some(']') {
                 return Err("expected ']'".to_string());
             }
@@ -970,7 +1322,7 @@ impl Arithmetic {
     }
 
     /// Variable values are numbers, never expressions to evaluate.
-    fn load(&self, shell: &Shell, name: &str, index: Option<i64>) -> Result<i64> {
+    fn load(&self, shell: &Shell, name: &str, index: &Option<Key>) -> Result<i64> {
         let value = match index {
             Some(index) => shell.element(name, index),
             None => shell.get(name),
@@ -986,7 +1338,7 @@ impl Arithmetic {
         }
     }
 
-    fn store(&self, shell: &mut Shell, name: &str, index: Option<i64>, value: i64) -> Result<()> {
+    fn store(&self, shell: &mut Shell, name: &str, index: Option<Key>, value: i64) -> Result<()> {
         if !self.live {
             return Ok(());
         }
@@ -1020,7 +1372,7 @@ impl Arithmetic {
             let value = if symbol == "=" {
                 right
             } else {
-                let left = self.load(shell, &name, index)?;
+                let left = self.load(shell, &name, &index)?;
                 self.apply(&symbol[..symbol.len() - 1], left, right)?
             };
             self.store(shell, &name, index, value)?;
@@ -1128,7 +1480,7 @@ impl Arithmetic {
                 self.eat(symbol);
                 let (name, index) = self.variable(shell)?.ok_or("expected a variable")?;
                 let step = if symbol == "++" { 1 } else { -1 };
-                let value = self.load(shell, &name, index)?.wrapping_add(step);
+                let value = self.load(shell, &name, &index)?.wrapping_add(step);
                 self.store(shell, &name, index, value)?;
                 value
             }
@@ -1146,7 +1498,7 @@ impl Arithmetic {
 
     fn primary(&mut self, shell: &mut Shell) -> Result<i64> {
         if let Some((name, index)) = self.variable(shell)? {
-            let value = self.load(shell, &name, index)?;
+            let value = self.load(shell, &name, &index)?;
             let symbol = self.symbol();
             if symbol == "++" || symbol == "--" {
                 self.eat(symbol);

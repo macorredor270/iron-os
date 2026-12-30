@@ -66,7 +66,7 @@ fn text_descriptor(data: &str) -> Result<usize, i64> {
 }
 
 /// Exit status of a raw wait4 status word.
-fn exit_status(status: i32) -> i32 {
+pub fn exit_status(status: i32) -> i32 {
     let signal = status & 0x7f;
     if signal == 0 {
         (status >> 8) & 0xff
@@ -119,14 +119,37 @@ impl Shell {
 
     fn fail(&mut self, message: &str) {
         diagnostic(message);
-        self.status = 1;
+        self.status = if message.ends_with("unbound variable") {
+            127
+        } else {
+            1
+        };
         // An expansion error ends a script and abandons an interactive command.
         self.flow = Some(Flow::Abort);
     }
 
     fn check_errexit(&mut self) {
+        if self.status != 0 && self.guard == 0 && self.flow.is_none() {
+            self.pseudo_trap(super::builtins::ERR);
+        }
         if self.status != 0 && self.options.errexit && self.guard == 0 && self.flow.is_none() {
             self.exit(self.status);
+        }
+    }
+
+    /// Runs the action of `trap ... ERR` or `RETURN`, never inside itself.
+    fn pseudo_trap(&mut self, signal: usize) {
+        if self.trapping {
+            return;
+        }
+        if let Some(action) = self.traps.get(&signal).cloned() {
+            let status = self.status;
+            let flow = self.flow.take();
+            self.trapping = true;
+            self.source(&action);
+            self.trapping = false;
+            self.flow = self.flow.or(flow);
+            self.status = status;
         }
     }
 
@@ -169,9 +192,15 @@ impl Shell {
 
     pub fn run(&mut self, node: &Node) {
         self.run_traps();
-        if self.flow.is_some() {
+        if self.flow.is_some() || self.options.noexec {
             return;
         }
+        let extras = self.extras.len();
+        self.run_node(node);
+        self.close_extras(extras);
+    }
+
+    fn run_node(&mut self, node: &Node) {
         let exec_here = core::mem::take(&mut self.exec_here);
         let background = core::mem::take(&mut self.background);
         match node {
@@ -287,6 +316,49 @@ impl Shell {
                 }
                 self.loops -= 1;
             }
+            Node::Select { name, words, body } => {
+                let values = match words {
+                    Some(words) => match self.fields(words) {
+                        Ok(values) => values,
+                        Err(error) => return self.fail(&error),
+                    },
+                    None => self.positional.clone(),
+                };
+                self.status = 0;
+                if values.is_empty() {
+                    return;
+                }
+                self.loops += 1;
+                let mut menu = true;
+                loop {
+                    if core::mem::take(&mut menu) {
+                        Shell::menu(&values);
+                    }
+                    write(2, &self.get("PS3").unwrap_or_else(|| "#? ".to_string()));
+                    if self.read(&["-r".to_string()]) != 0 {
+                        write(1, "\n");
+                        self.status = 1;
+                        break;
+                    }
+                    let reply = self.get("REPLY").unwrap_or_default();
+                    if reply.is_empty() {
+                        menu = true;
+                        continue;
+                    }
+                    let place = reply.trim().parse::<usize>().unwrap_or(0);
+                    let value = place.checked_sub(1).and_then(|i| values.get(i));
+                    if let Err(error) = self.set(name, value.map_or("", String::as_str)) {
+                        self.fail(&error);
+                        break;
+                    }
+                    self.run(body);
+                    if self.leave_loop() {
+                        break;
+                    }
+                }
+                self.loops -= 1;
+            }
+            Node::Time(inner, posix) => self.timed(inner, *posix),
             Node::ArithFor {
                 init,
                 condition,
@@ -335,21 +407,21 @@ impl Shell {
                 };
                 self.status = 0;
                 let mut falling = false;
-                for (patterns, body, falls) in arms {
+                for (patterns, body, end) in arms {
                     let mut hit = falling;
                     for pattern in patterns {
                         if hit {
                             break;
                         }
                         match self.pattern(pattern) {
-                            Ok(pattern) => hit = super::expand::matches(&pattern, &value),
+                            Ok(pattern) => hit = super::expand::match_name(&pattern, &value),
                             Err(error) => return self.fail(&error),
                         }
                     }
                     if hit {
                         self.run(body);
-                        falling = *falls;
-                        if !falling || self.flow.is_some() {
+                        falling = *end == ";&";
+                        if *end == ";;" || self.flow.is_some() {
                             break;
                         }
                     }
@@ -418,6 +490,7 @@ impl Shell {
         let loops = core::mem::take(&mut self.loops);
         self.locals.push(Vec::new());
         self.run(body);
+        self.pseudo_trap(super::builtins::RETURN);
         if self.flow == Some(Flow::Return) {
             self.flow = None;
         }
@@ -459,7 +532,7 @@ impl Shell {
         // `local a=$x` and friends do not split the value.
         let declaration = matches!(
             words.first().map(String::as_str),
-            Some("export" | "local" | "declare" | "typeset")
+            Some("export" | "local" | "declare" | "typeset" | "readonly")
         );
         let mut args = Vec::new();
         let mut declarations = Vec::new();
@@ -475,6 +548,9 @@ impl Shell {
         }
         if args.is_empty() {
             for assign in assigns {
+                if self.options.xtrace {
+                    write(2, &format!("+ {}\n", super::editor::escape(assign)));
+                }
                 if let Err(error) = self.assign(assign) {
                     return self.fail(&error);
                 }
@@ -564,9 +640,14 @@ impl Shell {
         declarations: &[String],
     ) {
         match function {
-            Some(body) => self.call(body, &args[1..]),
+            Some(body) => {
+                self.calls.push(args[0].clone());
+                self.call(body, &args[1..]);
+                self.calls.pop();
+            }
             None => self.builtin(args, declarations),
         }
+        self.pipe = alloc::vec![self.status];
     }
 
     /// Replaces the process with a program; returns only by exiting.
@@ -653,9 +734,17 @@ impl Shell {
             }
             op = "&>";
         }
+        if op == ">"
+            && self.options.noclobber
+            && sys::fstatat(sys::AT_FDCWD, &target, true)
+                .is_ok_and(|s| s.mode & 0o170_000 == 0o100_000)
+        {
+            return Err(format!("{target}: cannot overwrite existing file"));
+        }
         save(saved, redir.fd);
         let opened = match op {
             "<" => open(sys::O_RDONLY),
+            "<>" => open(sys::O_RDWR | sys::O_CREAT),
             ">" | ">|" | "&>" => open(write_flags | sys::O_TRUNC),
             ">>" | "&>>" => open(write_flags | sys::O_APPEND),
             "<<<" => text_descriptor(&format!("{target}\n")),
@@ -671,7 +760,7 @@ impl Shell {
     }
 
     /// State a forked copy of the shell must not inherit.
-    fn enter_child(&mut self) {
+    pub fn enter_child(&mut self) {
         self.job_control = false;
         self.interactive = false;
         self.jobs.clear();
@@ -691,6 +780,17 @@ impl Shell {
             return Err("maximum nesting exceeded".to_string());
         }
         let failed = |e: i64| sys::strerror(e).to_string();
+        // `$(<file)` needs no process.
+        if let Some(word) = source.trim().strip_prefix('<').map(str::trim)
+            && !word.is_empty()
+            && !word.contains(['<', '(', ';', '|', '&', '\n', ' ', '>'])
+        {
+            let path = self.single(word)?;
+            let text =
+                super::read_script(&path).map_err(|e| format!("{path}: {}", sys::strerror(e)))?;
+            self.substituted = Some(0);
+            return Ok(text.trim_end_matches('\n').to_string());
+        }
         let (read, write_end) = sys::pipe2(0).map_err(failed)?;
         let pid = match sys::fork().map_err(failed)? {
             0 => {
@@ -716,13 +816,7 @@ impl Shell {
             }
         }
         let _ = sys::close(read);
-        let status = loop {
-            match sys::waitpid(pid, 0) {
-                Ok((_, status)) => break exit_status(status),
-                Err(sys::EINTR) => {}
-                Err(_) => break 1,
-            }
-        };
+        let status = Shell::child_status(pid);
         self.status = status;
         self.substituted = Some(status);
         data.retain(|&b| b != 0);
@@ -854,7 +948,9 @@ impl Shell {
             status: 0,
             failure: 0,
             terminal_modes: None,
+            order: Vec::new(),
         };
+        job.order = job.pids.iter().map(|pid| (*pid, 0)).collect();
         if background {
             self.last_background = job.last as usize;
             if self.job_control && self.interactive {
@@ -878,6 +974,7 @@ impl Shell {
                 Err(error) => return Err(error),
             }
         }
+        self.pipe = job.order.iter().map(|entry| entry.1).collect();
         let status = if self.options.pipefail && job.failure != 0 {
             job.failure
         } else {
@@ -897,6 +994,9 @@ impl Shell {
         let status = exit_status(status);
         if pid == job.last {
             job.status = status;
+        }
+        if let Some(entry) = job.order.iter_mut().find(|entry| entry.0 == pid) {
+            entry.1 = status;
         }
         if status != 0 {
             job.failure = status;

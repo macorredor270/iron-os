@@ -98,6 +98,8 @@ pub const FIONREAD: usize = 0x541b;
 
 pub const S_IFMT: u32 = 0o170_000;
 pub const S_IFIFO: u32 = 0o010_000;
+pub const S_IFBLK: u32 = 0o060000;
+pub const S_IFSOCK: u32 = 0o140000;
 pub const S_IFDIR: u32 = 0o040_000;
 pub const S_IFCHR: u32 = 0o020_000;
 pub const S_IFREG: u32 = 0o100_000;
@@ -973,6 +975,26 @@ pub fn utimensat(dirfd: isize, path: &str) -> Result<(), i64> {
         // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer
         // to live buffers sized as the syscall expects.
         check(unsafe { syscall4(nr::UTIMENSAT, dirfd as usize, ptr as usize, 0, 0) })
+    })
+    .map(|_| ())
+}
+
+/// Sets the modification time of `path`; the access time stays.
+pub fn set_mtime(path: &str, sec: i64, nsec: i64) -> Result<(), i64> {
+    const UTIME_OMIT: isize = (1 << 30) - 2;
+    let times = [0isize, UTIME_OMIT, sec as isize, nsec as isize];
+    with_cstr(path, |ptr| {
+        // SAFETY: raw Linux syscall with the ABI number for this arch; `times` is two
+        // `struct timespec` of two native words each.
+        check(unsafe {
+            syscall4(
+                nr::UTIMENSAT,
+                AT_FDCWD as usize,
+                ptr as usize,
+                times.as_ptr() as usize,
+                0,
+            )
+        })
     })
     .map(|_| ())
 }
@@ -1876,6 +1898,7 @@ mod nr_tools {
     pub const GETGID: usize = 104;
     pub const GETGROUPS: usize = 115;
     pub const STATFS: usize = 137;
+    pub const UMASK: usize = 95;
     pub const SYNC: usize = 162;
     pub const SCHED_GETAFFINITY: usize = 204;
 }
@@ -1887,6 +1910,7 @@ mod nr_tools {
     pub const GETGID: usize = 200;
     pub const GETGROUPS: usize = 205;
     pub const STATFS: usize = 268; // statfs64
+    pub const UMASK: usize = 60;
     pub const SYNC: usize = 36;
     pub const SCHED_GETAFFINITY: usize = 242;
 }
@@ -1898,6 +1922,7 @@ mod nr_tools {
     pub const GETGID: usize = 176;
     pub const GETGROUPS: usize = 158;
     pub const STATFS: usize = 43;
+    pub const UMASK: usize = 166;
     pub const SYNC: usize = 81;
     pub const SCHED_GETAFFINITY: usize = 123;
 }
@@ -1959,6 +1984,12 @@ pub struct StatFs {
     pub blocks: u64,
     pub free: u64,
     pub available: u64,
+}
+
+/// Sets the file creation mask and returns the old one.
+pub fn umask(mask: u32) -> u32 {
+    // SAFETY: raw Linux syscall with the ABI number for this arch.
+    unsafe { syscall1(nr_tools::UMASK, mask as usize) as u32 }
 }
 
 pub fn statfs(path: &str) -> Result<StatFs, i64> {

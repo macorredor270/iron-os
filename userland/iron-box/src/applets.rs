@@ -3,15 +3,13 @@
 //! All commands operate purely through [`SysEnv`] so they compile for bare-metal
 //! Linux targets (`iron-rt`) and can be exhaustively unit tested on the host PC.
 
-use crate::cmd::ls::mode_string;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use iron_rt::sys::{self, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, Stat};
+use iron_rt::sys::{self, Stat};
 
 pub const APPLETS: &[&str] = &[
-    "ls", "cat", "echo", "pwd", "mkdir", "rmdir", "rm", "mv", "ln", "touch", "stat", "uname",
-    "true", "false", "poweroff", "reboot",
+    "echo", "pwd", "rmdir", "uname", "true", "false", "poweroff", "reboot",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,16 +71,6 @@ fn basename(path: &str) -> &str {
     trimmed.rsplit('/').next().unwrap_or(trimmed)
 }
 
-fn join_path(dir: &str, name: &str) -> String {
-    if dir == "/" {
-        format!("/{name}")
-    } else if dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
-
 /// Dispatches `argv` by `argv[0]` basename (or `argv[1]` when invoked as `ironbox`/`busybox`).
 pub fn dispatch(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
     if args.is_empty() {
@@ -102,13 +90,7 @@ pub fn dispatch(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
     match name {
         "echo" => cmd_echo(env, &args[1..]),
         "pwd" => cmd_pwd(env),
-        "mkdir" => cmd_mkdir(env, &args[1..]),
         "rmdir" => cmd_rmdir(env, &args[1..]),
-        "rm" => cmd_rm(env, &args[1..]),
-        "mv" => cmd_mv(env, &args[1..]),
-        "ln" => cmd_ln(env, &args[1..]),
-        "touch" => cmd_touch(env, &args[1..]),
-        "stat" => cmd_stat(env, &args[1..]),
         "uname" => cmd_uname(env, &args[1..]),
         "true" => 0,
         "false" => 1,
@@ -181,69 +163,6 @@ fn cmd_pwd(env: &mut dyn SysEnv) -> i32 {
     }
 }
 
-// --- mkdir ---
-
-fn mkdir_parents(env: &mut dyn SysEnv, path: &str, mode: u32) -> Result<(), i64> {
-    let mut current = if path.starts_with('/') {
-        String::from("/")
-    } else {
-        String::new()
-    };
-    for part in path.split('/').filter(|p| !p.is_empty()) {
-        if current.is_empty() {
-            current.push_str(part);
-        } else if current == "/" {
-            current.push_str(part);
-        } else {
-            current.push('/');
-            current.push_str(part);
-        }
-        match env.mkdir(&current, mode) {
-            Ok(()) => {}
-            Err(sys::EEXIST) => {
-                let st = env.stat(&current, true)?;
-                if (st.mode & S_IFMT) != S_IFDIR {
-                    return Err(sys::ENOTDIR);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn cmd_mkdir(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    let mut parents = false;
-    let mut paths = Vec::new();
-    for &arg in args {
-        if arg == "-p" {
-            parents = true;
-        } else if arg.starts_with('-') && arg.len() > 1 {
-            err_msg(env, &format!("mkdir: invalid option '{arg}'\n"));
-            return 1;
-        } else {
-            paths.push(arg);
-        }
-    }
-    if paths.is_empty() {
-        err_msg(env, "mkdir: missing operand\n");
-        return 1;
-    }
-    let mut status = 0;
-    for path in paths {
-        let res = if parents {
-            mkdir_parents(env, path, 0o777)
-        } else {
-            env.mkdir(path, 0o777)
-        };
-        if let Err(code) = res {
-            err(env, "mkdir", path, code);
-            status = 1;
-        }
-    }
-    status
-}
-
 // --- rmdir ---
 
 fn cmd_rmdir(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
@@ -284,241 +203,6 @@ fn cmd_rmdir(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
                 }
             }
         }
-    }
-    status
-}
-
-// --- rm ---
-
-fn remove_recursive(
-    env: &mut dyn SysEnv,
-    path: &str,
-    recursive: bool,
-    force: bool,
-) -> Result<(), i64> {
-    let st = match env.stat(path, false) {
-        Ok(st) => st,
-        Err(sys::ENOENT) if force => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if (st.mode & S_IFMT) != S_IFDIR {
-        return env.unlink(path);
-    }
-    if !recursive {
-        return Err(sys::EISDIR);
-    }
-    for entry in env.readdir(path)? {
-        if entry.name == "." || entry.name == ".." {
-            continue;
-        }
-        let child = join_path(path, &entry.name);
-        remove_recursive(env, &child, true, force)?;
-    }
-    env.rmdir(path)
-}
-
-fn cmd_rm(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    let mut recursive = false;
-    let mut force = false;
-    let mut paths = Vec::new();
-    let mut opts_done = false;
-    for &arg in args {
-        if !opts_done && arg == "--" {
-            opts_done = true;
-            continue;
-        }
-        if !opts_done && arg.starts_with('-') && arg.len() > 1 {
-            for ch in arg[1..].chars() {
-                match ch {
-                    'r' | 'R' => recursive = true,
-                    'f' => force = true,
-                    _ => {
-                        err_msg(env, &format!("rm: invalid option -- '{ch}'\n"));
-                        return 1;
-                    }
-                }
-            }
-        } else {
-            paths.push(arg);
-        }
-    }
-    if paths.is_empty() {
-        if force {
-            return 0;
-        }
-        err_msg(env, "rm: missing operand\n");
-        return 1;
-    }
-    let mut status = 0;
-    for path in paths {
-        if let Err(code) = remove_recursive(env, path, recursive, force) {
-            err(env, "rm", path, code);
-            status = 1;
-        }
-    }
-    status
-}
-
-// --- mv ---
-
-fn cmd_mv(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    let paths: Vec<&str> = args.iter().copied().filter(|a| *a != "-f").collect();
-    if paths.len() < 2 {
-        err_msg(env, "mv: missing file operand\n");
-        return 1;
-    }
-    let dst = *paths.last().unwrap();
-    let sources = &paths[..paths.len() - 1];
-    let dst_is_dir = env
-        .stat(dst, true)
-        .is_ok_and(|st| (st.mode & S_IFMT) == S_IFDIR);
-    if sources.len() > 1 && !dst_is_dir {
-        err_msg(env, &format!("mv: target '{dst}' is not a directory\n"));
-        return 1;
-    }
-    let mut status = 0;
-    for &src in sources {
-        let target = if dst_is_dir {
-            join_path(dst, basename(src))
-        } else {
-            String::from(dst)
-        };
-        if let Err(code) = env.rename(src, &target) {
-            err(env, "mv", src, code);
-            status = 1;
-        }
-    }
-    status
-}
-
-// --- ln ---
-
-fn cmd_ln(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    let mut symbolic = false;
-    let mut force = false;
-    let mut paths = Vec::new();
-    for &arg in args {
-        if arg.starts_with('-') && arg.len() > 1 {
-            for ch in arg[1..].chars() {
-                match ch {
-                    's' => symbolic = true,
-                    'f' => force = true,
-                    _ => {
-                        err_msg(env, &format!("ln: invalid option -- '{ch}'\n"));
-                        return 1;
-                    }
-                }
-            }
-        } else {
-            paths.push(arg);
-        }
-    }
-    if paths.is_empty() {
-        err_msg(env, "ln: missing file operand\n");
-        return 1;
-    }
-    if !symbolic {
-        err_msg(env, "ln: hard links are not supported yet (use ln -s)\n");
-        return 1;
-    }
-    let target = paths[0];
-    let link_arg = if paths.len() >= 2 {
-        paths[1]
-    } else {
-        basename(target)
-    };
-    let linkpath = if env
-        .stat(link_arg, true)
-        .is_ok_and(|st| (st.mode & S_IFMT) == S_IFDIR)
-    {
-        join_path(link_arg, basename(target))
-    } else {
-        String::from(link_arg)
-    };
-    if force && env.stat(&linkpath, false).is_ok() {
-        let _ = env.unlink(&linkpath);
-    }
-    if let Err(code) = env.symlink(target, &linkpath) {
-        err(env, "ln", &linkpath, code);
-        return 1;
-    }
-    0
-}
-
-// --- touch ---
-
-fn cmd_touch(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    let mut no_create = false;
-    let mut paths = Vec::new();
-    for &arg in args {
-        if arg == "-c" {
-            no_create = true;
-        } else if arg.starts_with('-') && arg.len() > 1 {
-            err_msg(env, &format!("touch: invalid option '{arg}'\n"));
-            return 1;
-        } else {
-            paths.push(arg);
-        }
-    }
-    if paths.is_empty() {
-        err_msg(env, "touch: missing file operand\n");
-        return 1;
-    }
-    let mut status = 0;
-    for path in paths {
-        if let Err(code) = env.touch(path, !no_create) {
-            err(env, "touch", path, code);
-            status = 1;
-        }
-    }
-    status
-}
-
-// --- stat ---
-
-fn cmd_stat(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    if args.is_empty() {
-        err_msg(env, "stat: missing operand\n");
-        return 1;
-    }
-    let mut status = 0;
-    for &path in args {
-        let st = match env.stat(path, false) {
-            Ok(st) => st,
-            Err(code) => {
-                err(env, "stat", path, code);
-                status = 1;
-                continue;
-            }
-        };
-        let kind = match st.mode & S_IFMT {
-            S_IFDIR => "directory",
-            S_IFLNK => "symbolic link",
-            S_IFCHR => "character special file",
-            _ => "regular file",
-        };
-        let mut header = format!("  File: {path}");
-        if (st.mode & S_IFMT) == S_IFLNK
-            && let Ok(target) = env.readlink(path)
-        {
-            header.push_str(&format!(" -> {target}"));
-        }
-        let blocks = st.size.div_ceil(512);
-        let perms = st.mode & 0o7777;
-        out(
-            env,
-            &format!(
-                "{header}\n  Size: {:<10} Blocks: {:<10} IO Block: 4096   {kind}\nInode: {:<11} Links: {}\nAccess: ({:04o}/{})  Uid: ({}/root)  Gid: ({}/root)\n",
-                st.size,
-                blocks,
-                st.ino,
-                st.links,
-                perms,
-                mode_string(st.mode),
-                st.uid,
-                st.gid
-            ),
-        );
     }
     status
 }
@@ -771,38 +455,20 @@ mod tests {
 
         // `ls` and `cat` use real system calls: `cmd::compare` tests them.
         assert_eq!(env.run(&["ironbox", "--list"]), 0);
-        assert!(env.out_str().contains("ls cat echo"));
+        assert!(env.out_str().contains("echo pwd"));
     }
 
     #[test]
-    fn mkdir_touch_ln_mv_rm_rmdir_stat_uname_bool() {
+    fn uname_bool_and_rmdir() {
         let mut env = VfsEnv::new();
         assert_eq!(env.run(&["true"]), 0);
         assert_eq!(env.run(&["false"]), 1);
-
         assert_eq!(env.run(&["uname", "-a"]), 0);
         assert_eq!(env.out_str(), "Linux iron 6.1.0-iron #1 IRON OS x86_64\n");
-
-        assert_eq!(env.run(&["mkdir", "-p", "/tmp/a/b/c"]), 0);
-        assert_eq!(env.run(&["touch", "/tmp/a/uno.txt"]), 0);
-        assert_eq!(env.run(&["ln", "-s", "uno.txt", "/tmp/a/enlace"]), 0);
-        assert_eq!(env.run(&["stat", "/tmp/a/enlace"]), 0);
-        assert!(env.out_str().contains("symbolic link"));
-        assert!(env.out_str().contains("-> uno.txt"));
-
-        // Move file into directory `/tmp/a/b` -> `/tmp/a/b/uno.txt`
-        assert_eq!(env.run(&["mv", "/tmp/a/uno.txt", "/tmp/a/b"]), 0);
-        assert!(env.stat("/tmp/a/b/uno.txt", false).is_ok());
-
-        // rmdir non-empty fails; rm -r removes tree
-        assert_eq!(env.run(&["rmdir", "/tmp/a/b"]), 1);
-        assert_eq!(env.run(&["rm", "/tmp/a/b"]), 1);
-        assert_eq!(env.run(&["rm", "-r", "/tmp/a"]), 0);
-        assert!(env.stat("/tmp/a", false).is_err());
-
-        // rmdir -p removes empty chain
-        assert_eq!(env.run(&["mkdir", "-p", "/tmp/x/y/z"]), 0);
-        assert_eq!(env.run(&["rmdir", "-p", "/tmp/x/y/z"]), 0);
+        assert!(env.mkdir("/tmp/x", 0o755).is_ok());
+        assert!(env.mkdir("/tmp/x/y", 0o755).is_ok());
+        assert_eq!(env.run(&["rmdir", "/tmp/x"]), 1);
+        assert_eq!(env.run(&["rmdir", "-p", "/tmp/x/y"]), 0);
         assert!(env.stat("/tmp/x", false).is_err());
     }
 }

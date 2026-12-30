@@ -204,30 +204,6 @@ pub fn copy_tree(cmd: &str, from: &str, to: &str, recursive: bool, follow: bool)
     result.map_or_else(|e| fail(cmd, to, e), |()| 0)
 }
 
-pub fn cp(a: &[&str]) -> i32 {
-    let o = opts!(a, "rRafp");
-    let recursive = o.has(b'r') || o.has(b'R') || o.has(b'a');
-    let Some((&to, sources)) = o.args.split_last().filter(|s| !s.1.is_empty()) else {
-        warn(a[0], "uso: cp [-r] origen... destino");
-        return 2;
-    };
-    let into = is_dir(to);
-    if sources.len() > 1 && !into {
-        warn(a[0], &format!("{to} no es una carpeta"));
-        return 1;
-    }
-    let mut status = 0;
-    for &from in sources {
-        let target = if into {
-            join(to, base_name(from))
-        } else {
-            String::from(to)
-        };
-        status |= copy_tree(a[0], from, &target, recursive, !recursive);
-    }
-    status
-}
-
 /// Octal or symbolic (`u+x,go-w`) permissions applied to `old`.
 pub fn parse_mode(spec: &str, old: u32, is_dir: bool) -> Option<u32> {
     if let Ok(mode) = u32::from_str_radix(spec, 8) {
@@ -330,7 +306,7 @@ pub fn chmod(a: &[&str]) -> i32 {
 }
 
 /// `name` or number looked up in `/etc/passwd` or `/etc/group`.
-fn id_of(database: &str, name: &str) -> Option<u32> {
+pub fn id_of(database: &str, name: &str) -> Option<u32> {
     if let Ok(n) = name.parse() {
         return Some(n);
     }
@@ -424,195 +400,6 @@ fn class(p: &[u8], c: u8) -> Option<usize> {
         }
     }
     (found != negate).then_some(end + 3)
-}
-
-enum Test<'a> {
-    Name(&'a str, bool),
-    Kind(u32),
-    Size(u8, u64),
-    Empty,
-    Print(u8),
-    Delete,
-    Exec(Vec<&'a str>),
-}
-
-pub fn find(a: &[&str]) -> i32 {
-    let mut i = 1;
-    let mut roots = Vec::new();
-    while i < a.len() && !a[i].starts_with('-') && a[i] != "!" {
-        roots.push(a[i]);
-        i += 1;
-    }
-    if roots.is_empty() {
-        roots.push(".");
-    }
-    // Groups separated by -o; each term may be negated.
-    let mut groups: Vec<Vec<(bool, Test)>> = Vec::from([Vec::new()]);
-    let (mut min, mut max, mut negate, mut action) = (0, usize::MAX, false, false);
-    while i < a.len() {
-        let word = a[i];
-        i += 1;
-        let value = a.get(i).copied();
-        let test = match (word, value) {
-            ("!" | "-not", _) => {
-                negate = !negate;
-                continue;
-            }
-            ("-a", _) => continue,
-            ("-o", _) => {
-                groups.push(Vec::new());
-                continue;
-            }
-            ("-maxdepth" | "-mindepth", Some(v)) => {
-                i += 1;
-                let Ok(n) = v.parse() else {
-                    warn(a[0], &format!("número no válido: {v}"));
-                    return 2;
-                };
-                if word == "-maxdepth" {
-                    max = n
-                } else {
-                    min = n
-                }
-                continue;
-            }
-            ("-name" | "-iname", Some(v)) => {
-                i += 1;
-                Test::Name(v, word == "-iname")
-            }
-            ("-type", Some(v @ ("f" | "d" | "l" | "c"))) => {
-                i += 1;
-                Test::Kind(match v {
-                    "f" => S_IFREG,
-                    "d" => S_IFDIR,
-                    "l" => S_IFLNK,
-                    _ => S_IFCHR,
-                })
-            }
-            ("-size", Some(v)) => {
-                i += 1;
-                let sign = v
-                    .bytes()
-                    .next()
-                    .filter(|c| b"+-".contains(c))
-                    .unwrap_or(b'=');
-                let digits = v.trim_start_matches(['+', '-']).trim_end_matches('c');
-                let Some(n) = parse_size(digits) else {
-                    warn(a[0], &format!("tamaño no válido: {v}"));
-                    return 2;
-                };
-                Test::Size(sign, n)
-            }
-            ("-empty", _) => Test::Empty,
-            ("-print" | "-print0", _) => {
-                action = true;
-                Test::Print(if word == "-print" { b'\n' } else { 0 })
-            }
-            ("-delete", _) => {
-                action = true;
-                Test::Delete
-            }
-            ("-exec", Some(_)) => {
-                let Some(end) = a[i..].iter().position(|&w| w == ";") else {
-                    warn(a[0], "-exec necesita terminar en \\;");
-                    return 2;
-                };
-                action = true;
-                let command = a[i..i + end].to_vec();
-                i += end + 1;
-                Test::Exec(command)
-            }
-            _ => {
-                warn(a[0], &format!("expresión no válida: {word}"));
-                return 2;
-            }
-        };
-        if let Some(group) = groups.last_mut() {
-            group.push((core::mem::take(&mut negate), test));
-        }
-    }
-    let delete = groups.iter().flatten().any(|t| matches!(t.1, Test::Delete));
-    let mut out = Out::new();
-    let mut status = 0;
-    for root in roots {
-        let mut stack = Vec::from([(String::from(root), 0usize, false)]);
-        while let Some((path, depth, expanded)) = stack.pop() {
-            let st = match lstat(&path) {
-                Ok(st) => st,
-                Err(e) => {
-                    status = fail(a[0], &path, e);
-                    continue;
-                }
-            };
-            if kind(&st) == S_IFDIR && depth < max && !expanded {
-                match list(&path) {
-                    Ok(names) => {
-                        // With -delete a directory is visited after its contents.
-                        if delete {
-                            stack.push((path.clone(), depth, true));
-                        }
-                        for name in names.iter().rev() {
-                            stack.push((join(&path, name), depth + 1, false));
-                        }
-                        if delete {
-                            continue;
-                        }
-                    }
-                    Err(e) => status = fail(a[0], &path, e),
-                }
-            }
-            if depth < min {
-                continue;
-            }
-            let mut matched = false;
-            for group in &groups {
-                matched = group.iter().all(|(negate, test)| {
-                    let result = match test {
-                        Test::Name(p, false) => glob(p.as_bytes(), base_name(&path).as_bytes()),
-                        Test::Name(p, true) => glob(
-                            p.to_ascii_lowercase().as_bytes(),
-                            base_name(&path).to_ascii_lowercase().as_bytes(),
-                        ),
-                        Test::Kind(k) => kind(&st) == *k,
-                        Test::Size(b'+', n) => st.size > *n,
-                        Test::Size(b'-', n) => st.size < *n,
-                        Test::Size(_, n) => st.size == *n,
-                        Test::Empty if kind(&st) == S_IFDIR => {
-                            list(&path).is_ok_and(|l| l.is_empty())
-                        }
-                        Test::Empty => st.size == 0,
-                        Test::Print(end) => {
-                            out.put(path.as_bytes());
-                            out.put(&[*end]);
-                            true
-                        }
-                        Test::Delete => {
-                            let r = sys::unlinkat(AT_FDCWD, &path, kind(&st) == S_IFDIR);
-                            if let Err(e) = r {
-                                status = fail(a[0], &path, e);
-                            }
-                            r.is_ok()
-                        }
-                        Test::Exec(command) => {
-                            out.flush();
-                            let argv: Vec<String> =
-                                command.iter().map(|w| w.replace("{}", &path)).collect();
-                            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-                            super::system::spawn(a[0], &argv) == 0
-                        }
-                    };
-                    result != *negate
-                });
-                if matched {
-                    break;
-                }
-            }
-            if matched && !action {
-                out.line(path.as_bytes());
-            }
-        }
-    }
-    out.finish(a[0], status)
 }
 
 /// `12`, `4K`, `1M`, `2G` (powers of 1024).
@@ -721,23 +508,6 @@ pub fn du(a: &[&str]) -> i32 {
     du.out.finish(a[0], du.status)
 }
 
-pub fn basename(a: &[&str]) -> i32 {
-    let Some(&path) = a.get(1).filter(|_| a.len() <= 3) else {
-        warn(a[0], "uso: basename ruta [sufijo]");
-        return 2;
-    };
-    let mut name = base_name(path);
-    if let Some(suffix) = a.get(2) {
-        name = name
-            .strip_suffix(suffix)
-            .filter(|n| !n.is_empty())
-            .unwrap_or(name);
-    }
-    let mut out = Out::new();
-    out.line(name.as_bytes());
-    out.finish(a[0], 0)
-}
-
 pub fn dirname(a: &[&str]) -> i32 {
     if a.len() < 2 {
         warn(a[0], "falta la ruta");
@@ -748,23 +518,6 @@ pub fn dirname(a: &[&str]) -> i32 {
         out.line(dir_name(path).as_bytes());
     }
     out.finish(a[0], 0)
-}
-
-pub fn realpath(a: &[&str]) -> i32 {
-    let o = opts!(a, "");
-    if o.args.is_empty() {
-        warn(a[0], "falta la ruta");
-        return 2;
-    }
-    let mut out = Out::new();
-    let mut status = 0;
-    for &path in &o.args {
-        match resolve(path) {
-            Ok(full) => out.line(full.as_bytes()),
-            Err(e) => status = fail(a[0], path, e),
-        }
-    }
-    out.finish(a[0], status)
 }
 
 pub fn readlink(a: &[&str]) -> i32 {

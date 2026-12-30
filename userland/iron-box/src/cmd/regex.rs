@@ -10,6 +10,8 @@ enum Node {
     Set(Box<[bool; 256]>),
     Start,
     End,
+    /// A word edge: any (`\b`), none (`\B`), its start (`\<`) or its end (`\>`).
+    Edge(u8),
     Back(usize),
     Group(usize, Vec<Vec<Node>>),
     Repeat(Box<Node>, u32, u32),
@@ -133,12 +135,15 @@ impl Parser<'_> {
                     b'1'..=b'9' => Node::Back((e - b'0').into()),
                     b'n' => Node::Byte(b'\n'),
                     b't' => Node::Byte(b'\t'),
-                    b'w' | b'W' | b's' | b'S' => {
+                    b'b' | b'B' | b'<' | b'>' => Node::Edge(e),
+                    b'w' | b'W' | b's' | b'S' | b'd' | b'D' => {
                         let mut set = Box::new([false; 256]);
                         for (b, slot) in set.iter_mut().enumerate() {
                             let b = b as u8;
                             let is = if e.eq_ignore_ascii_case(&b'w') {
                                 b.is_ascii_alphanumeric() || b == b'_'
+                            } else if e.eq_ignore_ascii_case(&b'd') {
+                                b.is_ascii_digit()
                             } else {
                                 b.is_ascii_whitespace()
                             };
@@ -236,6 +241,18 @@ impl Matcher<'_> {
         match node {
             Node::Start => at == 0 && k(at, caps),
             Node::End => at == self.text.len() && k(at, caps),
+            Node::Edge(how) => {
+                let word =
+                    |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+                let (before, after) = (word(self.text[..at].last()), word(self.text.get(at)));
+                let is = match how {
+                    b'<' => !before && after,
+                    b'>' => before && !after,
+                    b'b' => before != after,
+                    _ => before == after,
+                };
+                is && k(at, caps)
+            }
             Node::Back(n) => {
                 let Some((s, e)) = caps[*n] else {
                     return false;

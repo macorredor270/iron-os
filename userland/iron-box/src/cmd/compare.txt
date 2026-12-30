@@ -131,37 +131,37 @@ grep bin binf
 grep -b apple f
 grep -f f f
 grep
-find
-find . -name '*'
-find d -type f
-find d -type d
-find . -name g
-find . -iname G
-find d -maxdepth 1
-find d -mindepth 2
-find . -type l
-find . -empty
-find . -newer f -name nums
-find . -size +0 -type f -name n
-find . -type f -exec echo {} \;
-find . -type f -exec echo {} +
-find . -name f -o -name n
-find . \( -name f -o -name n \) -print
-find . ! -name f -name '?'
-find . -not -name f -name '?'
-find d -name sub -prune -o -type f -print
-find . -perm 755 -type f
-find . -user root
-find . -mtime +1 -name f
-find . -mmin -5 -name nums
-find d -name '*.x'
-find . -name f -delete; ls
+find | sort
+find . -name '*' | sort
+find d -type f | sort
+find d -type d | sort
+find . -name g | sort
+find . -iname G | sort
+find d -maxdepth 1 | sort
+find d -mindepth 2 | sort
+find . -type l | sort
+find . -empty | sort
+find . -newer f -name nums | sort
+find . -size +0 -type f -name n | sort
+find . -type f -exec echo {} \; | sort
+find . -type f -exec echo {} + | tr ' ' '\n' | sort
+find . -name f -o -name n | sort
+find . \( -name f -o -name n \) -print | sort
+find . ! -name f -name '?' | sort
+find . -not -name f -name '?' | sort
+find d -name sub -prune -o -type f -print | sort
+find . -perm 755 -type f | sort
+find . -user root | sort
+find . -mtime +1 -name f | sort
+find . -mmin -5 -name nums | sort
+find d -name '*.x' | sort
+find . -name f -delete; ls | sort
 find d -print0 | tr '\0' '\n'
-find . -regex '.*/h'
-find . -path './d/*' -name h
-find . -name f -printf '%p %s\n'
-find /nope
-find . -samefile f
+find . -regex '.*/h' | sort
+find . -path './d/*' -name h | sort
+find . -name f -printf '%p %s\n' | sort
+find /nope | sort
+find . -samefile f | sort
 find . -name f -ls | awk '{print $NF}'
 du -s d | cut -f2
 du d | awk '{print $2}'
@@ -430,3 +430,298 @@ tty
 less f
 less -N f
 watch --help >/dev/null
+grep -rn hello d
+grep -rl hello d
+grep -L hello d/g f
+grep -w foo words d/g
+grep -x apple f
+grep -o 'f[a-z]*' words
+grep -E 'one|four' words
+grep -F 'foo.bar' d/g
+grep -e one -e seven words
+grep -A1 two words
+grep -B1 five words
+grep -C1 five words
+grep -h hello d/g f
+grep -s x nope
+grep --include=g -r hello d
+grep -vc apple f
+grep '^b.*a$' f
+grep -E '[0-9]{2}' nums | head -n 3
+grep -P 'a\w+e' f
+grep -on apple f
+grep -z needle d/sub/h | wc -l
+find . | sort
+find . -name '*s' | sort
+find . -type f | sort
+find . -type d | sort
+find d -maxdepth 1 | sort
+find d -mindepth 1 | sort
+find . -iname 'WORDS' | sort
+find . -type f -name 'g' -exec cat {} \; | sort
+find . -type f -name 'g' -exec wc -l {} + | tr ' ' '\n' | sort
+find . -empty | sort
+find . -size +0 -type f | sort
+find . -path './d/*' | sort
+find . -not -name '*s' -type f | sort
+find . -name g -print0 | tr '\0' '\n'
+find . \( -name g -o -name h \) | sort
+find . -name sub -prune -o -type f -print | sort
+find nope | sort
+find d -name g -delete; ls d | sort
+find . -newer f -name empty | sort
+find . -type f -printf '%f %s\n' | sort
+sed 's/a/A/' f
+sed 's/a/A/g' f
+sed 2d f
+sed -n '/two/,/eight/p' words
+sed -e 's/one/1/' -e 's/two/2/' words
+sed -E 's/([a-z]+) ([a-z]+)/\2 \1/' words
+sed '1i\top' f
+sed '$a\end' f
+sed 's/a/X/2' f
+sed 's|/|-|g' csv
+sed -i 's/apple/pear/' f; cat f
+sed -n '$=' f
+sed '1,2s/a/b/' f
+sed = f
+sed 's/.*/[&]/' f
+sed '/banana/c\new' f
+sed '2q' nums
+sed 's/A/b/I' f
+awk -F: '{print $1, $3}' csv
+awk 'NR==2' words
+awk '{s+=$1} END {print s}' nums
+awk '{c[$1]++} END {for (k in c) print k, c[k]}' f | sort
+awk 'length > 5' f
+awk '{printf "%-10s|%5d\n", $1, NR}' f
+awk -v x=5 '$1 > x' nums | head -n 2
+awk 'BEGIN {print toupper("abc"), substr("hello", 2, 3), index("abc", "c")}'
+awk '{gsub(/a/, "o"); print}' f
+awk 'BEGIN {n = split("a,b,c", p, ","); print n, p[2]}'
+awk '/two/,/eight/' words
+awk 'BEGIN {OFS="-"} {$1=$1; print}' words
+tr -s 'l' < d/g
+tr -c 'a-z\n' '_' < d/g
+sort -t: -k2 -nr csv
+sort -k3 words
+wc -l f words
+wc -c < f
+cut -c2-4 f
+paste f nums | head -n 3
+paste -d, f f
+join csv csv -t:
+comm f f
+diff f words
+diff -u f f
+cmp f words
+tee out < f; cat out
+xargs echo < f
+xargs -n 2 echo < f
+echo a b c | xargs -I{} echo x{}y
+find . -name g -print0 | xargs -0 cat
+seq 5
+seq 2 2 10
+seq -s, 1 5
+seq 3 -1 1
+printf '%s-%03d\n' a 5 b 6
+printf '%5.2f|%x|%o\n' 3.14159 255 8
+printf '%b' 'a\tb\n'
+basename /a/b/c.txt .txt
+dirname /a/b/c.txt
+stat -c '%s %a %n' f
+du -s nope
+mkdir -p a/b/c; ls a/b
+rmdir empty; ls -d empty
+cp f f2; cat f2
+cp -r d d2; ls d2
+cp f nope/x
+mv f f3; ls f f3
+rm -r d; ls -d d
+ln -s f l2; readlink l2
+ln f h2; stat -c %h f
+touch new; ls -s new
+chmod 600 f; stat -c %a f
+chmod u+x,g-w f; stat -c %a f
+fold -w 5 words
+expand -t 4 words
+head -n -2 nums | tail -n 1
+tail -n +28 nums
+tail -c 5 f
+split -l 10 nums p; ls p*
+sha256sum f > s; sha256sum -c s
+xxd nonl
+expr 3 + 4
+expr length hello
+test -f f
+test -d f
+[ 3 -gt 2 ]
+true
+false
+date -u -d @0 +%Y-%m-%dT%H:%M:%S
+date -u -d '2020-01-02' +%A
+env -i A=1 env
+tar cf t.tar d; tar tf t.tar | sort
+tar czf t.tgz d; mkdir x; tar xzf t.tgz -C x; ls x/d
+gzip -k f; gzip -dc f.gz
+realpath --relative-to=. d/g
+numfmt --to=iec 2048
+factor 12
+sh: a=(1 2 3); echo ${#a[@]} ${a[1]}
+sh: declare -A m; m[x]=1; m[y]=2; echo ${m[x]} ${#m[@]}
+sh: declare -A m=([a]=1 [b]=2); for k in "${!m[@]}"; do echo $k ${m[$k]}; done | sort
+sh: if [[ abc123 =~ ^([a-z]+)([0-9]+)$ ]]; then echo ${BASH_REMATCH[1]}-${BASH_REMATCH[2]}; fi
+sh: [[ foo == f* ]] && echo yes
+sh: [[ 3 -lt 10 && -f f ]] && echo ok
+sh: while getopts ab:c o -a -b x rest; do echo $o $OPTARG; done; echo $OPTIND
+sh: f() { local OPTIND o; while getopts :xy: o "$@"; do echo "$o:$OPTARG"; done; shift $((OPTIND-1)); echo "$@"; }; f -x -y 1 -z q r
+sh: printf '1\n' | { select x in uno dos; do echo got $x; break; done; } 2>/dev/null
+sh: x=hello; echo ${x^^} ${x^} ${x:1:3} ${x/l/L} ${x//l/L} ${x#he} ${x%lo}
+sh: echo $((2**10)) $((7%3)) $((1<<4)) $((5>3?1:0))
+sh: for ((i=0;i<3;i++)); do echo $i; done
+sh: for i in {1..3} {a..c}; do echo -n $i; done; echo
+sh: echo {a,b}{1,2}
+sh: case abc in a*) echo A;; *) echo B;; esac
+sh: f() { return 3; }; f; echo $?
+sh: echo $(echo a; echo b) `echo c`
+sh: cat <<< "hi there"
+sh: diff <(echo a) <(echo a) && echo same
+sh: set -e; false; echo no
+sh: set -u; echo $nope
+sh: set -o pipefail; false | true; echo $?
+sh: trap 'echo bye' EXIT; echo hi
+sh: x=5; (( x += 2 )); echo $x; let x*=2; echo $x
+sh: read a b <<< "1 2 3"; echo "$a|$b"
+sh: while IFS=: read -r a b c; do echo $c$a; done < csv
+sh: mapfile -t l < f; echo ${#l[@]} ${l[2]}
+sh: echo "${@:2}" ; set -- a b c; echo "${@:2}" $#
+sh: printf -v v '%03d' 7; echo $v
+sh: a=1; b=a; echo ${!b}
+sh: echo ${nope:-def} ${nope:=x} $nope
+sh: ls nope 2>/dev/null || echo failed
+sh: { echo out; echo err >&2; } 2>&1 | sort
+sh: echo a > o; echo b >> o; cat o
+sh: exec 3> o3; echo z >&3; exec 3>&-; cat o3
+sh: alias ll='echo aliased'; type cd
+sh: (exit 4); echo $?
+sh: time true 2>/dev/null; echo ok
+sh: echo *.nope words*; shopt -s nullglob; echo *.nope end
+sh: a=(x y); a+=(z); echo ${a[@]} ${!a[@]}; unset 'a[1]'; echo ${a[@]}
+sh: until false; do echo once; break; done
+sh: i=0; while true; do i=$((i+1)); [ $i -eq 2 ] && continue; [ $i -gt 3 ] && break; echo $i; done
+sh: echo ${#PWD} >/dev/null; pushd d >/dev/null; basename $PWD; popd >/dev/null; ls f
+sh: coproc cat; echo ok
+sh: wait; sleep 0 & wait $!; echo $?
+sh: echo "a b" | (read x; echo [$x])
+sh: x='a b'; for w in $x; do echo $w; done; for w in "$x"; do echo $w; done
+sh: printf '%q\n' 'a b'
+sh: echo -e 'a\tb'; echo -n x; echo
+sh: test a = a -a b = b; echo $?
+sh: declare -i n=3+4; echo $n; readonly r=1; r=2; echo no
+sh: declare -A m=([a]=1 [b]=2); m[c]=3; unset 'm[a]'; echo ${#m[@]} ${m[b]}${m[c]} ${m[a]-none}
+sh: declare -A m; for w in x y x z x; do m[$w]=$(( ${m[$w]:-0} + 1 )); done; echo ${m[x]} ${m[y]} ${m[z]}
+sh: declare -A m; for w in x y x; do (( m[$w]++ )); done; echo ${m[x]} ${m[y]}
+sh: declare -A m; m["a b"]=5; k="a b"; echo "${m[$k]}" "${m["a b"]}"
+sh: declare -A m=([k]=v); declare -p m; a=(1 "2 3"); declare -p a; x='a"b$c'; declare -p x
+sh: declare -i n=5; n+=3; echo $n; n=2*4; echo $n; declare -p n
+sh: declare -u U=abc; declare -l L=ABC; echo $U $L; U=xyz; echo $U
+sh: declare -r K=1; K=2; echo no
+sh: declare -n ref=target; target=5; echo $ref; ref=6; echo $target ${!ref}
+sh: f() { local -n out=$1; out=done; }; f result; echo $result
+sh: f() { local a=1 b; b=2; echo $a$b; }; a=9; f; echo $a${b-unset}
+sh: a=(x y z); a+=(w); a[7]=q; echo ${a[@]} ${#a[@]} ${!a[@]} ${a[-1]}
+sh: a=([2]=c d [0]=a); echo ${!a[@]}: ${a[@]}
+sh: a=(1 2 3 4 5); echo ${a[@]:1:3} ${a[@]: -2}; unset 'a[1]'; echo ${a[@]} ${#a[@]}
+sh: a=(b.txt c.txt); echo ${a[@]%.txt} ${a[@]/c/X}
+sh: x=hello; p=x; echo ${!p} ${!p^^} ${!p:1:2}
+sh: abc1=1; abc2=2; echo ${!abc*}
+sh: x='a b'; echo ${x@Q} ${x@U}; y=abc; echo ${y@u}
+sh: x=banana; echo ${x^^[an]} ${x^} ${x//an/-} ${x/%a/Z} ${x/#b/B}
+sh: echo $'a\tb\n\x41\'q'
+sh: echo $'\101\e[0m' | od -c | head -n 1
+sh: printf '%s\n' "$'x'"
+sh: [[ abc == a* && abc != b* ]] && echo yes
+sh: [[ 2024-01-15 =~ ^([0-9]{4})-([0-9]{2}) ]] && echo ${BASH_REMATCH[0]} ${BASH_REMATCH[1]} ${#BASH_REMATCH[@]}
+sh: re='^a(b|c)+$'; [[ abcb =~ $re ]] && echo ok; [[ "a.c" =~ a\.c ]] && echo dot; [[ abc =~ "a.c" ]] || echo literal
+sh: x=5; [[ x -gt 3 && $x -lt 10 ]] && echo in; [[ -n "" && 1 -eq x ]] || echo out
+sh: [[ -v HOME ]] && echo set; [[ -v nope ]] || echo unset; a=(1); [[ -v a[0] ]] && echo elem
+sh: [[ f -ef ./f ]] && echo same; [[ f -ef n ]] || echo other
+sh: shopt -s extglob; x=aaabbb; echo ${x##+(a)} ${x%%+(b)} ${x//+(a)/-}
+sh: case b in a) echo a;; b) echo b;;& b*) echo bb;; *) echo no;; esac; case a in a) echo 1;& b) echo 2;; c) echo 3;; esac
+sh: shopt -s globstar; echo d/**; echo **/h
+sh: shopt -s dotglob; echo d/*
+sh: shopt -s nocasematch; case ABC in abc) echo yes;; esac; [[ ABC == abc ]] && echo too
+sh: set -f; echo *; set +f; echo f*
+sh: set -C; echo a > f; echo $?; echo a >| f; cat f
+sh: cat <(echo one) <(echo two)
+sh: while read a b; do echo "$b-$a"; done < <(printf '1 2\n3 4\n')
+sh: n=0; while read -r l; do n=$((n+1)); done < <(seq 5); echo $n
+sh: paste <(seq 3) <(seq 4 6)
+sh: false | true | (exit 3); echo ${PIPESTATUS[@]}
+sh: ls nope |& wc -l
+sh: { echo a; echo b >&2; } |& sort
+sh: exec 3<f; read -r x <&3; read -r y <&3; echo $x $y; exec 3<&-
+sh: exec 4>out; echo hola >&4; exec 4>&-; cat out
+sh: exec 12>out; echo x >&12; exec 12>&-; cat out
+sh: IFS=, read -ra p <<< "a,b,,c"; echo ${#p[@]} ${p[3]}
+sh: read -n 3 x <<< abcdef; echo $x; read -d : y <<< "uno:dos"; echo $y
+sh: read -N 4 x <<< "a b c"; echo "[$x]"
+sh: read -r a b <<< 'x\ty z w'; echo "$a|$b"
+sh: read -t 1 x < f; echo $? $x
+sh: read x < /dev/null; echo $?
+sh: mapfile -t a <<< $'x\ny z'; echo ${#a[@]} "${a[1]}"; mapfile -n 1 b < f; printf %s "${b[0]}"
+sh: readarray -d , -t a <<< "1,2,3"; echo ${a[1]}
+sh: printf '%05.2f|%e|%g|%+d|%x|%#x|%o\n' 3.14159 12345.678 0.0001 5 255 255 8
+sh: printf '%-10s|%5s|%.2s|\n' ab cd efgh; printf '%s %s\n' a b c; printf '%03d\n' 7
+sh: printf '%(%Y)T\n' 0; printf '%d%%\n' 50; printf '\x41\101\n'; printf '%c%c\n' abc def
+sh: printf -v x '%s-%s' a b; echo $x; printf '%q ' 'a b' "it's" '' 'x$y'; echo
+sh: trap 'echo bye' EXIT; echo hi
+sh: trap 'echo err $?' ERR; false; (exit 4); if false; then :; fi; false || true; echo end
+sh: trap 'echo usr' USR1; kill -USR1 $$; echo after
+sh: f() { trap 'echo ret' RETURN; echo in; }; f
+sh: f() { echo ${FUNCNAME[0]} ${FUNCNAME[1]}; }; g() { f; }; g
+sh: f() { return 5; }; f; echo $?; f || echo $?
+sh: pushd d; pushd sub; popd; dirs -l | wc -w; popd
+sh: cd d; cd sub; cd ..; basename $PWD; cd - > /dev/null; basename $PWD
+sh: umask 077; touch z; ls -l z | cut -c1-10; umask
+sh: kill -l 9; kill -l TERM; sleep 5 & kill $!; wait $!; echo $?
+sh: sleep 0 & wait; echo $?; (exit 7) & wait $!; echo $?
+sh: let 'a=5+3' b=a*2; echo $a $b; let 0; echo $?
+sh: echo $((2**10)) $((7%3)) $((1<<4)) $((~5)) $((5>3?1:2)) $((0x1f)) $((010)) $((2#101))
+sh: i=5; echo $((i++)) $((++i)) $((i--)) $i; ((i+=10, i*=2)); echo $i
+sh: a=(3 1 2); echo $((a[0]+a[1])); ((a[2]+=5)); echo ${a[2]}
+sh: for ((i=0,j=10;i<3;i++,j--)); do echo $i $j; done
+sh: x=1; until [ $x -gt 3 ]; do echo $x; ((x++)); done
+sh: for f in {a..e..2} {01..03} {x,y}{1,2}; do echo -n "$f "; done; echo
+sh: for i in 1 2 3; do for j in 1 2 3; do [ $j = 2 ] && continue 2; echo $i$j; done; done
+sh: x=abc; cat <<< "$x ${#x}"; tr a-z A-Z <<< hola
+sh: echo "$(<f)" | head -n 1; x=$(<n); echo ${#x}
+sh: echo ~/x | sed "s|$HOME|H|"; cd d; echo ~+ | grep -c /d
+sh: set -- -a -b val file; while getopts 'ab:' o; do case $o in a) echo A;; b) echo B=$OPTARG;; esac; done; shift $((OPTIND-1)); echo $1
+sh: set -- a b c d; echo ${@:2:2} $# "${@: -1}" ${*%b}; shift 2; echo $*
+sh: set -o pipefail; false | true; echo $?; set +o pipefail; false | true; echo $?
+sh: set -e; f() { false; echo no; }; f || echo caught; x=$(false) || echo c2; false; echo never
+sh: set -u; echo ${nope-ok} ${nope:-ok2}; echo ${#}
+sh: x=; echo ${x:-d} ${x-d} ${x:+y}${x+z}; echo ${z:=new} $z
+sh: ( x=1; echo $x ); echo ${x-none}; { x=2; }; echo $x
+sh: type -t echo; command -v cat > /dev/null && echo has; command echo hi
+sh: eval 'x=5; echo $x'; y='echo hey'; $y
+sh: alias zz='echo aliased'; echo ok
+sh: time -p true 2>&1 | wc -l; { time true; } 2>&1 | wc -l
+sh: echo a{b,c}d a{1..3} {a,b}{c,d} {3..1} {a..c}
+sh: test -f f -a -d d && echo both; [ ! -e nope ] && echo no; [ f -nt nope ] && echo newer
+sh: x=$(printf 'a\n\n'); echo "[$x]"; echo "a  b" 'c  d' e  f
+sh: echo $(echo "a   b") "$(echo "a   b")"
+sh: x="a b c"; set -- $x; echo $#; set -- "$x"; echo $#
+sh: export V=1; env | grep ^V=; V=2 env | grep ^V=; unset V; echo ${V-gone}
+sh: echo ${BASH_VERSION%%.*}; [ $RANDOM != $RANDOM ] && echo rnd; [ $SECONDS -lt 5 ] && echo sec
+sh: [ -t 1 ] || echo notty; echo x > /dev/stderr 2>/dev/null; echo done
+sh: f() { echo "$#:$*"; }; f "a b" c; f "$@"; f
+sh: select x in; do :; done; echo fin
+sh: printf 'x\n2\n' | { PS3='? '; select v in a b; do [ -n "$v" ] && { echo $REPLY$v; break; }; echo bad; done 2>/dev/null; }
+sh: coproc_no=1; echo a; # comment
+sh: echo "a\$b" 'a\$b' a\$b "a\nb" "\"q\""
+sh: x='*'; echo "$x" | cat; echo $x | wc -w
+sh: declare -f nofn; echo $?; f() { :; }; declare -F f
+sh: unset nope; echo $?; readonly q=1; unset q; echo $?
+sh: export -p | grep -c PATH=

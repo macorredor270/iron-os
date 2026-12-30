@@ -9,10 +9,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use iron_rt::sys::{S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, Stat};
+use iron_rt::sys::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, Stat};
 
-const S_IFBLK: u32 = 0o060_000;
-const S_IFSOCK: u32 = 0o140_000;
 const HELP: &str = "uso: ls [-1aACdFghilmnopQrRsStUvxX] [--color[=cuándo]] [--time-style=ESTILO]
                [--group-directories-first] [ruta...]
   -a todo (-A sin . ni ..)   -l detallado        -h tamaños legibles
