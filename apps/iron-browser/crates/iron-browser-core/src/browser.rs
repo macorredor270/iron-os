@@ -5,6 +5,7 @@
 //! HTTP/HTTPS through `iron-net`) and feed terminal bytes to [`KeyDecoder`].
 
 use crate::scrollers::Offsets;
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
@@ -1202,6 +1203,17 @@ struct Deferred {
 }
 
 /// The interactive browser state.
+/// The styles that told which pictures and fonts the page uses.
+struct Look {
+    agent: iron_css::Stylesheet,
+    author: iron_css::PageSheets,
+    rules: iron_css::RuleCache,
+    /// What they were worked out for.
+    dom: Document,
+    styles: StyleMap,
+    size: (i32, i32),
+}
+
 pub struct Browser {
     cols: usize,
     rows: usize,
@@ -1241,6 +1253,7 @@ pub struct Browser {
     images: Vec<(NodeId, Rc<Image>)>,
     /// The addresses `images` and `backgrounds` were loaded for.
     pictured: (Vec<(NodeId, String)>, Vec<String>),
+    look: Option<Box<Look>>,
     /// Decoded CSS background images of the current page, by their resolved
     /// `url()`.
     backgrounds: Vec<(String, Rc<Image>)>,
@@ -1353,6 +1366,7 @@ impl Browser {
             load_images: images,
             images: Vec::new(),
             pictured: Default::default(),
+            look: None,
             backgrounds: Vec::new(),
             background_base: String::new(),
             image_cache: Vec::new(),
@@ -1395,12 +1409,13 @@ impl Browser {
         dom
     }
 
-    /// The current document for the graphical view: form controls drawn
-    /// as widgets (the one being edited shows its text and a caret).
+    /// The style sheets that the page's scripts work with.
     pub(crate) fn script_sheets(&self) -> Option<&iron_css::PageSheets> {
         crate::page_dom::sheets(self.js.as_ref()?)
     }
 
+    /// The current document for the graphical view: form controls drawn
+    /// as widgets (the one being edited shows its text and a caret).
     pub fn presented_graphical(&self) -> Document {
         let mut dom = self.dom.clone();
         page_dom::flatten_shadows(&mut dom);
@@ -1710,11 +1725,45 @@ impl Browser {
     /// Downloads and decodes the pictures of `dom` (a `data:` URL counts too),
     /// within the page limits. Those that fail keep their `alt` text.
     fn fetch_images(&mut self, dom: &Document, loader: &mut dyn Loader) {
-        let ua = iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS);
-        let mut author = iron_css::parse_stylesheet(&iron_css::collect_author_css(dom));
-        let declared = core::mem::take(&mut author.fonts);
         let view = self.view;
-        let styles = iron_css::cascade_with(dom, &ua, &[author], view.width, view.height);
+        let mut look = self.look.take().unwrap_or_else(|| {
+            Box::new(Look {
+                agent: iron_css::parse_stylesheet(iron_css::USER_AGENT_CSS),
+                author: Default::default(),
+                rules: Default::default(),
+                dom: Document::default(),
+                styles: StyleMap::default(),
+                size: (0, 0),
+            })
+        });
+        let css = iron_css::collect_author_css(dom);
+        let new_rules = look.author.update_from(&css, self.script_sheets());
+        if new_rules {
+            look.rules = Default::default();
+        }
+        let author = look.author.sheets();
+        let env = iron_css::Environment {
+            width: view.width,
+            height: view.height,
+            reduced_motion: false,
+        };
+        // The last styles serve for what did not change since.
+        let size = (view.width, view.height);
+        let previous = (!new_rules && look.size == size).then_some((&look.dom, &look.styles));
+        let sizes = BTreeMap::new();
+        let styles = iron_css::cascade_after(
+            dom,
+            &look.agent,
+            author,
+            &env,
+            &sizes,
+            previous,
+            &mut look.rules,
+        );
+        let declared = author
+            .iter()
+            .flat_map(|s| s.fonts.iter().cloned())
+            .collect();
         self.fetch_fonts(dom, &styles, declared, loader);
         let wanted = pictures(dom, &styles, view);
         let css: Vec<String> = styles
@@ -1722,6 +1771,9 @@ impl Browser {
             .map(|(_, url)| String::from(url))
             .take(MAX_IMAGES)
             .collect();
+        look.dom.clone_from(dom);
+        (look.styles, look.size) = (styles, size);
+        self.look = Some(look);
         if self.pictured.0 == wanted && self.pictured.1 == css {
             return;
         }
