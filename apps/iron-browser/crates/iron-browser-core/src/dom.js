@@ -4165,18 +4165,18 @@
     var version = dom.version();
     if (version === namedAt) return;
     namedAt = version;
-    dom.byAttribute.call(document, 'id').forEach(function (element) {
-      var id = getAttr.call(element, 'id');
-      if (!(id in w)) name(windowNames, id, byId);
-      if (/^(input|select|textarea|button)$/.test(dom.tag.call(element)) && !(id in HTMLFormElement.prototype)) name(formNames, id, byControl);
-    });
-    dom.byAttribute.call(document, 'name').forEach(function (element) {
-      var key = getAttr.call(element, 'name'), tag = dom.tag.call(element);
-      if (/^(form|img|iframe|embed|object)$/.test(tag)) {
+    // Triples: `id` or `name`, its value and the tag, each told once.
+    var found = dom.newNames();
+    for (var i = 0; i < found.length; i += 3) {
+      var key = found[i + 1], tag = found[i + 2], control = /^(input|select|textarea|button)$/.test(tag);
+      if (found[i] === 'id') {
+        if (!(key in w)) name(windowNames, key, byId);
+      } else if (/^(form|img|iframe|embed|object)$/.test(tag)) {
         if (!(key in w)) name(windowNames, key, byId);
         if (!(key in document)) name(documentNames, key, byDocumentName);
-      } else if (/^(input|select|textarea|button|fieldset|output)$/.test(tag) && !(key in HTMLFormElement.prototype)) name(formNames, key, byControl);
-    });
+      } else control = control || /^(fieldset|output)$/.test(tag);
+      if (control && !(key in HTMLFormElement.prototype)) name(formNames, key, byControl);
+    }
   };
 
   Object.assign(classes, { Node: Node, NodeList: NodeList, HTMLCollection: HTMLCollection, HTMLAllCollection: HTMLAllCollection, NamedNodeMap: NamedNodeMap,

@@ -53,6 +53,9 @@ pub(crate) struct Host {
     spare: Option<Document>,
     /// What the last layout leaves for the next.
     kept: iron_layout::Kept,
+    /// The names of elements that scripts were told of: by value, the
+    /// attributes and tags that had it.
+    names: BTreeMap<String, Vec<(&'static str, String)>>,
     /// The styles of the one element last asked for, and of those above it.
     single: Option<((u64, i32, i32), StyleMap)>,
     /// The layout tree behind [`text_rects`], kept apart from the boxes.
@@ -974,6 +977,30 @@ const NATIVES: &[(&str, Native)] = &[
             Some(value) => element.attr(&name) == Some(value),
             None => element.attr(&name).is_some(),
         })
+    }),
+    ("newNames", |e, _, _| {
+        // `window.thatId` looks the element up: a name is needed once.
+        let Some(host) = e.host_mut::<Host>() else {
+            return Ok(Value::Undefined);
+        };
+        let mut new = Vec::new();
+        for id in host.dom.descendants(Document::ROOT) {
+            let Some(element) = host.dom.element(id) else {
+                continue;
+            };
+            for attribute in ["id", "name"] {
+                if let Some(value) = element.attr(attribute).filter(|v| !v.is_empty())
+                    && !(host.names.get(value)).is_some_and(|of| {
+                        of.iter().any(|(a, t)| *a == attribute && *t == element.tag)
+                    })
+                {
+                    let of = host.names.entry(String::from(value)).or_default();
+                    of.push((attribute, element.tag.clone()));
+                    new.extend([attribute, value, &*element.tag].map(Value::str));
+                }
+            }
+        }
+        Ok(Value::Object(e.heap_mut().alloc_array(new)))
     }),
     ("query", query),
     ("matches", |e, this, args| {

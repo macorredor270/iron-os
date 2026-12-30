@@ -531,7 +531,7 @@ pub struct PlainObject {
 
 #[derive(Debug, Clone, Default)]
 struct Accessors {
-    /// `get name()` accessors, called when the property is read.
+    /// `get name()` accessors, called when the property is read, by name.
     getters: Vec<(String, Value)>,
     /// `set name(v)` accessors, called when the property is written.
     setters: Vec<(String, Value)>,
@@ -548,8 +548,11 @@ impl PlainObject {
 
     fn drop_accessor(&mut self, key: &str) {
         if let Some(accessors) = &mut self.accessors {
-            accessors.getters.retain(|(name, _)| name != key);
-            accessors.setters.retain(|(name, _)| name != key);
+            for list in [&mut accessors.getters, &mut accessors.setters] {
+                if let Ok(at) = place(list, key) {
+                    list.remove(at);
+                }
+            }
         }
     }
 
@@ -559,10 +562,14 @@ impl PlainObject {
     }
 }
 
+/// Where `key` is, or would be, in a list of accessors.
+fn place(list: &[(String, Value)], key: &str) -> Result<usize, usize> {
+    list.binary_search_by(|(name, _)| (**name).cmp(key))
+}
+
 fn accessor(list: &[(String, Value)], key: &str) -> Option<Value> {
-    list.iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, function)| function.clone())
+    let at = place(list, key).ok()?;
+    Some(list[at].1.clone())
 }
 
 /// What a property holds.
@@ -2208,9 +2215,13 @@ impl Heap {
         } else {
             &mut accessors.setters
         };
-        list.retain(|(name, _)| name != key);
-        if function != Value::Undefined {
-            list.push((String::from(key), function));
+        match (place(list, key), function) {
+            (Ok(at), Value::Undefined) => {
+                list.remove(at);
+            }
+            (Err(_), Value::Undefined) => {}
+            (Ok(at), function) => list[at].1 = function,
+            (Err(at), function) => list.insert(at, (String::from(key), function)),
         }
     }
 
