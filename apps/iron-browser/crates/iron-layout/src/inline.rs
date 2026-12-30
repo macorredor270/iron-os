@@ -349,6 +349,7 @@ impl<'a> LineBuilder<'a> {
         };
         if !self.fragments.is_empty() && !glued && self.x + step > self.hi {
             self.finish_line();
+            self.make_room(w + lead);
             joined = None;
         }
         let need_space = self.pending_space && !self.fragments.is_empty();
@@ -465,19 +466,26 @@ impl<'a> LineBuilder<'a> {
         self.push_word(&word[start..], style);
     }
 
-    /// Places an image of `w`×`h` like a word.
-    fn push_image(&mut self, node: NodeId, w: i32, h: i32, style: TextStyle) {
-        self.put_lead();
-        self.make_room(w);
-        let space = self.gap;
-        let need_space = self.pending_space && !self.fragments.is_empty();
-        if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
+    /// Finds where a box `w` wide goes, together with the edges of the inline
+    /// elements that open before it.
+    fn start_box(&mut self, w: i32) {
+        let whole = w + self.lead_width();
+        self.make_room(whole);
+        let space = if self.pending_space { self.gap } else { 0 };
+        if !self.fragments.is_empty() && self.x + space + whole > self.hi {
             self.finish_line();
+            self.make_room(whole);
         }
-        if self.pending_space && !self.fragments.is_empty() {
+        if !self.fragments.is_empty() {
             self.x += space;
         }
         self.pending_space = false;
+        self.put_lead();
+    }
+
+    /// Places an image of `w`×`h` like a word.
+    fn push_image(&mut self, node: NodeId, w: i32, h: i32, style: TextStyle) {
+        self.start_box(w);
         self.fragments.push(TextFragment {
             rect: Rect {
                 x: self.x,
@@ -500,17 +508,7 @@ impl<'a> LineBuilder<'a> {
     /// Places an inline-block whose margin box is `w`×`h`, with its
     /// baseline `ascent` below the top, like a word.
     fn push_box(&mut self, index: usize, w: i32, h: i32, ascent: i32, style: TextStyle) {
-        self.put_lead();
-        self.make_room(w);
-        let space = self.gap;
-        let need_space = self.pending_space && !self.fragments.is_empty();
-        if !self.fragments.is_empty() && self.x + if need_space { space } else { 0 } + w > self.hi {
-            self.finish_line();
-        }
-        if self.pending_space && !self.fragments.is_empty() {
-            self.x += space;
-        }
-        self.pending_space = false;
+        self.start_box(w);
         if self.box_ascent.len() <= index {
             self.box_ascent.resize(index + 1, 0);
         }

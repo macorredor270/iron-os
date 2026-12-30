@@ -169,6 +169,11 @@ fn main() -> ExitCode {
         });
         let mut gui = core::gui::Gui::new(w, h, &address_of(address), loader);
         for key in args.iter().skip(i + 4).filter(|k| !k.starts_with('-')) {
+            // `eval=…` runs JavaScript in the page and prints its value.
+            if let Some(source) = key.strip_prefix("eval=") {
+                println!("{}", gui.browser.evaluate(source));
+                continue;
+            }
             // `down=N` turns the wheel N notches, at the pace of a hand.
             if let Some(n) = key.strip_prefix("down=").and_then(|n| n.parse().ok()) {
                 let from = std::time::Instant::now();

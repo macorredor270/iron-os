@@ -2881,6 +2881,14 @@ impl Browser {
         }
     }
 
+    /// Runs JavaScript in the page, for tests and tools.
+    pub fn evaluate(&mut self, source: &str) -> String {
+        match self.js.as_mut() {
+            Some(engine) => scripts::evaluate(engine, &mut self.dom, source),
+            None => String::from("no scripts here"),
+        }
+    }
+
     /// A click on any other element; only the page's scripts care.
     pub fn click_node(&mut self, node: NodeId, loader: &mut dyn Loader) {
         self.node_event(node, "click", "", loader);

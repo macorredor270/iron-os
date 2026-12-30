@@ -1081,6 +1081,17 @@ pub fn poll_page(
     turn
 }
 
+/// Runs `source` in a page at rest and returns its value as text.
+pub fn evaluate(engine: &mut Engine, dom: &mut Document, source: &str) -> String {
+    dom::lend(engine, dom, None);
+    let out = match engine.eval(source) {
+        Ok(value) => value.to_js_string(engine.heap()),
+        Err(error) => error.message,
+    };
+    dom::give_back(engine, dom);
+    out
+}
+
 /// Bytes passed from a script as one character each.
 pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
     text.chars().map(|c| c as u8).collect()
