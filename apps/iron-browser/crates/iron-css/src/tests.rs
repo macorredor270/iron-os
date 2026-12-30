@@ -824,3 +824,17 @@ fn grid_template_gives_each_row_its_own_size() {
     assert_eq!([rows[0].1, rows[1].1], [Length::Px(10), Length::Px(20)]);
     assert_eq!(of("30px 40px / 1fr").0[1].1, Length::Px(40));
 }
+
+/// `:has()` looks at everything under a big element, not only at some of it.
+#[test]
+fn has_sees_a_whole_page() {
+    let (mut dom, ids) = doc(&[("body", "", ""), ("p", "", "mark")]);
+    for _ in 0..3000 {
+        let row = dom.append_element(ids[0], "div", Vec::new());
+        dom.append_element(row, "span", Vec::new());
+    }
+    let sheet = "body:has(.mark) { color: #010203 } body:has(.none) { opacity: 0 }";
+    let styles = cascade(&dom, &parse_stylesheet(""), &[parse_stylesheet(sheet)]);
+    let style = styles.get(ids[0]).unwrap();
+    assert_eq!((style.color, style.opacity), (Color::rgb(1, 2, 3), 255));
+}

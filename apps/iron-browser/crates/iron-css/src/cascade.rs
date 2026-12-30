@@ -760,7 +760,12 @@ pub fn cascade_after(
                 path.push(format!("{}.{class}", e.tag));
                 at = at.and_then(|n| doc.parent(n));
             }
-            panic!("kept style is stale: {n:?} {path:?}");
+            let texts = [&styles, &fresh].map(|map| format!("{:?}", map.get(n)));
+            let same = texts[0].bytes().zip(texts[1].bytes());
+            let at = same.take_while(|(a, b)| a == b).count().saturating_sub(60);
+            let [kept, fresh] =
+                texts.map(|text| text.chars().skip(at).take(160).collect::<String>());
+            panic!("kept style is stale: {n:?} {path:?}\n kept {kept}\nfresh {fresh}");
         }
     }
     styles

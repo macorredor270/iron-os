@@ -415,7 +415,7 @@ fn previous_element(doc: &Document, node: NodeId) -> Option<NodeId> {
 }
 
 /// Most elements one `:has()` looks at.
-const MAX_HAS_VISITS: usize = 256;
+const MAX_HAS_VISITS: usize = 50_000;
 
 fn has_matches(
     doc: &Document,
@@ -450,13 +450,26 @@ fn has_matches(
             .any(|c| selector.match_from(doc, c, 0, tree)),
         // The other two are never written before the argument.
         Combinator::Descendant | Combinator::Slotted | Combinator::Part => {
-            let mut stack = doc.children(anchor).to_vec();
-            for _ in 0..MAX_HAS_VISITS {
-                let Some(c) = stack.pop() else { break };
+            // In the order of the document, as what is asked for is often near
+            // the start.
+            let mut levels = alloc::vec![doc.children(anchor).iter()];
+            let mut visits = 0;
+            while let Some(level) = levels.last_mut() {
+                let Some(&c) = level.next() else {
+                    levels.pop();
+                    continue;
+                };
+                visits += 1;
+                if visits > MAX_HAS_VISITS {
+                    break;
+                }
                 if selector.match_from(doc, c, 0, tree) {
                     return true;
                 }
-                stack.extend_from_slice(doc.children(c));
+                let below = doc.children(c);
+                if !below.is_empty() {
+                    levels.push(below.iter());
+                }
             }
             false
         }
