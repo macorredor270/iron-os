@@ -351,9 +351,14 @@ impl Window {
             // Values end at the right edge; labels get the rest.
             let value = ui::fit(&line.value, (right - left) / 2, false);
             let value_w = ui::width(&value, false);
-            let swatch_x = right - SWATCH_X;
+            // With nothing typed, a swatch ends where the other controls do.
+            let swatch_x = right - if value.is_empty() { GAP_L } else { SWATCH_X };
             let room = match line.mark {
-                _ if line.value.is_empty() && !matches!(line.mark, Mark::Switch(_)) => right - x,
+                _ if line.value.is_empty()
+                    && !matches!(line.mark, Mark::Switch(_) | Mark::Swatch(_)) =>
+                {
+                    right - x
+                }
                 Mark::Swatch(_) => swatch_x - GAP_M - x,
                 Mark::Switch(_) => right - ui::SWITCH_W - GAP_M - x,
                 _ => right - value_w - GAP_L - x,

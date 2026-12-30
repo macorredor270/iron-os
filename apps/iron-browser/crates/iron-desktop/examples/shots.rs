@@ -15,7 +15,11 @@ const PAGE: &str = "<title>IRON OS</title><h1>IRON OS</h1><p>Un sistema propio, 
 struct Fake;
 
 impl Loader for Fake {
-    fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+    fn load(&mut self, url: &str) -> Result<Vec<u8>, String> {
+        if url.contains("largo") {
+            let title = "Un título larguísimo que no cabe en ninguna pestaña ni ventana ".repeat(3);
+            return Ok(format!("<title>{title}</title><p>x").into_bytes());
+        }
         Ok(PAGE.into())
     }
     fn list(&mut self, _: &str) -> Option<Vec<DirEntry>> {
@@ -84,6 +88,9 @@ fn save(d: &mut Desktop, name: &str) {
     );
     std::fs::create_dir_all(dir).unwrap();
     let (w, _) = d.size();
+    // Past any opening motion.
+    d.tick(1000);
+    d.tick(2000);
     let png = d.frame().0.to_png();
     std::fs::write(format!("{dir}/{name}-{w}.png"), png).unwrap();
 }
@@ -311,6 +318,18 @@ fn main() {
         d.handle(Input::Press(w - 20, 16), &mut Fake);
         d.handle(Input::Release(w - 20, 16), &mut Fake);
         save(&mut d, "f-apagar");
+
+        // Worst case for the browser chrome: a long title and many tabs.
+        let mut d = desktop(w, h, "tareas");
+        terminal(&mut d);
+        d.open_browser("/largo.html", &mut Fake);
+        for tabs in [2, 12] {
+            let open = if tabs == 2 { 1 } else { 10 };
+            for _ in 0..open {
+                d.handle(Input::Ctrl(b't' - b'a' + 1), &mut Fake);
+            }
+            save(&mut d, &format!("j-pestanas-{tabs}"));
+        }
 
         // Main menu with the pointer on a row, over a terminal selection.
         let mut d = desktop(w, h, "tareas");

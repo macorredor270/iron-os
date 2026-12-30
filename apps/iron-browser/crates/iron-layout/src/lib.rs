@@ -1680,22 +1680,26 @@ fn layout_cached(
     let mark = ctx.pending.borrow().len();
     let laid = layout_fresh(ctx, node, style.clone(), content, x, y, cb, depth);
     let (map, count) = &mut *ctx.boxes.borrow_mut();
+    // Full: start again. Refusing new ones would leave every later nest
+    // uncached, and its work exponential in its depth.
+    if *count >= CACHED_BOXES {
+        map.clear();
+        *count = 0;
+    }
     let held = map.entry(key).or_default();
     if held.len() >= CACHED_PER_NODE {
         held.remove(0);
         *count -= 1;
     }
-    if *count < CACHED_BOXES {
-        held.push(Cached {
-            style,
-            cb,
-            measuring,
-            at: (x, y),
-            laid: laid.clone(),
-            pending: ctx.pending.borrow().get(mark..).unwrap_or(&[]).to_vec(),
-        });
-        *count += 1;
-    }
+    held.push(Cached {
+        style,
+        cb,
+        measuring,
+        at: (x, y),
+        laid: laid.clone(),
+        pending: ctx.pending.borrow().get(mark..).unwrap_or(&[]).to_vec(),
+    });
+    *count += 1;
     laid
 }
 

@@ -245,7 +245,7 @@ impl Settings {
         self.first = self.first.min(at.saturating_sub(1));
         self.first = self.first.max((at + 1).saturating_sub(visible));
         let help = if self.message.is_empty() {
-            ""
+            "Flechas: elegir · Intro: cambiar"
         } else {
             &self.message
         };

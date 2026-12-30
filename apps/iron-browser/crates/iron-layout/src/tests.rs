@@ -1518,6 +1518,26 @@ fn nested_spanning_children_are_laid_out_once_each() {
 }
 
 #[test]
+fn nested_flex_boxes_stay_quick_past_the_cache_limit() {
+    let nest: String = (0..30)
+        .map(|i| if i % 3 == 0 { "<div class=r>" } else { "<div>" })
+        .collect::<String>()
+        + "x"
+        + &"</div>".repeat(30);
+    let css =
+        "<style>div { display: flex; flex-direction: column } .r { flex-direction: row }</style>";
+    // Far more containers than the cache holds: without it, exponential.
+    let found = pieces(&format!("{css}{}", nest.repeat(64)), 800);
+    assert_eq!(found.len(), 64);
+    let step = found[1].1 - found[0].1;
+    assert!(
+        found
+            .windows(2)
+            .all(|w| w[1].1 - w[0].1 == step && w[1].0 == w[0].0)
+    );
+}
+
+#[test]
 fn a_positioned_child_of_a_spanning_box_is_placed_once() {
     let html = "<style>.c { column-count: 2 } .s { column-span: all; position: relative } \
                 .a { position: absolute; top: 0; left: 5px }</style><div class=\"c\"><p>one</p>\

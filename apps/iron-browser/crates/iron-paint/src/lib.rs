@@ -187,6 +187,20 @@ impl DisplayItem {
     }
 }
 
+/// Lays `color` at alpha `a` (0 to 255) over an RGB pixel.
+#[inline]
+fn blend_over(pixel: &mut [u8], color: Color, a: u32) {
+    match a {
+        0 => {}
+        255 => pixel.copy_from_slice(&[color.r, color.g, color.b]),
+        _ => {
+            for (below, v) in pixel.iter_mut().zip([color.r, color.g, color.b]) {
+                *below = ((u32::from(v) * a + u32::from(*below) * (255 - a)) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// `rect` touches a corner that `round` cuts away.
 fn reaches_corners((outer, radius): Round, rect: Rect) -> bool {
     let r = radius.into_iter().max().unwrap_or(0);
@@ -572,7 +586,7 @@ impl Canvas {
             return;
         }
         if self.round.is_some_and(|round| reaches_corners(round, rect)) {
-            self.fill_shape(rect, [0; 4], 0, color, |_, _| color);
+            self.fill_shape(rect, [0; 4], 0, color, None, |_, _| color);
             return;
         }
         let a = u32::from(color.a);
@@ -726,16 +740,18 @@ impl Canvas {
         border: i32,
         border_color: Color,
     ) {
-        self.fill_shape(rect, [radius; 4], border, border_color, |_, _| fill);
+        self.fill_shape(rect, [radius; 4], border, border_color, None, |_, _| fill);
     }
 
     /// [`Canvas::fill_round_rect`] with the inside color chosen per pixel.
+    /// The pixels in `skip` are not visited.
     fn fill_shape(
         &mut self,
         rect: Rect,
         radius: [i32; 4],
         border: i32,
         border_color: Color,
+        skip: Option<Rect>,
         fill_at: impl Fn(f32, f32) -> Color,
     ) {
         let (cw, ch) = (self.width as i32, self.height as i32);
@@ -761,39 +777,67 @@ impl Canvas {
                 iron_font::math::sqrt(qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0));
             outside + qx.max(qy).min(0.0) - r
         };
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        // At least this far from the sides (and `border` from the top and
+        // bottom) a pixel is wholly inside: no distance to work out.
+        let reach = |radii: [i32; 4]| radii.into_iter().fold(0, i32::max);
+        let edge = border.max(0);
+        let margin = reach(radius).min(half).max(edge);
         for y in y0..y1 {
             let py = y as f32 + 0.5;
-            for x in x0..x1 {
-                let px = x as f32 + 0.5;
-                // The radius of the corner in this quadrant.
-                let r = corners[match (px < cx, py < cy) {
-                    (true, true) => 0,
-                    (false, true) => 1,
-                    (false, false) => 2,
-                    (true, false) => 3,
-                }];
-                let outer = (0.5 - distance(px, py, hw, hh, r)).clamp(0.0, 1.0);
-                let cut = round.map_or(1.0, |(r, radius)| coverage(r, radius, x, y));
-                if outer * cut <= 0.0 {
-                    continue;
+            let mut whole = (0, 0);
+            if y >= rect.y + edge && y < rect.y + rect.h - edge {
+                whole = (rect.x + margin, rect.x + rect.w - margin);
+                if let Some((r, radii)) = round {
+                    let reach = reach(radii);
+                    if y < r.y + reach || y >= r.y + r.h - reach {
+                        whole = (whole.0.max(r.x + reach), whole.1.min(r.x + r.w - reach));
+                    }
                 }
-                let inner = if b > 0.0 {
-                    (0.5 - distance(px, py, hw - b, hh - b, (r - b).max(0.0))).clamp(0.0, 1.0)
-                } else {
-                    outer
-                };
-                let i = (y as usize * self.width + x as usize) * 3;
-                let fill = fill_at(px, py);
-                for (layer, coverage) in [(border_color, outer - inner), (fill, inner)] {
-                    let a = (coverage * cut * f32::from(layer.a) + 0.5) as u32;
-                    if a == 0 {
+            }
+            let spans = match skip.filter(|s| s.w > 0 && y >= s.y && y < s.y + s.h) {
+                Some(s) => [(x0, x1.min(s.x)), (x0.max(s.x + s.w), x1)],
+                None => [(x0, x1), (x1, x1)],
+            };
+            for (from, to) in spans.into_iter().filter(|(from, to)| from < to) {
+                let first = whole.0.clamp(from, to);
+                let last = whole.1.clamp(first, to);
+                for x in (from..first).chain(last..to) {
+                    let px = x as f32 + 0.5;
+                    // The radius of the corner in this quadrant.
+                    let r = corners[match (px < cx, py < cy) {
+                        (true, true) => 0,
+                        (false, true) => 1,
+                        (false, false) => 2,
+                        (true, false) => 3,
+                    }];
+                    let outer = (0.5 - distance(px, py, hw, hh, r)).clamp(0.0, 1.0);
+                    let cut = round.map_or(1.0, |(r, radius)| coverage(r, radius, x, y));
+                    if outer * cut <= 0.0 {
                         continue;
                     }
-                    let layer = if self.silhouette { Color::WHITE } else { layer };
-                    for (k, v) in [layer.r, layer.g, layer.b].into_iter().enumerate() {
-                        let below = u32::from(self.pixels[i + k]);
-                        self.pixels[i + k] = ((u32::from(v) * a + below * (255 - a)) / 255) as u8;
+                    let inner = if b > 0.0 {
+                        (0.5 - distance(px, py, hw - b, hh - b, (r - b).max(0.0))).clamp(0.0, 1.0)
+                    } else {
+                        outer
+                    };
+                    let i = (y as usize * self.width + x as usize) * 3;
+                    let fill = fill_at(px, py);
+                    for (layer, coverage) in [(border_color, outer - inner), (fill, inner)] {
+                        let a = (coverage * cut * f32::from(layer.a) + 0.5) as u32;
+                        let layer = if self.silhouette { Color::WHITE } else { layer };
+                        blend_over(&mut self.pixels[i..i + 3], layer, a);
                     }
+                }
+                let row = y as usize * self.width;
+                let pixels =
+                    &mut self.pixels[(row + first as usize) * 3..(row + last as usize) * 3];
+                for (x, pixel) in (first..last).zip(pixels.as_chunks_mut::<3>().0) {
+                    let fill = fill_at(x as f32 + 0.5, py);
+                    let layer = if self.silhouette { Color::WHITE } else { fill };
+                    blend_over(pixel, layer, u32::from(fill.a));
                 }
             }
         }
@@ -851,8 +895,17 @@ impl Canvas {
         if color.a == 0 || rect.w <= 0 || rect.h <= 0 {
             return;
         }
+        // The band between the caster's corners shows none of its shadow.
+        let under = hole.map(|(r, radii)| {
+            let reach = radii.into_iter().fold(0, i32::max);
+            Rect {
+                y: r.y + reach,
+                h: r.h - 2 * reach,
+                ..r
+            }
+        });
         if blur <= 0 {
-            self.fill_shape(rect, [radius.max(0); 4], 0, color, |x, y| {
+            self.fill_shape(rect, [radius.max(0); 4], 0, color, under, |x, y| {
                 outside(color, x, y)
             });
             return;
@@ -870,7 +923,9 @@ impl Canvas {
                 .min(255) as u8;
             let layer_color = Color { a: alpha, ..color };
             let corners = [radius.max(0) + grow; 4];
-            self.fill_shape(layer, corners, 0, color, |x, y| outside(layer_color, x, y));
+            self.fill_shape(layer, corners, 0, color, under, |x, y| {
+                outside(layer_color, x, y)
+            });
         }
     }
 
@@ -1109,10 +1164,14 @@ impl Canvas {
                     border_color,
                     gradient,
                 } => match gradient {
-                    Some(g) => self.fill_shape(*rect, *radius, *border, *border_color, |x, y| {
-                        gradient_at(g, *rect, x, y)
-                    }),
-                    None => self.fill_shape(*rect, *radius, *border, *border_color, |_, _| *fill),
+                    Some(g) => {
+                        self.fill_shape(*rect, *radius, *border, *border_color, None, |x, y| {
+                            gradient_at(g, *rect, x, y)
+                        })
+                    }
+                    None => {
+                        self.fill_shape(*rect, *radius, *border, *border_color, None, |_, _| *fill)
+                    }
                 },
                 DisplayItem::Logo { x, y, color } => self.draw_logo(*x, *y, *color),
                 DisplayItem::Image {

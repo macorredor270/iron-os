@@ -273,13 +273,16 @@ impl Desktop {
             let minimized =
                 task.is_some_and(|id| self.windows.iter().any(|w| w.id == id && w.minimized));
             let fg = if minimized { theme.muted } else { theme.text };
-            // A thin bar leaves its indicators clear of the text.
-            let inset = if r.h < 40 { 1 } else { 4 };
+            let thin = r.h < 40;
+            let inset = if thin { 1 } else { 4 };
             let pill = Rect {
                 y: r.y + inset,
                 h: r.h - 2 * inset,
                 ..r
             };
+            // A thin bar has no room under the text: its indicators go
+            // below the item, against the bar's edge.
+            let under = if thin { r.y + r.h } else { pill.y + pill.h - 3 };
             let state = match (active, self.hover == Some(r)) {
                 (true, _) => State::Selected,
                 (false, true) => State::Hover,
@@ -292,7 +295,7 @@ impl Desktop {
             {
                 let dot = Rect {
                     x: pill.x + (pill.w - GAP_S) / 2,
-                    y: pill.y + pill.h - 3,
+                    y: under,
                     w: GAP_S,
                     h: 3,
                 };
@@ -303,7 +306,7 @@ impl Desktop {
                 let w = if active { GAP_L } else { GAP_S };
                 let mark = Rect {
                     x: pill.x + (pill.w - w) / 2,
-                    y: pill.y + pill.h - 3,
+                    y: under,
                     w,
                     h: 3,
                 };
