@@ -81,16 +81,16 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.iron-image]
-opt-level = 3
+opt-level = 2
 
 [profile.release.package.iron-html]
-opt-level = 3
+opt-level = 2
 
 [profile.release.package.iron-dom]
-opt-level = 3
+opt-level = 2
 
 [profile.release.package.iron-desktop]
-opt-level = 3
+opt-level = 2
 
 [profile.release.package.iron-browser-core]
 opt-level = 3
