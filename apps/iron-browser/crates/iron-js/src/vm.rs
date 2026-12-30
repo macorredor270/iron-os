@@ -4143,6 +4143,13 @@ impl Engine {
         res
     }
 
+    /// Whether `id` is `Function.prototype.apply`; `None` if it is not `call`
+    /// either.
+    #[cfg(jit)]
+    pub(crate) fn jit_forwards(&self, id: ObjId) -> Option<bool> {
+        (id == self.call_id || id == self.apply_id).then_some(id == self.apply_id)
+    }
+
     #[cfg(jit)]
     pub(crate) fn jit_plain_native(&self, id: ObjId) -> Option<NativeFn> {
         let Some(Object::Native {

@@ -652,7 +652,11 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
         is_target,
         is_loop_header,
         max_stack,
-        state_at: if states.len() > 1 { state_at } else { Vec::new() },
+        state_at: if states.len() > 1 {
+            state_at
+        } else {
+            Vec::new()
+        },
         states,
     })
 }
@@ -1518,7 +1522,8 @@ impl<'a> Compiler<'a> {
                     op,
                     Op::Neg | Op::Pos | Op::BitNot | Op::Inc | Op::Dec | Op::ToNumeric
                 );
-            if !narrow && operator {
+            let equality = matches!(op, Op::Eq | Op::Ne | Op::StrictEq | Op::StrictNe);
+            if !narrow && operator && !equality {
                 self.emit_wide(op, ip, d);
                 ip += 1;
                 continue;
@@ -2589,6 +2594,40 @@ impl<'a> Compiler<'a> {
                     );
                     self.asm.jmp(self.epilogue);
                     ip += 1;
+                }
+                // `typeof x === 'text'` makes no text.
+                Op::Typeof
+                    if can_fuse2
+                        && let Op::Const(name) = self.chunk.code[ip + 1]
+                        && matches!(
+                            self.chunk.constants.get(name as usize),
+                            Some(Constant::Str(_))
+                        )
+                        && let Op::Eq | Op::Ne | Op::StrictEq | Op::StrictNe =
+                            self.chunk.code[ip + 2] =>
+                {
+                    let same = matches!(self.chunk.code[ip + 2], Op::Eq | Op::StrictEq);
+                    self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.asm
+                        .mov_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 1));
+                    self.asm
+                        .movzx8_r_mem(Reg::Rdx, Reg::Rbp, self.slot_tag(d - 1));
+                    self.asm.mov32_r_imm(Reg::Rcx, name);
+                    self.call_helper(offset_of!(JitHelpers, typeof_is) as i32);
+                    if same {
+                        self.asm.sub_r_imm32(Reg::Rax, 1);
+                    } else {
+                        // 1 and 2 to 1 and 0.
+                        self.asm.mov32_r_imm(Reg::Rcx, 3);
+                        self.asm.xor_rr(Reg::Rax, Reg::Rcx);
+                        self.asm.sub_r_imm32(Reg::Rax, 1);
+                    }
+                    self.asm
+                        .mov_mem_r(Reg::Rbp, self.slot_bits(d - 1), Reg::Rax);
+                    self.asm
+                        .mov8_mem_imm(Reg::Rbp, self.slot_tag(d - 1), TAG_BOOL);
+                    self.slot_tag_known[d - 1] = TAG_BOOL;
+                    ip += 3;
                 }
                 // A variable without a value never gets on this stack.
                 Op::TdzCheck(_) => ip += 1,
