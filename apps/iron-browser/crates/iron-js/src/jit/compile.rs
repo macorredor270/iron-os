@@ -39,6 +39,8 @@ pub struct CompiledChunk {
     /// Global constant indices promoted to shadow registers `n_locals + i`
     /// (only populated for call-free chunks so globals cannot be aliased).
     pub promoted_globals: Vec<(u32, bool)>,
+    /// Some of its variables are in an environment that a call has to make.
+    pub needs_env: bool,
 }
 
 impl CompiledChunk {
@@ -63,8 +65,85 @@ fn jump_target(next_ip: usize, offset: i32) -> Option<usize> {
     next_ip.checked_add_signed(offset as isize)
 }
 
+/// The operators to compile for any type after a value that is not a number made
+/// the instruction at `ip` give up.
+pub fn operators_at(chunk: &Chunk, ip: usize) -> Vec<u32> {
+    let Some(op) = chunk.code.get(ip) else {
+        return Vec::new();
+    };
+    let at = ip as u32;
+    match op {
+        Op::RegConst(..) => vec![at, at + 2],
+        Op::RegOperand(_) | Op::ConstOperand(_) => vec![at, at + 1],
+        // What a global kept in a register is fused with.
+        Op::GetGlobal(_)
+            if matches!(
+                chunk.code.get(ip + 1),
+                Some(Op::ConstOperand(_) | Op::ToNumeric)
+            ) =>
+        {
+            vec![at + 1, at + 2]
+        }
+        Op::Bump(..) | Op::Neg | Op::Pos | Op::BitNot | Op::Inc | Op::Dec | Op::ToNumeric => {
+            vec![at]
+        }
+        op if is_jit_binary(*op) => vec![at],
+        _ => Vec::new(),
+    }
+}
+
+/// How many values an instruction without code of its own takes from the stack
+/// and leaves on it, if the interpreter can run it by itself.
+fn effect(op: Op) -> Option<(usize, usize)> {
+    Some(match op {
+        Op::SuperCtor => (0, 1),
+        Op::Typeof
+        | Op::ToText
+        | Op::IterNew
+        | Op::ForInKeys
+        | Op::InitFields
+        | Op::DestructureOpen => (1, 1),
+        Op::MakeRegExp
+        | Op::ObjectAssign
+        | Op::ArrayPushSpread
+        | Op::CallSpread
+        | Op::NewSpread
+        | Op::SuperGet
+        | Op::SuperCall => (2, 1),
+        Op::DefineMethod(_)
+        | Op::DefineGetter(_)
+        | Op::DefineSetter(_)
+        | Op::CallMethodSpread
+        | Op::SuperSet(_) => (3, 1),
+        Op::New(argc) => (usize::from(argc) + 1, 1),
+        _ => return None,
+    })
+}
+
+/// Whether the instruction works on the environment of the running function.
+fn uses_env(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::GetLocal(_)
+            | Op::SetLocal(_)
+            | Op::MakeClosure(_)
+            | Op::LoopEnter(_)
+            | Op::LoopNext(_)
+            | Op::LoopExit
+            | Op::IterNext(..)
+            | Op::ForInNext(..)
+            | Op::IterClose(..)
+            | Op::ToKeyFor(_)
+            | Op::SuperCtor
+            | Op::SuperGet
+            | Op::SuperSet(_)
+            | Op::SuperCall
+            | Op::InitFields
+    )
+}
+
 /// Computes static stack depth at every reachable bytecode `ip`.
-fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
+fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
     let n = chunk.code.len();
     if n == 0 || n > MAX_JIT_OPS || chunk.n_locals as usize > MAX_JIT_LOCALS {
         return None;
@@ -153,6 +232,8 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                     }
                     _ => {}
                 }
+                // An operator that takes any type is compiled by itself.
+                let narrow = !wide.contains(&(ip as u32));
                 let can_fuse1 = ip + 1 < n && !is_target[ip + 1];
                 let can_fuse2 = can_fuse1 && ip + 2 < n && !is_target[ip + 2];
 
@@ -211,8 +292,9 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                     Op::DeclareGlobal(_, _)
                     | Op::GlobalTdz(_)
                     | Op::TdzCheck(_)
-                    | Op::PopHandler
-                    | Op::PopHandlers(_)
+                    | Op::LoopEnter(_)
+                    | Op::LoopNext(_)
+                    | Op::LoopExit
                     | Op::IterClose(_, _) => {
                         ip += 1;
                     }
@@ -223,10 +305,7 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         d -= 1;
                         ip += 1;
                     }
-                    Op::ObjectSet
-                    | Op::DefineMethod(_)
-                    | Op::DefineGetter(_)
-                    | Op::DefineSetter(_) => {
+                    Op::ObjectSet => {
                         if d < 3 {
                             return None;
                         }
@@ -245,7 +324,7 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                     }
                     Op::Bump(_, _, skip) => {
                         let next_ip = ip + 1 + skip as usize;
-                        if next_ip > n || (ip + 1..next_ip).any(|k| is_target[k]) {
+                        if !narrow || next_ip > n || (ip + 1..next_ip).any(|k| is_target[k]) {
                             d += 1;
                             ip += 1;
                         } else {
@@ -261,7 +340,8 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         ip += 1;
                     }
                     Op::RegConst(_, idx)
-                        if can_fuse2
+                        if narrow
+                            && can_fuse2
                             && matches!(
                                 chunk.constants.get(idx as usize),
                                 Some(Constant::Number(_))
@@ -275,7 +355,9 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         d += 1;
                         ip += 1;
                     }
-                    Op::RegOperand(_) if can_fuse1 && is_jit_binary(chunk.code[ip + 1]) => {
+                    Op::RegOperand(_)
+                        if narrow && can_fuse1 && is_jit_binary(chunk.code[ip + 1]) =>
+                    {
                         if d == 0 {
                             return None;
                         }
@@ -286,7 +368,8 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         ip += 1;
                     }
                     Op::ConstOperand(idx)
-                        if can_fuse1
+                        if narrow
+                            && can_fuse1
                             && matches!(
                                 chunk.constants.get(idx as usize),
                                 Some(Constant::Number(_))
@@ -333,7 +416,7 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         d += 1;
                         ip += 1;
                     }
-                    Op::ArrayPush | Op::ObjectProto | Op::ObjectAssign | Op::ArrayPushSpread => {
+                    Op::ArrayPush | Op::ObjectProto => {
                         if d < 2 {
                             return None;
                         }
@@ -346,7 +429,7 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         }
                         ip += 1;
                     }
-                    Op::Call(argc) | Op::New(argc) => {
+                    Op::Call(argc) => {
                         let need = argc as usize + 1;
                         if d < need {
                             return None;
@@ -398,12 +481,9 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                     | Op::Inc
                     | Op::Dec
                     | Op::ToNumeric
-                    | Op::ToText
-                    | Op::Typeof
                     | Op::Void
                     | Op::ToKey
                     | Op::ToKeyFor(_)
-                    | Op::DestructureOpen
                     | Op::IterStep(_)
                     | Op::IterRest(_) => {
                         if d == 0 {
@@ -429,7 +509,22 @@ fn analyze_cfg(chunk: &Chunk) -> Option<Cfg> {
                         }
                         break;
                     }
-                    _ => break,
+                    Op::Uninit => {
+                        d += 1;
+                        ip += 1;
+                    }
+                    Op::IterNext(_, off) | Op::ForInNext(_, off) => {
+                        worklist.push((jump_target(ip + 1, off)?, d));
+                        d += 1;
+                        ip += 1;
+                    }
+                    _ => {
+                        let Some((takes, leaves)) = effect(op) else {
+                            break;
+                        };
+                        d = d.checked_sub(takes)? + leaves;
+                        ip += 1;
+                    }
                 }
             }
         }
@@ -485,8 +580,9 @@ fn is_jit_binary(op: Op) -> bool {
 }
 
 /// Compiles `chunk` to native x86-64 machine code wrapped in a W^X [`CodeBuf`].
-pub fn compile_chunk(chunk: &Chunk) -> Option<CompiledChunk> {
-    let cfg = analyze_cfg(chunk)?;
+/// Operators in `wide` take any type instead of only numbers.
+pub fn compile_chunk(chunk: &Chunk, wide: &[u32]) -> Option<CompiledChunk> {
+    let cfg = analyze_cfg(chunk, wide)?;
     let consts: Vec<f64> = chunk
         .constants
         .iter()
@@ -501,23 +597,24 @@ pub fn compile_chunk(chunk: &Chunk) -> Option<CompiledChunk> {
     // runs before OSR entry and does not prevent promoting loop globals!
     let first_loop = cfg.is_loop_header.iter().position(|&b| b);
     let scan_from = first_loop.unwrap_or(0);
-    let has_calls = chunk.code[scan_from..].iter().enumerate().any(|(off, op)| {
-        cfg.depths[scan_from + off].is_some()
-            && matches!(
-                op,
-                Op::Call(_)
-                    | Op::CallMethod(_)
-                    | Op::CallSpread
-                    | Op::CallMethodSpread
-                    | Op::New(_)
-                    | Op::NewSpread
-                    | Op::SuperCall
-                    | Op::Yield
-                    | Op::YieldStar
-                    | Op::AsyncYieldStar
-                    | Op::Await
-            )
-    });
+    let has_calls = !wide.is_empty()
+        || chunk.code[scan_from..].iter().enumerate().any(|(off, op)| {
+            cfg.depths[scan_from + off].is_some()
+                && matches!(
+                    op,
+                    Op::Call(_)
+                        | Op::CallMethod(_)
+                        | Op::CallSpread
+                        | Op::CallMethodSpread
+                        | Op::New(_)
+                        | Op::NewSpread
+                        | Op::SuperCall
+                        | Op::Yield
+                        | Op::YieldStar
+                        | Op::AsyncYieldStar
+                        | Op::Await
+                )
+        });
     let mut promoted_globals: Vec<(u32, bool)> = Vec::new();
     if !has_calls && first_loop.is_some() {
         for (ip, op) in chunk.code.iter().enumerate().skip(scan_from) {
@@ -541,7 +638,7 @@ pub fn compile_chunk(chunk: &Chunk) -> Option<CompiledChunk> {
         }
     }
 
-    let mut c = Compiler::new(chunk, &cfg, &promoted_globals);
+    let mut c = Compiler::new(chunk, &cfg, &promoted_globals, wide);
     c.emit_all()?;
     let entry_offset = c.entry_offset;
     let osr_entries = c.osr_entries;
@@ -553,6 +650,7 @@ pub fn compile_chunk(chunk: &Chunk) -> Option<CompiledChunk> {
         entry_offset,
         osr_entries,
         promoted_globals,
+        needs_env: chunk.code.iter().any(uses_env),
     })
 }
 
@@ -561,6 +659,17 @@ struct DeoptStub {
     ip: usize,
     depth: usize,
     status: u32,
+}
+
+/// The interpreter's way for an instruction whose own code could not do it.
+struct SlowStub {
+    label: Label,
+    ip: usize,
+    depth: usize,
+    takes: usize,
+    next_ip: usize,
+    /// Where the result is in its slot, whatever its type.
+    resume: Label,
 }
 
 struct Compiler<'a> {
@@ -588,10 +697,17 @@ struct Compiler<'a> {
     /// Write-through SSE2 cache for hot numeric locals/promoted globals (`Xmm8..Xmm15`).
     reg_xmm_slot: [Option<u16>; 8],
     promoted_globals: &'a [(u32, bool)],
+    wide: &'a [u32],
+    slow: Vec<SlowStub>,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(chunk: &'a Chunk, cfg: &'a Cfg, promoted_globals: &'a [(u32, bool)]) -> Compiler<'a> {
+    fn new(
+        chunk: &'a Chunk,
+        cfg: &'a Cfg,
+        promoted_globals: &'a [(u32, bool)],
+        wide: &'a [u32],
+    ) -> Compiler<'a> {
         let mut asm = Asm::new();
         let op_labels = (0..chunk.code.len()).map(|_| asm.label()).collect();
         let epilogue = asm.label();
@@ -616,7 +732,106 @@ impl<'a> Compiler<'a> {
             slot_xmm_valid: [false; 4],
             reg_xmm_slot: [None; 8],
             promoted_globals,
+            wide,
+            slow: Vec::new(),
         }
+    }
+
+    /// Has the interpreter run the instruction at `ip`, which takes the top
+    /// `takes` values of the `depth` on the stack: its result is left in their
+    /// place. `over` is where an iteration goes when it ends.
+    fn emit_interpret(
+        &mut self,
+        (ip, next_ip): (usize, usize),
+        depth: usize,
+        takes: usize,
+        over: Option<Label>,
+    ) {
+        let base = depth - takes;
+        let before = self.deopt_label(ip, depth, STATUS_DEOPT);
+        let after = self.deopt_label(next_ip, base, STATUS_DEOPT);
+        self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
+        self.asm.mov32_r_imm(Reg::Rsi, ip as u32);
+        self.asm.mov32_r_imm(Reg::Rdx, (takes | depth << 8) as u32);
+        self.asm.lea_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(base));
+        self.asm.lea_r_mem(Reg::R8, Reg::Rbp, self.scratch_out());
+        self.call_helper(offset_of!(JitHelpers, interpret) as i32);
+        self.asm.test32_rr(Reg::Rax, Reg::Rax);
+        self.asm.jcc(Cond::E, before);
+        self.asm.cmp32_r_imm(Reg::Rax, 0xff);
+        self.asm.jcc(Cond::E, after);
+        if let Some(over) = over {
+            self.asm.cmp32_r_imm(Reg::Rax, 0xfe);
+            self.asm.jcc(Cond::E, over);
+        }
+        self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.scratch_out());
+        self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(base), Reg::Rcx);
+        self.asm.mov8_mem_r(Reg::Rbp, self.slot_tag(base), Reg::Rax);
+    }
+
+    /// Where to jump when the code of the instruction at `ip` cannot do it, and
+    /// the place just after that code, to be bound there: from it on nothing is
+    /// known of the result.
+    fn slow_label(&mut self, ip: usize, next_ip: usize, depth: usize, takes: usize) -> [Label; 2] {
+        let (label, resume) = (self.asm.label(), self.asm.label());
+        self.slow.push(SlowStub {
+            label,
+            ip,
+            depth,
+            takes,
+            next_ip,
+            resume,
+        });
+        [label, resume]
+    }
+
+    /// The operator at `ip` for values of any type: numbers here, the rest as
+    /// the interpreter does.
+    fn emit_wide(&mut self, op: Op, ip: usize, d: usize) {
+        let takes = if is_jit_binary(op) { 2 } else { 1 };
+        self.invalidate_all_xmm();
+        let base = d - takes;
+        let [slow, resume] = self.slow_label(ip, ip + 1, d, takes);
+        for slot in base..d {
+            self.asm
+                .cmp8_mem_imm(Reg::Rbp, self.slot_tag(slot), TAG_NUM);
+            self.asm.jcc(Cond::Ne, slow);
+        }
+        self.asm
+            .movsd_x_mem(Xmm::Xmm0, Reg::Rbp, self.slot_bits(base));
+        match op {
+            Op::Pos | Op::ToNumeric => {}
+            Op::Inc | Op::Dec => {
+                let delta = if op == Op::Inc { 1.0f64 } else { -1.0f64 }.to_bits();
+                self.asm.mov_r_imm64(Reg::Rax, delta);
+                self.asm.movq_x_r(Xmm::Xmm1, Reg::Rax);
+                self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
+                self.store_num_slot(base, Xmm::Xmm0);
+            }
+            Op::Neg => {
+                self.asm.movq_r_x(Reg::Rax, Xmm::Xmm0);
+                self.asm.mov_r_imm64(Reg::Rcx, 1u64 << 63);
+                self.asm.xor_rr(Reg::Rax, Reg::Rcx);
+                self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(base), Reg::Rax);
+            }
+            Op::BitNot => {
+                self.emit_to_int32(Reg::Rax, Xmm::Xmm0);
+                self.asm.not32_r(Reg::Rax);
+                self.asm.cvtsi2sd32(Xmm::Xmm0, Reg::Rax);
+                self.store_num_slot(base, Xmm::Xmm0);
+            }
+            _ => {
+                self.asm
+                    .movsd_x_mem(Xmm::Xmm1, Reg::Rbp, self.slot_bits(base + 1));
+                self.emit_binary_nums(op, base);
+            }
+        }
+        self.asm.bind(resume);
+        self.slot_tag_known[base..d].fill(0);
+        if is_cmp_op(op) {
+            self.slot_tag_known[base] = TAG_BOOL;
+        }
+        self.invalidate_all_xmm();
     }
 
     #[inline(always)]
@@ -1117,11 +1332,22 @@ impl<'a> Compiler<'a> {
             .jcc(Cond::E, if jump_if_false { target } else { done });
 
         self.asm.bind(check_obj);
+        let held = self.asm.label();
         self.asm.cmp32_r_imm(Reg::Rax, TAG_OBJ as i32);
-        self.asm.jcc(Cond::Ne, fail);
-        if !jump_if_false {
-            self.asm.jmp(target);
-        }
+        self.asm.jcc(Cond::Ne, held);
+        self.asm.jmp(if jump_if_false { done } else { target });
+
+        // A text, or something rarer.
+        self.asm.bind(held);
+        self.asm.test32_rr(Reg::Rax, Reg::Rax);
+        self.asm.jcc(Cond::E, fail);
+        self.asm.mov_rr(Reg::Rdx, Reg::Rax);
+        self.asm.mov_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(slot));
+        self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
+        self.call_helper(offset_of!(JitHelpers, truthy) as i32);
+        self.asm.cmp32_r_imm(Reg::Rax, 1);
+        self.asm
+            .jcc(if jump_if_false { Cond::E } else { Cond::Ne }, target);
 
         self.asm.bind(done);
     }
@@ -1180,6 +1406,17 @@ impl<'a> Compiler<'a> {
             let op = self.chunk.code[ip];
             let can_fuse1 = ip + 1 < n && !self.cfg.is_target[ip + 1];
             let can_fuse2 = can_fuse1 && ip + 2 < n && !self.cfg.is_target[ip + 2];
+            let narrow = !self.wide.contains(&(ip as u32));
+            let operator = is_jit_binary(op)
+                || matches!(
+                    op,
+                    Op::Neg | Op::Pos | Op::BitNot | Op::Inc | Op::Dec | Op::ToNumeric
+                );
+            if !narrow && operator {
+                self.emit_wide(op, ip, d);
+                ip += 1;
+                continue;
+            }
 
             match op {
                 Op::Const(idx) => {
@@ -1301,7 +1538,7 @@ impl<'a> Compiler<'a> {
                 }
                 Op::Bump(slot, step, skip) => {
                     let next_ip = ip + 1 + skip as usize;
-                    if next_ip <= n && !(ip + 1..next_ip).any(|k| self.cfg.is_target[k]) {
+                    if narrow && next_ip <= n && !(ip + 1..next_ip).any(|k| self.cfg.is_target[k]) {
                         let fail = self.deopt_label(ip, d, STATUS_DEOPT);
                         self.load_reg_num(Xmm::Xmm0, slot, fail);
                         let delta = f64::from(step).to_bits();
@@ -1317,7 +1554,8 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Op::RegConst(slot, idx)
-                    if can_fuse2
+                    if narrow
+                        && can_fuse2
                         && matches!(
                             self.chunk.constants.get(idx as usize),
                             Some(Constant::Number(_))
@@ -1375,7 +1613,9 @@ impl<'a> Compiler<'a> {
                     self.emit_get_reg(slot, d, fail);
                     ip += 1;
                 }
-                Op::RegOperand(slot) if can_fuse1 && is_jit_binary(self.chunk.code[ip + 1]) => {
+                Op::RegOperand(slot)
+                    if narrow && can_fuse1 && is_jit_binary(self.chunk.code[ip + 1]) =>
+                {
                     let bin = self.chunk.code[ip + 1];
                     let fail = self.deopt_label(ip, d, STATUS_DEOPT);
                     self.load_num_slot(Xmm::Xmm0, d - 1, fail);
@@ -1423,7 +1663,8 @@ impl<'a> Compiler<'a> {
                     ip += 1;
                 }
                 Op::ConstOperand(idx)
-                    if can_fuse1
+                    if narrow
+                        && can_fuse1
                         && matches!(
                             self.chunk.constants.get(idx as usize),
                             Some(Constant::Number(_))
@@ -1602,8 +1843,10 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 Op::StrictEq | Op::StrictNe | Op::Eq | Op::Ne => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
-                    self.emit_equality(op, d - 2, d - 1, fail);
+                    let [slow, resume] = self.slow_label(ip, ip + 1, d, 2);
+                    self.emit_equality(op, d - 2, d - 1, slow);
+                    self.asm.bind(resume);
+                    self.invalidate_all_xmm();
                     self.slot_tag_known[d - 2] = TAG_BOOL;
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
@@ -1721,7 +1964,7 @@ impl<'a> Compiler<'a> {
                     ip += 1;
                 }
                 Op::GetField(idx) if can_fuse1 => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 2, d, 1);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .mov_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 1));
@@ -1737,11 +1980,12 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 1), Reg::Rcx);
                     self.asm
                         .mov8_mem_r(Reg::Rbp, self.slot_tag(d - 1), Reg::Rax);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 1] = 0;
                     ip += 2;
                 }
                 Op::SetField(idx, strict) => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 2);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 2));
@@ -1758,12 +2002,13 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 2), Reg::Rcx);
                     self.asm
                         .mov8_mem_r(Reg::Rbp, self.slot_tag(d - 2), Reg::Rdx);
-                    self.slot_tag_known[d - 2] = self.slot_tag_known[d - 1];
+                    self.asm.bind(resume);
+                    self.slot_tag_known[d - 2] = lasting(self.slot_tag_known[d - 1]);
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
                 }
                 Op::GetProp => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 2);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 2));
@@ -1776,12 +2021,13 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 2), Reg::Rcx);
                     self.asm
                         .mov8_mem_r(Reg::Rbp, self.slot_tag(d - 2), Reg::Rax);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 2] = 0;
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
                 }
                 Op::SetProp | Op::SetPropStrict => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 3);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 3));
@@ -1798,7 +2044,8 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 3), Reg::Rcx);
                     self.asm
                         .mov8_mem_r(Reg::Rbp, self.slot_tag(d - 3), Reg::Rdx);
-                    self.slot_tag_known[d - 3] = self.slot_tag_known[d - 1];
+                    self.asm.bind(resume);
+                    self.slot_tag_known[d - 3] = lasting(self.slot_tag_known[d - 1]);
                     self.slot_tag_known[d - 2] = 0;
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
@@ -1894,7 +2141,7 @@ impl<'a> Compiler<'a> {
                         let fail = self.deopt_label(ip, d, STATUS_DEOPT);
                         self.emit_get_reg(slot, d, fail);
                     } else {
-                        let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                        let [fail, resume] = self.slow_label(ip, ip + 1, d, 0);
                         self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                         self.asm.mov32_r_imm(Reg::Rsi, idx);
                         self.asm.lea_r_mem(Reg::Rdx, Reg::Rbp, self.scratch_out());
@@ -1904,6 +2151,7 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.scratch_out());
                         self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(d), Reg::Rcx);
                         self.asm.mov8_mem_r(Reg::Rbp, self.slot_tag(d), Reg::Rax);
+                        self.asm.bind(resume);
                         self.slot_tag_known[d] = 0;
                     }
                     ip += 1;
@@ -1913,6 +2161,7 @@ impl<'a> Compiler<'a> {
                     if let Some(slot) = self.promoted_slot(idx) {
                         self.emit_get_reg(slot, d, fail);
                     } else {
+                        let [fail, resume] = self.slow_label(ip, ip + 1, d, 0);
                         self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                         self.asm.mov32_r_imm(Reg::Rsi, idx);
                         self.asm.lea_r_mem(Reg::Rdx, Reg::Rbp, self.scratch_out());
@@ -1922,6 +2171,7 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.scratch_out());
                         self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(d), Reg::Rcx);
                         self.asm.mov8_mem_r(Reg::Rbp, self.slot_tag(d), Reg::Rax);
+                        self.asm.bind(resume);
                         self.slot_tag_known[d] = 0;
                     }
                     ip += 1;
@@ -1976,7 +2226,7 @@ impl<'a> Compiler<'a> {
                             continue;
                         }
                     } else {
-                        let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                        let [fail, resume] = self.slow_label(ip, ip + 1, d, 1);
                         self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                         self.asm.mov32_r_imm(Reg::Rsi, idx);
                         self.asm
@@ -1984,6 +2234,8 @@ impl<'a> Compiler<'a> {
                         self.call_helper(offset_of!(JitHelpers, set_global) as i32);
                         self.asm.test32_rr(Reg::Rax, Reg::Rax);
                         self.asm.jcc(Cond::E, fail);
+                        self.asm.bind(resume);
+                        self.slot_tag_known[d - 1] = lasting(self.slot_tag_known[d - 1]);
                     }
                     ip += 1;
                 }
@@ -2016,13 +2268,14 @@ impl<'a> Compiler<'a> {
                     ip += 1;
                 }
                 Op::ArrayPush => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 2);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 2));
                     self.call_helper(offset_of!(JitHelpers, array_push) as i32);
                     self.asm.test32_rr(Reg::Rax, Reg::Rax);
                     self.asm.jcc(Cond::E, fail);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
                 }
@@ -2037,25 +2290,27 @@ impl<'a> Compiler<'a> {
                     ip += 1;
                 }
                 Op::ObjectSet => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 3);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 3));
                     self.call_helper(offset_of!(JitHelpers, object_set) as i32);
                     self.asm.test32_rr(Reg::Rax, Reg::Rax);
                     self.asm.jcc(Cond::E, fail);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 2] = 0;
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
                 }
                 Op::ObjectProto => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 2);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 2));
                     self.call_helper(offset_of!(JitHelpers, object_proto) as i32);
                     self.asm.test32_rr(Reg::Rax, Reg::Rax);
                     self.asm.jcc(Cond::E, fail);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
                 }
@@ -2070,7 +2325,7 @@ impl<'a> Compiler<'a> {
                     ip += 1;
                 }
                 Op::DestructureOpen => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 1);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 1));
@@ -2083,11 +2338,12 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 1), Reg::Rcx);
                     self.asm
                         .mov8_mem_r(Reg::Rbp, self.slot_tag(d - 1), Reg::Rax);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 1] = TAG_OBJ;
                     ip += 1;
                 }
                 Op::IterStep(at) => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 1);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 1));
@@ -2101,11 +2357,12 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 1), Reg::Rcx);
                     self.asm
                         .mov8_mem_r(Reg::Rbp, self.slot_tag(d - 1), Reg::Rax);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
                 }
                 Op::IterRest(at) => {
-                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail, resume] = self.slow_label(ip, ip + 1, d, 1);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 1));
@@ -2119,23 +2376,27 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 1), Reg::Rcx);
                     self.asm
                         .mov8_mem_r(Reg::Rbp, self.slot_tag(d - 1), Reg::Rax);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 1] = TAG_OBJ;
                     ip += 1;
                 }
                 Op::ToKey | Op::ToKeyFor(_) => {
-                    if self.slot_tag_known[d - 1] != TAG_NUM
-                        && self.slot_tag_known[d - 1] != TAG_STR_CONST
-                        && self.slot_tag_known[d - 1] != TAG_BOOL
-                    {
-                        let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    if !matches!(
+                        self.slot_tag_known[d - 1],
+                        TAG_NUM | TAG_STR_CONST | TAG_BOOL
+                    ) {
+                        let [slow, resume] = self.slow_label(ip, ip + 1, d, 1);
                         self.asm
                             .cmp8_mem_imm(Reg::Rbp, self.slot_tag(d - 1), TAG_OBJ);
-                        self.asm.jcc(Cond::E, fail);
+                        self.asm.jcc(Cond::E, slow);
+                        self.asm.bind(resume);
+                        self.slot_tag_known[d - 1] = 0;
+                        self.invalidate_all_xmm();
                     }
                     ip += 1;
                 }
                 Op::In | Op::Instanceof | Op::Delete(_) => {
-                    let fail_before = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail_before, resume] = self.slow_label(ip, ip + 1, d, 2);
                     let fail_after = self.deopt_label(ip + 1, d - 2, STATUS_DEOPT);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
@@ -2162,6 +2423,7 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 2), Reg::Rax);
                     self.asm
                         .mov8_mem_imm(Reg::Rbp, self.slot_tag(d - 2), TAG_BOOL);
+                    self.asm.bind(resume);
                     self.slot_tag_known[d - 2] = TAG_BOOL;
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
@@ -2184,7 +2446,7 @@ impl<'a> Compiler<'a> {
                     let is_method = matches!(op, Op::CallMethod(_));
                     let total = argc as usize + 1 + usize::from(is_method);
                     let base = d - total;
-                    let fail_before = self.deopt_label(ip, d, STATUS_DEOPT);
+                    let [fail_before, resume] = self.slow_label(ip, ip + 1, d, total);
                     let fail_after = self.deopt_label(ip + 1, base, STATUS_DEOPT);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm.mov32_r_imm(Reg::Rsi, u32::from(argc));
@@ -2199,6 +2461,7 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.scratch_out());
                     self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(base), Reg::Rcx);
                     self.asm.mov8_mem_r(Reg::Rbp, self.slot_tag(base), Reg::Rax);
+                    self.asm.bind(resume);
                     for s in base..d {
                         self.slot_tag_known[s] = 0;
                     }
@@ -2221,11 +2484,48 @@ impl<'a> Compiler<'a> {
                     self.asm.jmp(self.epilogue);
                     ip += 1;
                 }
+                // A variable without a value never gets on this stack.
+                Op::TdzCheck(_) => ip += 1,
+                Op::Uninit => {
+                    self.store_const_tag_slot(d, 0, TAG_OTHER);
+                    ip += 1;
+                }
+                Op::LoopEnter(_) | Op::LoopNext(_) | Op::LoopExit => {
+                    let fail = self.deopt_label(ip, d, STATUS_DEOPT);
+                    self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.asm.mov32_r_imm(Reg::Rsi, ip as u32);
+                    self.call_helper(offset_of!(JitHelpers, loop_env) as i32);
+                    self.asm.test32_rr(Reg::Rax, Reg::Rax);
+                    self.asm.jcc(Cond::E, fail);
+                    ip += 1;
+                }
+                Op::IterNext(_, off) | Op::ForInNext(_, off) => {
+                    let target_ip = jump_target(ip + 1, off)?;
+                    let over = self.op_labels[target_ip];
+                    self.emit_interpret((ip, ip + 1), d, 0, Some(over));
+                    self.slot_tag_known[d] = 0;
+                    ip += 1;
+                }
                 _ => {
-                    self.emit_deopt(ip, d);
+                    if let Some((takes, leaves)) = effect(op) {
+                        self.emit_interpret((ip, ip + 1), d, takes, None);
+                        for slot in d - takes..d - takes + leaves {
+                            self.slot_tag_known[slot] = 0;
+                        }
+                    } else {
+                        self.emit_deopt(ip, d);
+                    }
                     ip += 1;
                 }
             }
+        }
+
+        // ---- What the interpreter does for the code above
+        for stub in core::mem::take(&mut self.slow) {
+            self.asm.bind(stub.label);
+            let ips = (stub.ip, stub.next_ip);
+            self.emit_interpret(ips, stub.depth, stub.takes, None);
+            self.asm.jmp(stub.resume);
         }
 
         // ---- Deopt stubs
@@ -2354,10 +2654,11 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(Cond::E, fail);
         self.asm.test32_rr(Reg::Rcx, Reg::Rcx);
         self.asm.jcc(Cond::E, fail);
+        // Texts, constant or held.
         self.asm.cmp32_r_imm(Reg::Rax, TAG_STR_CONST as i32);
-        self.asm.jcc(Cond::E, fail);
+        self.asm.jcc(Cond::Ae, fail);
         self.asm.cmp32_r_imm(Reg::Rcx, TAG_STR_CONST as i32);
-        self.asm.jcc(Cond::E, fail);
+        self.asm.jcc(Cond::Ae, fail);
 
         self.asm.cmp_rr(Reg::Rax, Reg::Rcx);
         self.asm.jcc(Cond::Ne, diff_tags);
@@ -2413,6 +2714,12 @@ impl<'a> Compiler<'a> {
     }
 }
 
+/// What is known of a value after the interpreter may have handed it back: a
+/// constant text then is one like any other.
+fn lasting(tag: u8) -> u8 {
+    if tag == TAG_STR_CONST { 0 } else { tag }
+}
+
 fn is_cmp_op(op: Op) -> bool {
     matches!(
         op,
@@ -2463,7 +2770,7 @@ mod tests {
         ] {
             let program = parser::parse(src).unwrap();
             let chunk = compiler::Compiler::compile_program(&program, 0).unwrap();
-            let compiled = compile_chunk(&chunk).expect(name);
+            let compiled = compile_chunk(&chunk, &[]).expect(name);
             assert!(
                 !compiled.osr_entries.is_empty(),
                 "{name} should produce at least one OSR entry"

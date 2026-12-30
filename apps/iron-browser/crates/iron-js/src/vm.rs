@@ -274,50 +274,6 @@ impl Frame {
     }
 
     #[cfg(jit)]
-    pub(crate) fn encode_jit_value(value: &Value) -> (u64, u8) {
-        #[cfg(jit)]
-        {
-            match value {
-                Value::Number(n) => (n.to_bits(), crate::jit::TAG_NUM),
-                Value::Object(id) if *id != ALL => (*id as u64, crate::jit::TAG_OBJ),
-                Value::Bool(b) => (u64::from(*b), crate::jit::TAG_BOOL),
-                Value::Undefined => (0, crate::jit::TAG_UNDEF),
-                Value::Null => (0, crate::jit::TAG_NULL),
-                _ => (0, crate::jit::TAG_OTHER),
-            }
-        }
-        #[cfg(not(jit))]
-        {
-            let _ = value;
-            (0, 0)
-        }
-    }
-
-    #[cfg(jit)]
-    pub(crate) fn decode_jit_value(chunk: &Chunk, bits: u64, tag: u8) -> Value {
-        #[cfg(jit)]
-        {
-            match tag {
-                crate::jit::TAG_NUM => Value::Number(f64::from_bits(bits)),
-                crate::jit::TAG_OBJ => Value::Object(bits as u32),
-                crate::jit::TAG_BOOL => Value::Bool(bits != 0),
-                crate::jit::TAG_UNDEF => Value::Undefined,
-                crate::jit::TAG_NULL => Value::Null,
-                crate::jit::TAG_STR_CONST => match chunk.constants.get(bits as usize) {
-                    Some(Constant::Str(s)) => Value::Str(s.clone()),
-                    _ => Value::Undefined,
-                },
-                _ => Value::Undefined,
-            }
-        }
-        #[cfg(not(jit))]
-        {
-            let _ = (chunk, bits, tag);
-            Value::Undefined
-        }
-    }
-
-    #[cfg(jit)]
     pub(crate) fn jit_can_osr(&self) -> bool {
         self.stack.is_empty()
             && self.handlers.is_empty()
@@ -326,8 +282,13 @@ impl Frame {
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_this_encoded(&self) -> (u64, u8) {
-        Frame::encode_jit_value(&self.env.get(0))
+    pub(crate) fn jit_this_encoded(&self, held: &mut Vec<Value>) -> (u64, u8) {
+        crate::jit::encode(held, &self.env.get(0))
+    }
+
+    #[cfg(jit)]
+    pub(crate) fn jit_set_env(&mut self, env: Rc<ScopeEnv>) {
+        self.env = env;
     }
 
     #[cfg(jit)]
@@ -341,9 +302,9 @@ impl Frame {
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_receiver_encoded(&self, at: usize) -> (u64, u8) {
+    pub(crate) fn jit_receiver_encoded(&self, held: &mut Vec<Value>, at: usize) -> (u64, u8) {
         match self.stack.get(at.wrapping_sub(1)) {
-            Some(v) => Frame::encode_jit_value(v),
+            Some(v) => crate::jit::encode(held, v),
             None => (0, crate::jit::TAG_UNDEF),
         }
     }
@@ -354,21 +315,27 @@ impl Frame {
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_pack_regs(&self, regs: &mut [u64], tags: &mut [u8]) {
+    pub(crate) fn jit_pack_regs(&self, held: &mut Vec<Value>, regs: &mut [u64], tags: &mut [u8]) {
         for (i, val) in self.regs.iter().enumerate() {
-            let (bits, tag) = Frame::encode_jit_value(val);
+            let (bits, tag) = crate::jit::encode(held, val);
             regs[i] = bits;
             tags[i] = tag;
         }
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_unpack_regs(&mut self, regs: &[u64], tags: &[u8], dirty: &[u8]) {
+    pub(crate) fn jit_unpack_regs(
+        &mut self,
+        held: &[Value],
+        regs: &[u64],
+        tags: &[u8],
+        dirty: &[u8],
+    ) {
         for (i, &changed) in dirty.iter().enumerate() {
             if changed != 0
                 && let Some(slot) = self.regs.get_mut(i)
             {
-                *slot = Frame::decode_jit_value(&self.chunk, regs[i], tags[i]);
+                *slot = crate::jit::decode(held, &self.chunk, regs[i], tags[i]);
             }
         }
     }
@@ -376,14 +343,15 @@ impl Frame {
     #[cfg(jit)]
     pub(crate) fn jit_restore_state(
         &mut self,
+        held: &[Value],
         exit_ip: usize,
         spilled: &[crate::jit::JitVal],
         extra: Option<Value>,
     ) {
         self.ip = exit_ip;
         for item in spilled {
-            self.stack
-                .push(Frame::decode_jit_value(&self.chunk, item.bits, item.tag));
+            let value = crate::jit::decode(held, &self.chunk, item.bits, item.tag);
+            self.stack.push(value);
         }
         if let Some(val) = extra {
             self.stack.push(val);
@@ -413,60 +381,21 @@ impl Frame {
     #[cfg(jit)]
     pub(crate) fn jit_pack_call_args(
         &self,
+        held: &mut Vec<Value>,
         at: usize,
-        first: usize,
-        n_params: usize,
-        regs: &mut [u64],
-        tags: &mut [u8],
+        args: &mut [(u64, u8)],
     ) -> bool {
-        for i in 0..n_params {
-            let Some(val) = self.stack.get(at + 1 + i) else {
-                break;
-            };
-            let (bits, tag) = Frame::encode_jit_value(val);
-            if tag == crate::jit::TAG_OTHER {
-                return false;
-            }
-            let slot = first + i;
-            if slot < regs.len() {
-                regs[slot] = bits;
-                tags[slot] = tag;
-            }
-        }
-        true
+        args.iter_mut().enumerate().all(|(i, arg)| {
+            let value = self.stack.get(at + 1 + i).unwrap_or(&Value::Undefined);
+            *arg = crate::jit::encode(held, value);
+            arg.1 != crate::jit::TAG_OTHER
+        })
     }
 
     #[cfg(jit)]
     pub(crate) fn jit_finish_call(&mut self, at: usize, method: bool, result: Value) {
         self.stack.truncate(at - usize::from(method));
         self.stack.push(result);
-    }
-
-    #[cfg(jit)]
-    pub(crate) fn jit_take_call(
-        &mut self,
-        at: usize,
-        n_params: usize,
-        method: bool,
-    ) -> (Value, Vec<Value>) {
-        let this = if method {
-            self.stack.get(at - 1).cloned().unwrap_or(Value::Undefined)
-        } else {
-            Value::Undefined
-        };
-        let mut args = Vec::with_capacity(n_params);
-        for i in 0..n_params {
-            if let Some(v) = self.stack.get(at + 1 + i) {
-                args.push(v.clone());
-            }
-        }
-        self.stack.truncate(at - usize::from(method));
-        (this, args)
-    }
-
-    #[cfg(jit)]
-    pub(crate) fn jit_push(&mut self, value: Value) {
-        self.stack.push(value);
     }
 
     fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
@@ -646,6 +575,19 @@ pub struct Engine {
     stack: usize,
     depth: usize,
     jit_depth: usize,
+    /// Values of compiled code that do not fit in a word.
+    #[cfg(jit)]
+    pub(crate) jit_held: Vec<Value>,
+    /// The text that [`crate::jit`] is adding to.
+    #[cfg(jit)]
+    pub(crate) jit_grown: Value,
+    /// Spare operand stacks, frames and environments for compiled code.
+    #[cfg(jit)]
+    pub(crate) jit_stacks: Vec<Vec<Value>>,
+    #[cfg(jit)]
+    jit_frame: Option<Box<Frame>>,
+    #[cfg(jit)]
+    jit_envs: Vec<Rc<ScopeEnv>>,
     /// Monotonic counter for per-class-evaluation private brand keys.
     next_private: u64,
     /// Their code, for `Error.stack`.
@@ -727,6 +669,16 @@ impl Engine {
             stack: 0,
             depth: 0,
             jit_depth: 0,
+            #[cfg(jit)]
+            jit_held: Vec::new(),
+            #[cfg(jit)]
+            jit_grown: Value::Undefined,
+            #[cfg(jit)]
+            jit_stacks: Vec::new(),
+            #[cfg(jit)]
+            jit_frame: None,
+            #[cfg(jit)]
+            jit_envs: Vec::new(),
             next_private: 0,
             trace: Vec::new(),
             origins: BTreeMap::new(),
@@ -4002,8 +3954,8 @@ impl Engine {
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_global_this_encoded(&self) -> (u64, u8) {
-        Frame::encode_jit_value(&self.global_this)
+    pub(crate) fn jit_global_this_encoded(&mut self) -> (u64, u8) {
+        crate::jit::encode(&mut self.jit_held, &self.global_this)
     }
 
     #[cfg(jit)]
@@ -4042,33 +3994,6 @@ impl Engine {
             Rc::as_ptr(proto),
             env.as_deref().map_or(core::ptr::null(), |e| e),
         ))
-    }
-
-    #[cfg(jit)]
-    pub(crate) fn jit_simple_closure(
-        &self,
-        id: ObjId,
-    ) -> Option<(
-        Rc<crate::bytecode::FunctionProto>,
-        Option<Rc<ScopeEnv>>,
-        Option<ObjId>,
-    )> {
-        let Some(Object::Function {
-            proto, env, home, ..
-        }) = self.heap.get(id)
-        else {
-            return None;
-        };
-        if !proto.chunk.simple
-            || proto.is_class
-            || proto.is_async
-            || proto.is_generator
-            || proto.rest.is_some()
-            || proto.itself.is_some()
-        {
-            return None;
-        }
-        Some((proto.clone(), env.clone(), *home))
     }
 
     #[cfg(jit)]
@@ -4167,56 +4092,198 @@ impl Engine {
         res
     }
 
+    /// The environment of a call to the closure `id`, its slots empty.
     #[cfg(jit)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn jit_finish_deopt_call(
-        &mut self,
-        chunk: Rc<Chunk>,
-        parent: Option<Rc<ScopeEnv>>,
-        home: Option<ObjId>,
-        arrow: bool,
-        strict: bool,
-        this: Value,
-        args: Vec<Value>,
-        regs: &[u64],
-        tags: &[u8],
-        dirty: &[u8],
-        exit_ip: usize,
-        spilled: Vec<Value>,
-    ) -> Result<Value, Unwind> {
-        let mut frame = self.frame_for(&chunk, parent, false);
-        frame.env.home.set(home);
+    pub(crate) fn jit_env(&mut self, id: ObjId, chunk: &Chunk) -> Rc<ScopeEnv> {
+        let (parent, home) = match self.heap.get(id) {
+            Some(Object::Function { env, home, .. }) => (env.clone(), *home),
+            _ => (None, None),
+        };
+        let mut env = self.jit_envs.pop();
+        let env = match env.as_mut().and_then(Rc::get_mut) {
+            Some(spare) => {
+                spare.reuse(chunk.n_locals, parent, &chunk.let_slots);
+                env.unwrap_or_else(|| self.no_env.clone())
+            }
+            None => ScopeEnv::new(0, chunk.n_locals, parent, &chunk.let_slots),
+        };
+        env.home.set(home);
+        env
+    }
+
+    /// Keeps the environment of a call that ended, if nothing else does.
+    #[cfg(jit)]
+    pub(crate) fn jit_drop_env(&mut self, mut env: Rc<ScopeEnv>) {
+        if self.jit_envs.len() < SPARE_FRAMES
+            && let Some(spare) = Rc::get_mut(&mut env)
         {
-            let mut values = frame.env.values.borrow_mut();
-            let first = if arrow {
-                0
-            } else {
-                if let Some(slot) = values.first_mut() {
-                    *slot = if this.is_nullish() && !strict {
-                        self.global_this.clone()
-                    } else {
-                        this
-                    };
-                }
-                3
-            };
-            for (i, arg) in args.into_iter().take(chunk.n_params as usize).enumerate() {
-                if let Some(slot) = values.get_mut(first + i) {
-                    *slot = arg;
+            spare.release();
+            self.jit_envs.push(env);
+        }
+    }
+
+    /// Goes on in the interpreter with a call to the closure `id` that compiled
+    /// code left at `ip`. Without an environment of its own, one is made.
+    #[cfg(jit)]
+    pub(crate) fn jit_resume(
+        &mut self,
+        id: ObjId,
+        (env, this): (Option<Rc<ScopeEnv>>, Value),
+        registers: Vec<Value>,
+        ip: usize,
+        stack: Vec<Value>,
+    ) -> Result<Value, Unwind> {
+        let Some(Object::Function { proto, .. }) = self.heap.get(id) else {
+            return Err(broken("a function went away while it ran"));
+        };
+        let (chunk, arrow) = (proto.chunk.clone(), proto.is_arrow);
+        let env = env.unwrap_or_else(|| {
+            let env = self.jit_env(id, &chunk);
+            if !arrow {
+                env.set(0, this);
+            }
+            for (slot, value) in registers.iter().enumerate().skip(1) {
+                // The other slots of a function without closures are parameters.
+                if chunk.registers.binary_search(&(slot as u16)).is_err()
+                    && !matches!(value, Value::Undefined | Value::Tdz)
+                {
+                    env.set(slot as u16, value.clone());
                 }
             }
+            env
+        });
+        let mut frame = match self.spare.pop() {
+            Some(mut frame) => {
+                frame.chunk = chunk;
+                frame.env = env;
+                frame.is_async = false;
+                frame
+            }
+            None => Box::new(Frame::new(chunk, env, false)),
+        };
+        if !frame.chunk.registers.is_empty() {
+            frame.regs = registers;
         }
-        self.enter_registers(&mut frame);
-        frame.jit_unpack_regs(regs, tags, dirty);
-        frame.ip = exit_ip;
-        frame.stack = spilled;
-        let prev = self.collectable;
-        self.collectable = false;
+        frame.ip = ip;
+        frame.stack = stack;
+        let prev = core::mem::replace(&mut self.collectable, false);
         let run = self.run(&mut frame);
         self.collectable = prev;
         match run? {
-            Exit::Return(val) => self.finish(frame, val),
+            Exit::Return(value) => self.finish(frame, value),
             _ => Err(broken("a simple function cannot pause")),
+        }
+    }
+
+    /// Runs the instruction at `ip` on `stack` for compiled code: its result, or
+    /// nothing at the end of an iteration.
+    #[cfg(jit)]
+    pub(crate) fn jit_interpret(
+        &mut self,
+        chunk: *const Chunk,
+        ip: usize,
+        env: Option<Rc<ScopeEnv>>,
+        stack: Vec<Value>,
+    ) -> Result<Option<Value>, Unwind> {
+        // The caller's frame or closure has the chunk.
+        let chunk = unsafe {
+            Rc::increment_strong_count(chunk);
+            Rc::from_raw(chunk)
+        };
+        let env = env.unwrap_or_else(|| self.no_env.clone());
+        let mut frame = match self.jit_frame.take() {
+            Some(mut frame) => {
+                frame.chunk = chunk.clone();
+                frame.env = env;
+                frame
+            }
+            None => Box::new(Frame::new(chunk.clone(), env, false)),
+        };
+        frame.ip = ip + 1;
+        frame.stack = stack;
+        let prev = core::mem::replace(&mut self.collectable, false);
+        let mut done = self.jit_step(&chunk, &mut frame, &chunk.code[ip]);
+        if let Ok(Exit::Call(next)) = done {
+            done = self.complete(next).map(|value| {
+                frame.push(value);
+                Exit::Next
+            });
+        }
+        self.collectable = prev;
+        let value = frame.stack.pop();
+        let mut stack = core::mem::take(&mut frame.stack);
+        stack.clear();
+        if self.jit_stacks.len() < 8 {
+            self.jit_stacks.push(stack);
+        }
+        frame.env = self.no_env.clone();
+        self.jit_frame = Some(frame);
+        match done? {
+            Exit::Next => Ok(value),
+            _ => Err(broken("compiled code cannot pause")),
+        }
+    }
+
+    /// One instruction that neither jumps nor touches a register.
+    #[cfg(jit)]
+    fn jit_step(&mut self, chunk: &Rc<Chunk>, frame: &mut Frame, at: &Op) -> Result<Exit, Unwind> {
+        match *at {
+            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod => self.operator(frame, *at)?,
+            Op::Lt | Op::Gt | Op::Le | Op::Ge => {
+                let (right, left) = (frame.pop(), frame.pop());
+                let value = self.compare(*at, left, right)?;
+                frame.push(Value::Bool(value));
+            }
+            Op::GetProp => self.get_prop(frame)?,
+            Op::SetProp | Op::SetPropStrict => {
+                self.put_prop(frame, matches!(*at, Op::SetPropStrict))?
+            }
+            Op::GetField(index) => {
+                frame.ip += 1;
+                self.get_field(chunk, frame, index)?
+            }
+            Op::SetField(index, strict) => self.put_field(chunk, frame, index, strict)?,
+            Op::GetGlobal(index) => self.get_global(chunk, frame, index)?,
+            Op::SetGlobal(index) => self.put_global(chunk, frame, index)?,
+            Op::SetGlobalStrict(index) => {
+                self.must_resolve(chunk, index)?;
+                self.put_global(chunk, frame, index)?;
+            }
+            Op::Call(count) => {
+                let args = self.arguments_from(frame, count);
+                let callee = frame.pop();
+                if let Some(call) = self.enter(frame, callee, Value::Undefined, args)? {
+                    return Ok(call);
+                }
+            }
+            Op::CallMethod(count) => {
+                if let Some(call) = self.call_method(chunk, frame, count)? {
+                    return Ok(call);
+                }
+            }
+            _ => return self.rare(chunk, frame, at),
+        }
+        Ok(Exit::Next)
+    }
+
+    /// The environment after a loop instruction run in `env`.
+    #[cfg(jit)]
+    pub(crate) fn jit_loop_env(
+        chunk: &Chunk,
+        ip: usize,
+        env: &Rc<ScopeEnv>,
+    ) -> Option<Rc<ScopeEnv>> {
+        match *chunk.code.get(ip)? {
+            Op::LoopEnter(index) => Some(loop_env(chunk, index, env.clone()).ok()?.0),
+            Op::LoopNext(index) => {
+                let (next, spec) = loop_env(chunk, index, env.parent.clone()?).ok()?;
+                for (new, old) in &spec.copy {
+                    next.set(*new, env.get(*old));
+                }
+                Some(next)
+            }
+            Op::LoopExit => env.parent.clone(),
+            _ => None,
         }
     }
 
