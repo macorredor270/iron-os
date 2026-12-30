@@ -413,7 +413,7 @@ fn clock() -> String {
     match sys::clock_gettime(CLOCK_REALTIME) {
         Ok(t) => {
             let now = t.sec as i64;
-            let day = (now + iron_js::zone::local_offset(now * 1000) * 60).rem_euclid(86_400);
+            let day = (now + iron_browser_core::zone::local_offset(now * 1000) * 60).rem_euclid(86_400);
             format!("{:02}:{:02}", day / 3600, day % 3600 / 60)
         }
         Err(_) => String::new(),

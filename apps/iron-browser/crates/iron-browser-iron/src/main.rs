@@ -638,7 +638,7 @@ fn set_time_zone() {
         .filter(|v| !v.is_empty())
         .or_else(|| net::read_text("/etc/timezone"));
     if let Some(name) = name {
-        iron_js::zone::set_local(name.trim());
+        core_engine::zone::set_local(name.trim());
     }
 }
 

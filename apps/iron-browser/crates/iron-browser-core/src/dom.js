@@ -2104,6 +2104,33 @@
     for (var i = 0; i < 16; i++) pts.push([q[0] + r * Math.cos(i * TAU / 16), q[1] + r * Math.sin(i * TAU / 16)]);
     piece(out, pts);
   }
+  // The pieces of each line that a dash pattern paints.
+  function dashed(subs, dash, offset, scale) {
+    var sizes = dash.map(function (n) { return n * scale; });
+    var total = sizes.reduce(function (a, b) { return a + b; }, 0), out = [];
+    if (!(total > 0)) return subs;
+    subs.forEach(function (s) {
+      var p = s.c && s.p.length > 1 ? s.p.concat([s.p[0]]) : s.p;
+      var left = (offset * scale % total + total) % total, i = 0;
+      while (left >= sizes[i]) { left -= sizes[i]; i = (i + 1) % sizes.length; }
+      var rest = sizes[i] - left, on = i % 2 === 0, piece = on && p.length ? [p[0]] : null;
+      for (var k = 0; k + 1 < p.length; k++) {
+        var a = p[k], b = p[k + 1], length = Math.hypot(b[0] - a[0], b[1] - a[1]), at = 0;
+        while (length - at > rest && out.length < 20000) {
+          at += rest;
+          var q = [a[0] + (b[0] - a[0]) * at / length, a[1] + (b[1] - a[1]) * at / length];
+          if (on) { piece.push(q); out.push({ p: piece, c: false }); piece = null; } else piece = [q];
+          on = !on;
+          i = (i + 1) % sizes.length;
+          rest = sizes[i];
+        }
+        rest -= length - at;
+        if (on) piece.push(b);
+      }
+      if (on && piece && piece.length > 1) out.push({ p: piece, c: false });
+    });
+    return out;
+  }
   function outline(subs, width, cap, joint, limit) {
     var out = [], half = width / 2;
     subs.forEach(function (s) {
@@ -2179,7 +2206,8 @@
     fill: '#000000', stroke: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10,
     globalAlpha: 1, font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
     globalCompositeOperation: 'source-over', filter: 'none', shadowColor: 'rgba(0, 0, 0, 0)', shadowBlur: 0,
-    shadowOffsetX: 0, shadowOffsetY: 0, m: [1, 0, 0, 1, 0, 0], clips: ''
+    shadowOffsetX: 0, shadowOffsetY: 0, dash: [], lineDashOffset: 0, direction: 'ltr', letterSpacing: '0px',
+    wordSpacing: '0px', fontKerning: 'auto', imageSmoothingEnabled: true, imageSmoothingQuality: 'low', m: [1, 0, 0, 1, 0, 0], clips: ''
   };
   class CanvasRenderingContext2D {
     constructor(canvas) { this.canvas = canvas; this.$size(); }
@@ -2258,6 +2286,7 @@
       var s = this.$s, m = s.m;
       // shortcut: the pen stays round under uneven scaling and skew.
       var width = s.lineWidth * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+      if (s.dash.length) subs = dashed(subs, s.dash, s.lineDashOffset, width / s.lineWidth);
       this.$fill(outline(subs, width, s.lineCap, s.lineJoin, s.miterLimit), this.$paint(s.stroke));
     }
     stroke(path) { this.$check(); this.$stroke(this.$subs(path)); }
@@ -2308,13 +2337,14 @@
       return { px: size ? +size[1] : 10, bold: /\b(bold|bolder|[6-9]00)\b/.test(this.$s.font) };
     }
     $glyphs(text) {
-      var x = 0;
+      var x = 0, em = this.$font().px;
+      var extra = function (length) { return (parseFloat(length) || 0) * (/em$/.test(length) ? 1 : 1 / em) * 1000; };
       var list = Array.from(String(text).replace(/\s/g, ' ')).slice(0, 2000).map(function (c) {
         var g = dom.canvas.call(null, 'strokes', c);
         var out = { x: x, g: g };
-        x += (g[0] || 0) / 1000;
+        x += (g[0] || 0) / 1000 + extra(this.$s.letterSpacing) + (c === ' ' ? extra(this.$s.wordSpacing) : 0);
         return out;
-      });
+      }, this);
       return { list: list, width: x };
     }
     measureText(text) {
@@ -2392,8 +2422,15 @@
       this.$check();
       dom.canvas.call(this.canvas, 'put', [x, y, image.width, image.height].join(' '), Array.prototype.join.call(image.data, ' '));
     }
-    setLineDash() {}
-    getLineDash() { return []; }
+    setLineDash(list) {
+      this.$check();
+      var sizes = Array.from(list, Number);
+      if (!sizes.every(function (n) { return isFinite(n) && n >= 0; })) return;
+      this.$s.dash = sizes.length % 2 ? sizes.concat(sizes) : sizes;
+    }
+    getLineDash() { this.$check(); return this.$s.dash.slice(); }
+    getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
+    isContextLost() { return false; }
   }
   ['fillStyle:fill', 'strokeStyle:stroke'].forEach(function (pair) {
     var name = pair.split(':')[0], key = pair.split(':')[1];
@@ -2403,7 +2440,8 @@
     });
   });
   ['lineWidth', 'miterLimit', 'globalAlpha', 'lineCap', 'lineJoin', 'font', 'textAlign', 'textBaseline',
-    'globalCompositeOperation', 'filter', 'shadowColor', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY'].forEach(function (name) {
+    'globalCompositeOperation', 'lineDashOffset', 'direction', 'letterSpacing', 'wordSpacing', 'fontKerning',
+    'imageSmoothingEnabled', 'imageSmoothingQuality', 'filter', 'shadowColor', 'shadowBlur', 'shadowOffsetX', 'shadowOffsetY'].forEach(function (name) {
     Object.defineProperty(CanvasRenderingContext2D.prototype, name, {
       get: function () { return this.$s[name]; },
       set: function (v) {
@@ -2411,9 +2449,10 @@
         if (typeof old === 'number') {
           v = +v;
           var fits = name === 'globalAlpha' ? v >= 0 && v <= 1 : name === 'shadowBlur' ? v >= 0 :
-            name.indexOf('shadowOffset') === 0 || v > 0;
+            name.indexOf('shadowOffset') === 0 || name === 'lineDashOffset' || v > 0;
           if (!(isFinite(v) && fits)) return;
-        } else if (name === 'globalCompositeOperation' && COMPOSITES.indexOf(v) < 0 ||
+        } else if (typeof old === 'boolean') v = !!v;
+        else if (name === 'globalCompositeOperation' && COMPOSITES.indexOf(v) < 0 ||
           name === 'shadowColor' && !color(String(v))) return;
         this.$s[name] = v;
       }

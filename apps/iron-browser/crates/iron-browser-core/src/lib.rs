@@ -14,6 +14,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// The time zone of the machine, which the host sets.
+pub use iron_js::zone;
+
 pub mod browser;
 mod bytes;
 mod chrome;

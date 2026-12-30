@@ -2240,11 +2240,18 @@ pub(crate) fn flatten_shadows(dom: &mut Document) {
 
 // ----------------------------------------------------------- computed styles
 
+/// To three decimals and never `-0`, as computed values print.
+fn thousandths(n: f64) -> f64 {
+    let scaled = n * 1000.0;
+    let whole = (scaled + if scaled < 0.0 { -0.5 } else { 0.5 }) as i64;
+    whole as f64 / 1000.0
+}
+
 fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
     use iron_css::{Align, Display, Position, TextAlign, WhiteSpace};
     // Only these depend on the boxes.
     let measured = ["margin-", "padding-"].iter().any(|n| name.starts_with(n))
-        || matches!(name, "width" | "height");
+        || matches!(name, "width" | "height" | "transform" | "transform-origin");
     let area = match measured {
         true => geometry(engine)?.boxes.get(&id.0).copied(),
         false => None,
@@ -2268,6 +2275,23 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
         Length::Px(n) => px(n),
         Length::Percent(n) if reference.is_none() => format!("{}%", f64::from(n) / 1000.0),
         other => px(other.resolve(reference.unwrap_or(0)).unwrap_or(0)),
+    };
+    let seconds = |ms: i32| Some(format!("{}s", thousandths(f64::from(ms) / 1000.0)));
+    let easing = |easing: iron_css::Easing| match easing {
+        iron_css::Easing::Linear => String::from("linear"),
+        iron_css::Easing::Bezier(p) => match p {
+            [250, 100, 250, 1000] => String::from("ease"),
+            [420, 0, 1000, 1000] => String::from("ease-in"),
+            [0, 0, 580, 1000] => String::from("ease-out"),
+            [420, 0, 580, 1000] => String::from("ease-in-out"),
+            p => {
+                let [a, b, c, d] = p.map(|n| thousandths(f64::from(n) / 1000.0));
+                format!("cubic-bezier({a}, {b}, {c}, {d})")
+            }
+        },
+        iron_css::Easing::Steps(n, start) => {
+            format!("steps({n}, {})", if start { "start" } else { "end" })
+        }
     };
     let sides = ["top", "right", "bottom", "left"];
     let side = |name: &str| sides.iter().position(|s| *s == name);
@@ -2452,17 +2476,141 @@ fn computed(engine: &mut Engine, id: NodeId, name: &str) -> Option<String> {
         "border-width" => Some(all(style
             .border
             .map(|b| px(if b.visible { b.width } else { 0 })))),
-        "transform" => text(
-            if style.translate == [Length::Px(0); 2] && style.scale == [1000; 2] {
-                "none"
-            } else {
-                "matrix(1, 0, 0, 1, 0, 0)"
-            },
-        ),
-        "transition-duration" | "animation-duration" | "transition-delay" | "animation-delay" => {
-            text("0s")
+        "transform" => {
+            let still = style.translate == [Length::Px(0); 2] && style.scale == [1000; 2];
+            let effects = style.effects.as_deref();
+            let turned = effects.is_some_and(|e| e.matrix.is_some() || e.rotate.is_some());
+            if still && !turned {
+                return text("none");
+            }
+            let size = area.map_or((0, 0), |(b, _)| (b.w, b.h));
+            let mut m = [1.0, 0.0, 0.0, 1.0];
+            let parts = [
+                effects.and_then(|e| e.rotate),
+                Some([style.scale[0], 0, 0, style.scale[1]]),
+                effects.and_then(|e| e.matrix),
+            ];
+            for part in parts.into_iter().flatten() {
+                let [a, b, c, d] = part.map(|n| f64::from(n) / 1000.0);
+                m = [
+                    m[0] * a + m[2] * b,
+                    m[1] * a + m[3] * b,
+                    m[0] * c + m[2] * d,
+                    m[1] * c + m[3] * d,
+                ];
+            }
+            let [a, b, c, d] = m.map(thousandths);
+            let x = style.translate[0].resolve(size.0).unwrap_or(0);
+            let y = style.translate[1].resolve(size.1).unwrap_or(0);
+            Some(format!("matrix({a}, {b}, {c}, {d}, {x}, {y})"))
         }
-        "animation-name" | "background-image" | "filter" | "box-shadow" => text("none"),
+        "transform-origin" => {
+            let (whole, _) = area?;
+            let origin = style
+                .effects
+                .as_deref()
+                .map_or(iron_css::Effects::NONE.origin, |e| e.origin);
+            let x = origin[0].resolve(whole.w).unwrap_or(0);
+            let y = origin[1].resolve(whole.h).unwrap_or(0);
+            Some(format!("{x}px {y}px"))
+        }
+        "transition-duration" => seconds(style.transition.duration),
+        "transition-delay" => seconds(style.transition.delay),
+        "animation-duration" => seconds(style.animation.duration),
+        "animation-delay" => seconds(style.animation.delay),
+        "transition-property" => text(if style.transition.duration > 0 {
+            "all"
+        } else {
+            "none"
+        }),
+        "transition-timing-function" => Some(easing(style.transition.easing)),
+        "animation-timing-function" => Some(easing(style.animation.easing)),
+        "animation-iteration-count" => Some(
+            style
+                .animation
+                .iterations
+                .map_or(String::from("infinite"), |n| n.to_string()),
+        ),
+        "animation-direction" => text(match (style.animation.alternate, style.animation.reverse) {
+            (true, true) => "alternate-reverse",
+            (true, false) => "alternate",
+            (false, true) => "reverse",
+            _ => "normal",
+        }),
+        "animation-fill-mode" => text(match (style.animation.forwards, style.animation.backwards) {
+            (true, true) => "both",
+            (true, false) => "forwards",
+            (false, true) => "backwards",
+            _ => "none",
+        }),
+        // shortcut: the cascade keeps a hash of the name; pages only compare it.
+        "animation-name" => match style.animation.name {
+            0 => text("none"),
+            name => Some(format!("iron-{name:08x}")),
+        },
+        "filter" | "backdrop-filter" => {
+            use iron_css::Filter;
+            let list = style.effects.as_deref().map(|e| {
+                if name == "filter" {
+                    &e.filter
+                } else {
+                    &e.backdrop
+                }
+            });
+            let list: Vec<String> = list
+                .into_iter()
+                .flatten()
+                .map(|filter| {
+                    let part = |n: i32| thousandths(f64::from(n) / 1000.0);
+                    match *filter {
+                        Filter::Blur(n) => format!("blur({n}px)"),
+                        Filter::Brightness(n) => format!("brightness({})", part(n)),
+                        Filter::Contrast(n) => format!("contrast({})", part(n)),
+                        Filter::Grayscale(n) => format!("grayscale({})", part(n)),
+                        Filter::Invert(n) => format!("invert({})", part(n)),
+                        Filter::Opacity(n) => format!("opacity({})", part(n)),
+                        Filter::Saturate(n) => format!("saturate({})", part(n)),
+                        Filter::DropShadow {
+                            dx,
+                            dy,
+                            blur,
+                            color: tint,
+                        } => {
+                            format!("drop-shadow({} {dx}px {dy}px {blur}px)", color(tint))
+                        }
+                    }
+                })
+                .collect();
+            Some(if list.is_empty() {
+                String::from("none")
+            } else {
+                list.join(" ")
+            })
+        }
+        "box-shadow" => {
+            let list: Vec<String> = style
+                .shadows
+                .iter()
+                .flat_map(|list| list.iter())
+                .map(|s| {
+                    format!(
+                        "{} {}px {}px {}px {}px{}",
+                        color(s.color),
+                        s.dx,
+                        s.dy,
+                        s.blur,
+                        s.spread,
+                        if s.inset { " inset" } else { "" }
+                    )
+                })
+                .collect();
+            Some(if list.is_empty() {
+                String::from("none")
+            } else {
+                list.join(", ")
+            })
+        }
+        "background-image" => text("none"),
         "direction" => text("ltr"),
         "pointer-events" | "cursor" => text("auto"),
         "content" => text("normal"),

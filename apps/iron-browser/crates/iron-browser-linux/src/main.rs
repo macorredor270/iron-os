@@ -54,7 +54,21 @@ fn stack_budget() -> Option<usize> {
     Some((bytes / 4 * 3).min(32 << 20))
 }
 
+/// The zone in `TZ`, or the one `/etc/localtime` links to.
+fn set_time_zone() {
+    let link = || {
+        let path = std::fs::read_link("/etc/localtime").ok()?;
+        let path = path.to_str()?;
+        path.split_once("zoneinfo/").map(|(_, name)| name.to_string())
+    };
+    let name = std::env::var("TZ").ok().filter(|v| !v.is_empty()).or_else(link);
+    if let Some(name) = name {
+        core::zone::set_local(name.trim_start_matches(':'));
+    }
+}
+
 fn main() -> ExitCode {
+    set_time_zone();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dump_scripts = args.iter().any(|a| a == "--dump-scripts");
     if let Some(i) = args.iter().position(|a| a == "--fetch") {
