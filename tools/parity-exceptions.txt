@@ -1,0 +1,67 @@
+# Differences between x86-64, x86-32 and AArch64 that tools/check-parity.py accepts.
+# Only what Linux itself does not have on that architecture belongs here.
+# Format: <kind> <name> <arch> <reason>. kind: syscall, test, module, platform.
+
+# AArch64 Linux has only the *at and newer forms of these calls.
+syscall Access aarch64 arm64 has only faccessat
+syscall Chmod aarch64 arm64 has only fchmodat
+syscall Chown aarch64 arm64 has only fchownat
+syscall Lchown aarch64 arm64 has only fchownat
+syscall Creat aarch64 arm64 has only openat
+syscall Open aarch64 arm64 has only openat
+syscall Dup2 aarch64 arm64 has only dup3
+syscall EpollWait aarch64 arm64 has only epoll_pwait
+syscall Fork aarch64 arm64 has only clone
+syscall Vfork aarch64 arm64 has only clone
+syscall Getpgrp aarch64 arm64 has only getpgid
+syscall InotifyInit aarch64 arm64 has only inotify_init1
+syscall Lstat aarch64 arm64 has only newfstatat
+syscall Stat aarch64 arm64 has only newfstatat
+syscall Mkdir aarch64 arm64 has only mkdirat
+syscall Rmdir aarch64 arm64 has only unlinkat
+syscall Unlink aarch64 arm64 has only unlinkat
+syscall Rename aarch64 arm64 has only renameat2
+syscall Symlink aarch64 arm64 has only symlinkat
+syscall Readlink aarch64 arm64 has only readlinkat
+syscall Pipe aarch64 arm64 has only pipe2
+syscall Poll aarch64 arm64 has only ppoll
+syscall Select aarch64 arm64 has only pselect6
+syscall Time aarch64 arm64 has no time
+syscall Arch aarch64 arch_prctl exists only on x86
+# i386 Linux has no plain accept, only accept4 and socketcall.
+syscall Accept x86_32 i386 has only accept4
+# Calls that exist only in 32-bit ABIs.
+syscall Id16 x86_64 16-bit uid calls are i386 only
+syscall Id16 aarch64 16-bit uid calls are i386 only
+syscall Waitpid x86_64 waitpid is i386 only
+syscall Waitpid aarch64 waitpid is i386 only
+syscall Mmap2 x86_64 32-bit ABI only
+syscall Mmap2 aarch64 32-bit ABI only
+syscall Llseek x86_64 32-bit ABI only
+syscall Llseek aarch64 32-bit ABI only
+syscall Ugetrlimit x86_64 32-bit ABI only
+syscall Ugetrlimit aarch64 32-bit ABI only
+syscall Truncate64 x86_64 32-bit ABI only
+syscall Truncate64 aarch64 32-bit ABI only
+syscall Ftruncate64 x86_64 32-bit ABI only
+syscall Ftruncate64 aarch64 32-bit ABI only
+syscall Statfs64 x86_64 32-bit ABI only
+syscall Statfs64 aarch64 32-bit ABI only
+syscall Fstatfs64 x86_64 32-bit ABI only
+syscall Fstatfs64 aarch64 32-bit ABI only
+syscall ClockGettime64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall ClockGettime64 aarch64 time64 calls exist only in 32-bit ABIs
+syscall ClockGetres64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall ClockGetres64 aarch64 time64 calls exist only in 32-bit ABIs
+syscall ClockNanosleep64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall ClockNanosleep64 aarch64 time64 calls exist only in 32-bit ABIs
+syscall PpollTime64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall PpollTime64 aarch64 time64 calls exist only in 32-bit ABIs
+syscall Pselect6Time64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall Pselect6Time64 aarch64 time64 calls exist only in 32-bit ABIs
+syscall TimerfdGettime64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall TimerfdGettime64 aarch64 time64 calls exist only in 32-bit ABIs
+syscall TimerfdSettime64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall TimerfdSettime64 aarch64 time64 calls exist only in 32-bit ABIs
+syscall UtimensatTime64 x86_64 time64 calls exist only in 32-bit ABIs
+syscall UtimensatTime64 aarch64 time64 calls exist only in 32-bit ABIs

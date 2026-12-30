@@ -16,7 +16,9 @@ Coordina Claude. Cada equipo trabaja solo en su copia y en su rama. El usuario h
 |--------|--------------|----------------|
 | **[JS]** | `agent/js`, `../iron-os-wt-js` | `apps/iron-browser/crates/iron-js/`, `docs/reports/EQUIPO-JS.md` |
 | **[KERNEL]** | `agent/node`, `../iron-os-wt-node` | `kernel/`, `userland/`, `platforms/`, `tests/linux/`, `tools/tests/`, `docs/reports/EQUIPO-KERNEL.md` |
+| **[NAVEGADOR]** | `agent/browser`, `../iron-os-wt-browser` | `apps/iron-browser/crates/` salvo `iron-js/`, `docs/reports/EQUIPO-NAVEGADOR.md` |
 
+- Las tres arquitecturas avanzan a la vez: una función está hecha cuando existe y pasa sus pruebas en x86-64, x86-32 y AArch64. `tools/check-parity.py` lista lo que falta.
 - `docs/PLAN.md`, `CHANGELOG.md`, los README y `web/` los actualiza el coordinador al unir, con lo que cada equipo anote en su informe.
 - Si necesitas un cambio fuera de tus archivos, pídelo en tu informe y sigue con otra cosa.
 - Una mejora de velocidad necesita la medida de antes y la de después. Nada se confirma si baja test262 o rompe pruebas.

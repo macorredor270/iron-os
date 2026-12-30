@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The website (web/) must be able to read docs/PLAN.md and the .md files.
 node "$ROOT/web/scripts/check.mjs"
 
+# The three architectures must have the same features; nothing else runs until they do.
+python3 "$ROOT/tools/check-parity.py"
+
 # Formatting of every crate.
 for manifest in platforms/x86_64/Cargo.toml kernel/Cargo.toml userland/iron-rt/Cargo.toml \
     userland/iron-alloc/Cargo.toml userland/iron-box/Cargo.toml platforms/x86_32/Cargo.toml \
