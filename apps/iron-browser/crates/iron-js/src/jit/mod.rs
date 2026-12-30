@@ -58,7 +58,12 @@ pub(crate) const STATUS_STEP_LIMIT: u32 = 2;
 
 /// Number of calls or backward loop jumps before compiling a [`Chunk`].
 #[cfg(jit)]
-const TIER_UP: u16 = 16;
+// Tests build with `IRON_JIT_EAGER` set, to compile everything at once.
+const TIER_UP: u16 = if option_env!("IRON_JIT_EAGER").is_some() {
+    1
+} else {
+    16
+};
 
 /// Maximum native JIT-to-JIT call nesting depth before falling back to VM frames.
 #[cfg(jit)]
@@ -948,8 +953,10 @@ extern "C" fn helper_call(
                 let mut regs = core::mem::MaybeUninit::<[u64; FAST_LOCALS]>::uninit();
                 let mut tags = core::mem::MaybeUninit::<[u8; FAST_LOCALS]>::uninit();
                 let mut dirty = core::mem::MaybeUninit::<[u8; FAST_LOCALS]>::uninit();
+                // Comparisons look at the bits of `undefined` too.
                 let regs = unsafe {
                     let p = regs.as_mut_ptr() as *mut u64;
+                    p.write_bytes(0, n_locals);
                     core::slice::from_raw_parts_mut(p, n_locals)
                 };
                 let tags = unsafe {
@@ -1342,7 +1349,12 @@ pub(crate) fn try_call_simple(
     let mut regs = core::mem::MaybeUninit::<[u64; FAST_LOCALS]>::uninit();
     let mut tags = core::mem::MaybeUninit::<[u8; FAST_LOCALS]>::uninit();
     let mut dirty = core::mem::MaybeUninit::<[u8; FAST_LOCALS]>::uninit();
-    let regs = unsafe { core::slice::from_raw_parts_mut(regs.as_mut_ptr() as *mut u64, n_locals) };
+    // Comparisons look at the bits of `undefined` too.
+    let regs = unsafe {
+        let p = regs.as_mut_ptr() as *mut u64;
+        p.write_bytes(0, n_locals);
+        core::slice::from_raw_parts_mut(p, n_locals)
+    };
     let tags = unsafe {
         let s = core::slice::from_raw_parts_mut(tags.as_mut_ptr() as *mut u8, n_locals);
         s.fill(TAG_UNDEF);

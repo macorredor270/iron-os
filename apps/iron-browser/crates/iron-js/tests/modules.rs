@@ -668,3 +668,20 @@ fn compile_module_factory_returns_a_promise() {
     engine.run_microtasks().unwrap();
     assert_eq!(value.to_js_string(engine.heap()), "a,true");
 }
+
+/// Long functions are parsed again on their first call, and names declared
+/// inside a block count as declared.
+#[test]
+fn import_meta_works_in_long_functions_and_nested_vars_export() {
+    let mut engine = Engine::new(Limits::default());
+    engine.set_module_loader(load, "main").unwrap();
+    let source = format!(
+        "const f = () => {{ /* {} */ return typeof import.meta }};
+         for (var i = 0; i < 2; i++) {{ var deep = i }}
+         export {{ i, deep }};
+         globalThis.out = f() + deep;",
+        "-".repeat(400)
+    );
+    engine.eval_module("main", &source).unwrap();
+    assert_eq!(engine.global_value("out"), Value::str("object1"));
+}

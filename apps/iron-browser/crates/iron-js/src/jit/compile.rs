@@ -2372,6 +2372,10 @@ impl<'a> Compiler<'a> {
         self.asm.jmp(ret_false);
 
         self.asm.bind(same_non_num);
+        // There is only one `undefined` and one `null`, whatever their bits.
+        self.asm.cmp32_r_imm(Reg::Rax, TAG_UNDEF as i32);
+        self.asm
+            .jcc(Cond::Ae, if negate { ret_false } else { ret_true });
         self.asm
             .mov_r_mem(Reg::Rax, Reg::Rbp, self.slot_bits(slot_a));
         self.asm

@@ -54,6 +54,8 @@ pub(crate) fn parse_lazy(
     parser.stack = stack;
     parser.strict = strict;
     parser.shed = Some(span.start);
+    // The first time around told whether `import.meta` may be here.
+    parser.is_module = true;
     let is_async = parser.at_ident("async");
     if is_async {
         parser.bump();
@@ -3562,7 +3564,13 @@ pub fn parse_module(src: &str) -> Result<Module, JsError> {
     let mut names = BTreeSet::new();
     let mut local = Vec::new();
     let mut declared = BTreeSet::new();
-    body.iter().for_each(|s| declared.extend(declared_names(s)));
+    // A `var` counts from inside any block.
+    let mut nested = Vec::new();
+    for statement in &body {
+        declared.extend(declared_names(statement));
+        var_names(statement, &mut nested);
+    }
+    declared.extend(nested);
     let mut indirect = links.indirect;
     for (name, value) in &links.exports {
         if !names.insert(name.clone()) {

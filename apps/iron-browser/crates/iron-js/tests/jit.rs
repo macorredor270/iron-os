@@ -354,3 +354,21 @@ fn destructuring_closes_iterators_in_hot_loops() {
         "12120:40"
     );
 }
+
+/// The memory of an argument that is not given is not cleared for nothing:
+/// jQuery tells its getters from its setters this way.
+#[test]
+fn missing_arguments_stay_undefined_once_compiled() {
+    let source = "
+        const o = { size() { return 1 }, get(a, k) { return k === undefined ? this.size() : k.length } };
+        function missing(a, k) { return k === undefined }
+        function given(a, k) { return k !== undefined }
+        function both(a, k, j) { return k === j && k == null }
+        let bad = 0;
+        for (let i = 0; i < 2000; i++) {
+            if (o.get(1) !== 1 || o.get(1, 'ab') !== 2) bad++;
+            if (!missing(i) || missing(i, i) || given(i) || !given(i, i) || !both(i)) bad++;
+        }
+        bad";
+    assert_eq!(eval(source), "0");
+}
