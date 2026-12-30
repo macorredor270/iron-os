@@ -6,9 +6,10 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 
 use crate::JsError;
+use crate::known::Known;
 use crate::object::write;
 use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
-use crate::value::{IterState, Object, Part, Proto, Value, same_value_zero, strict_equals};
+use crate::value::{IterState, Object, Part, Proto, Slot, Value, same_value_zero, strict_equals};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -93,7 +94,7 @@ fn long_length(engine: &mut Engine, this: &Value) -> Result<u64, JsError> {
     {
         return Ok(items.len() as u64);
     }
-    let length = engine.read(this, "length")?;
+    let length = engine.read_known(this, Known::Length)?;
     let length = engine.number_of(&length)?;
     // NaN and negative numbers cast to 0.
     Ok((length as u64).min(LONGEST))
@@ -104,15 +105,22 @@ fn step(engine: &mut Engine) -> Result<(), JsError> {
     engine.count().map_err(|unwind| engine.js_error(unwind))
 }
 
+/// An element that is in an array now, when nothing else can be in its place.
+fn present(engine: &Engine, this: &Value, index: u64) -> Option<Value> {
+    let Value::Object(id) = this else {
+        return None;
+    };
+    let Some(Object::Array(items)) = engine.heap().get(*id) else {
+        return None;
+    };
+    let value = stored(items, index).filter(|value| !matches!(value, Value::Tdz))?;
+    (!engine.heap().has_extras(*id)).then(|| value.clone())
+}
+
 /// Reads one element now: a callback may have changed the array.
 fn item(engine: &mut Engine, this: &Value, index: u64) -> Res {
-    if let Value::Object(id) = this
-        && let Some(Object::Array(items)) = engine.heap().get(*id)
-        && let Some(value) = stored(items, index)
-        && *value != Value::Tdz
-        && !engine.heap().has_extras(*id)
-    {
-        return Ok(value.clone());
+    if let Some(value) = present(engine, this, index) {
+        return Ok(value);
     }
     step(engine)?;
     engine.read(this, &format!("{index}"))
@@ -168,14 +176,16 @@ fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> 
     if heap.is_array(id)
         && !heap.has_extras(id)
         && heap.prototype(id) == Some(Proto::Array.id())
-        && heap.get_property(Proto::Array.id(), "constructor") == Value::Object(array)
-        && heap.getter(array, "@@species") == Some(Value::Object(getter))
+        && matches!(engine.known_slot(Proto::Array.id(), Known::Constructor),
+            Some(Slot::Data(Value::Object(id))) if id == array)
+        && matches!(engine.known_slot(array, Known::Species),
+            Some(Slot::Accessor(Some(Value::Object(id)))) if id == getter)
     {
         return Ok(None);
     }
-    let mut chosen = engine.read(this, "constructor")?;
+    let mut chosen = engine.read_known(this, Known::Constructor)?;
     if engine.is_object(&chosen) {
-        chosen = engine.read(&chosen, "@@species")?;
+        chosen = engine.read_known(&chosen, Known::Species)?;
         if chosen == Value::Null {
             return Ok(None);
         }
@@ -328,10 +338,11 @@ fn walk(
     let mut bare = None;
     for count in 0..length {
         let index = if backwards { length - 1 - count } else { count };
-        if !holes && is_hole(engine, this, index, &mut bare, every)? {
-            continue;
-        }
-        let value = item(engine, this, index)?;
+        let value = match present(engine, this, index) {
+            Some(value) => value,
+            None if !holes && is_hole(engine, this, index, &mut bare, every)? => continue,
+            None => item(engine, this, index)?,
+        };
         // The callback may give a prototype an index.
         bare = None;
         let result = engine.call_function(
@@ -805,7 +816,7 @@ fn spreads(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
     if !engine.is_object(value) {
         return Ok(false);
     }
-    Ok(match engine.read(value, "@@isConcatSpreadable")? {
+    Ok(match engine.read_known(value, Known::Spreadable)? {
         Value::Undefined => {
             matches!(value, Value::Object(id) if engine.heap().is_array_or_proxy(*id))
         }
@@ -1206,7 +1217,7 @@ fn to_string(engine: &mut Engine, this: Value, _args: &[Value]) -> Res {
         return engine.call_function(join, array, Vec::new());
     }
     let prototype = Value::Object(Proto::Object.id());
-    let plain = engine.read(&prototype, "toString")?;
+    let plain = engine.read_known(&prototype, Known::ToString)?;
     engine.call_function(plain, array, Vec::new())
 }
 
@@ -1281,7 +1292,7 @@ pub(crate) fn from<const TYPED: bool>(engine: &mut Engine, this: Value, args: &[
         value if is_callable(engine, &value) => Some(value),
         _ => return callback(engine, &[argument(args, 1)]),
     };
-    let mut items = if engine.read(&source, "@@iterator")?.is_nullish() {
+    let mut items = if engine.read_known(&source, Known::Iterator)?.is_nullish() {
         list_of(engine, &source)?
     } else {
         engine.iterate_values(&source)?

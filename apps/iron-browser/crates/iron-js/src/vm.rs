@@ -20,6 +20,7 @@ use core::any::Any;
 
 use crate::JsError;
 use crate::bytecode::{Chunk, Constant, LoopEnv, Op, PREFIXES};
+use crate::known::Known;
 use crate::math;
 use crate::units;
 use crate::value::{
@@ -576,6 +577,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
+    /// The texts of [`crate::known::Known`].
+    pub(crate) known: Vec<Text>,
     /// The typed array an array method was just called on for.
     pub(crate) typed_this: Option<ObjId>,
     /// Everything written with `console.log`.
@@ -693,6 +696,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
+            known: crate::known::texts(),
             typed_this: None,
             logs: Vec::new(),
             microtasks: VecDeque::new(),
@@ -1550,7 +1554,7 @@ impl Engine {
         }
         // Any object with a `then` method is waited for, like a promise.
         if matches!(value, Value::Object(_)) {
-            match self.get_property(&value, "then") {
+            match self.get_known(&value, Known::Then) {
                 Ok(then) if then.typeof_str(&self.heap) == "function" => {
                     let job = crate::stdlib::thenable_job(self, then);
                     return self.queue_microtask(job, value, Some(child), 1.0, false);
@@ -3016,7 +3020,7 @@ impl Engine {
             Op::YieldStar => {
                 let source = frame.pop();
                 let iterator = self.open_iterator(&source)?;
-                let next = self.get_property(&iterator, "next")?;
+                let next = self.get_known(&iterator, Known::Next)?;
                 let first = Resume::Next(Value::Undefined);
                 match self.step_delegate(&iterator, &next, first)? {
                     Delegated::Yield(value) => {
@@ -3030,7 +3034,7 @@ impl Engine {
             }
             Op::AsyncYieldStar => {
                 let iterator = frame.pop();
-                let next = self.get_property(&iterator, "next")?;
+                let next = self.get_known(&iterator, Known::Next)?;
                 let result =
                     self.call_value(next.clone(), iterator.clone(), vec![Value::Undefined])?;
                 frame.delegate = Some((iterator, next, Wait::Next));
@@ -4600,7 +4604,7 @@ impl Engine {
                 frame.derived = true;
                 return Ok(Called::Frame(frame));
             }
-            let custom_proto = match self.get_property(&Value::Object(target), "prototype")? {
+            let custom_proto = match self.get_known(&Value::Object(target), Known::Prototype)? {
                 Value::Object(prototype)
                     if !matches!(self.heap.get(prototype), Some(Object::Symbol { .. })) =>
                 {
@@ -4649,7 +4653,7 @@ impl Engine {
                 if !self.is_constructor(parent) {
                     return Err(self.not_callable(parent, "a class to extend"));
                 }
-                match self.get_property(parent, "prototype")? {
+                match self.get_known(parent, Known::Prototype)? {
                     Value::Object(prototype) => Some(prototype),
                     Value::Null => None,
                     _ => return Err(type_error("the parent class has no valid prototype")),
@@ -4690,7 +4694,7 @@ impl Engine {
         } else {
             (Kind::Generator, Proto::Generator)
         };
-        let proto = match self.get_property(&Value::Object(function), "prototype")? {
+        let proto = match self.get_known(&Value::Object(function), Known::Prototype)? {
             Value::Object(prototype) => prototype,
             _ => default.id(),
         };
@@ -4782,7 +4786,7 @@ impl Engine {
                 (method, value, false)
             }
             Resume::Return(value) => {
-                let method = self.get_property(iterator, "return")?;
+                let method = self.get_known(iterator, Known::Return)?;
                 if method.is_nullish() {
                     return Ok(Delegated::Done(Resume::Return(value)));
                 }
@@ -4817,7 +4821,7 @@ impl Engine {
                 (method, value, Wait::Next)
             }
             (Wait::Yielded, Resume::Return(value)) => {
-                let method = self.get_property(iterator, "return")?;
+                let method = self.get_known(iterator, Known::Return)?;
                 if method.is_nullish() {
                     let value = Exit::Await(self.promise_of(value));
                     return Ok((value, Wait::Value));
@@ -4844,8 +4848,8 @@ impl Engine {
         if !self.is_object(result) {
             return Err(type_error("the iterator's answer is not an object"));
         }
-        let done = self.get_property(result, "done")?.truthy();
-        Ok((self.get_property(result, "value")?, done))
+        let done = self.get_known(result, Known::Done)?.truthy();
+        Ok((self.get_known(result, Known::Value)?, done))
     }
 
     /// Runs a generator to its next `yield`; true when it ended.
@@ -5121,7 +5125,7 @@ impl Engine {
     fn open_iterator(&mut self, source: &Value) -> Result<Value, Unwind> {
         let method = match source {
             Value::Undefined | Value::Null => Value::Undefined,
-            _ => self.get_property(source, "@@iterator")?,
+            _ => self.get_known(source, Known::Iterator)?,
         };
         if method.is_nullish() {
             return Err(type_error(&alloc::format!(
@@ -5163,7 +5167,7 @@ impl Engine {
                 IterState::Generator(id)
             }
             _ => {
-                let next = self.get_property(&iterator, "next")?;
+                let next = self.get_known(&iterator, Known::Next)?;
                 IterState::Object(iterator, next)
             }
         };
@@ -5289,7 +5293,7 @@ impl Engine {
         if self.heap.get_property(lists, "next") != self.heap.get_property(lists, "$!next") {
             // A page's own `next` is called, for arrays and all.
             let iterator = self.open_iterator(&source)?;
-            let next = self.get_property(&iterator, "next")?;
+            let next = self.get_known(&iterator, Known::Next)?;
             let state = IterState::Object(iterator, next);
             return Ok(Value::Object(self.heap.alloc(Object::Iterator(state))));
         }
@@ -5331,7 +5335,7 @@ impl Engine {
     }
 
     fn close(&mut self, iterator: &Value) -> Result<(), Unwind> {
-        let method = self.get_property(iterator, "return")?;
+        let method = self.get_known(iterator, Known::Return)?;
         if !method.is_nullish() {
             let result = self.call_value(method, iterator.clone(), Vec::new())?;
             if !matches!(result, Value::Object(_)) {
@@ -5410,7 +5414,7 @@ impl Engine {
         if !self.is_object(value) {
             return Ok(value.clone());
         }
-        let exotic = self.get_property(value, "@@toPrimitive")?;
+        let exotic = self.get_known(value, Known::ToPrimitive)?;
         if !exotic.is_nullish() {
             let name = match hint {
                 Hint::Default => "default",
@@ -5687,7 +5691,7 @@ impl Engine {
                 "the right side of `instanceof` is not an object",
             ));
         }
-        let custom = self.get_property(right, "@@hasInstance")?;
+        let custom = self.get_known(right, Known::HasInstance)?;
         // shortcut: `Function.prototype` is not callable here, though the standard's is.
         if custom.is_nullish() || *right == Value::Object(Proto::Function.id()) {
             if right.typeof_str(&self.heap) != "function" {
@@ -5724,7 +5728,7 @@ impl Engine {
         if !self.is_object(left) {
             return Ok(false);
         }
-        let prototype = self.get_property(class, "prototype")?;
+        let prototype = self.get_known(class, Known::Prototype)?;
         let Value::Object(target) = prototype else {
             return Err(type_error("the class has no valid prototype"));
         };

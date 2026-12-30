@@ -123,7 +123,7 @@ impl Writer {
     ) -> Result<bool, JsError> {
         let mut value = value;
         if matches!(value, Value::Object(_) | Value::BigInt(_)) {
-            let method = engine.read(&value, "toJSON")?;
+            let method = engine.read_known(&value, crate::known::Known::ToJson)?;
             if method.typeof_str(engine.heap()) == "function" {
                 value = engine.call_function(method, value, vec![Value::str(key)])?;
             }
@@ -174,7 +174,7 @@ impl Writer {
                 Some(list) => list.len(),
                 // A proxy answers through its traps.
                 None => {
-                    let length = engine.read(&value, "length")?;
+                    let length = engine.read_known(&value, crate::known::Known::Length)?;
                     let length = engine.number_of(&length)? as usize;
                     length.min(MAX_PROXY_LENGTH)
                 }

@@ -595,7 +595,7 @@ fn with_pattern<const HOW: u8>(engine: &mut Engine, this: Value, args: &[Value])
 fn check_global(engine: &mut Engine, args: &[Value], method: &str) -> Result<(), JsError> {
     let pattern = argument(args, 0);
     if is_regexp(engine, &pattern)? {
-        let flags = engine.read(&pattern, "flags")?;
+        let flags = engine.read_known(&pattern, crate::known::Known::Flags)?;
         if flags.is_nullish() || !engine.text_of(&flags)?.contains('g') {
             return fail(format!(
                 "TypeError: String.prototype.{method} called with a non-global RegExp argument"
@@ -1042,8 +1042,8 @@ fn regex_split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn regex_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    let source = engine.read(&this, "source")?;
-    let flags = engine.read(&this, "flags")?;
+    let source = engine.read_known(&this, crate::known::Known::Source)?;
+    let flags = engine.read_known(&this, crate::known::Known::Flags)?;
     let (source, flags) = (engine.text_of(&source)?, engine.text_of(&flags)?);
     Ok(Value::str(&format!("/{source}/{flags}")))
 }
@@ -1122,7 +1122,7 @@ fn is_regexp(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
     let Value::Object(id) = value else {
         return Ok(false);
     };
-    let matcher = engine.read(value, "@@match")?;
+    let matcher = engine.read_known(value, crate::known::Known::Match)?;
     Ok(match matcher {
         Value::Undefined => matches!(engine.heap().get(*id), Some(Object::RegExp { .. })),
         matcher => matcher.truthy(),
@@ -1134,7 +1134,7 @@ fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let (pattern, flags) = (argument(args, 0), argument(args, 1));
     let alike = is_regexp(engine, &pattern)?;
     if alike && called && flags == Value::Undefined {
-        let made_by = engine.read(&pattern, "constructor")?;
+        let made_by = engine.read_known(&pattern, crate::known::Known::Constructor)?;
         if made_by == Value::Object(engine.legacy.constructor) {
             return Ok(pattern);
         }
@@ -1156,9 +1156,9 @@ fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         ),
         // Something that says it is a pattern hands over its parts.
         None if alike => {
-            let source = engine.read(&pattern, "source")?;
+            let source = engine.read_known(&pattern, crate::known::Known::Source)?;
             let flags = match flags {
-                Value::Undefined => engine.read(&pattern, "flags")?,
+                Value::Undefined => engine.read_known(&pattern, crate::known::Known::Flags)?,
                 flags => flags,
             };
             (source, flags)

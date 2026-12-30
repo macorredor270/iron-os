@@ -566,19 +566,19 @@ fn capability_executor(engine: &mut Engine, this: Value, args: &[Value]) -> Res 
 /// `SpeciesConstructor(promise, %Promise%)`; `None` for %Promise% itself.
 fn promise_species(engine: &mut Engine, promise: &Value) -> Result<Option<Value>, JsError> {
     let original = engine.heap().get_property(Proto::Promise.id(), "$Promise");
-    let constructor = engine.read(promise, "constructor")?;
+    let constructor = engine.read_known(promise, crate::known::Known::Constructor)?;
     if constructor == Value::Undefined || constructor == original {
         return Ok(None);
     }
     if !engine.is_object(&constructor) {
         return fail("TypeError: the promise's constructor is not an object");
     }
-    let species = engine.read(&constructor, "@@species")?;
+    let species = engine.read_known(&constructor, crate::known::Known::Species)?;
     Ok((!species.is_nullish() && species != original).then_some(species))
 }
 
 fn promise_catch(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let then = engine.read(&this, "then")?;
+    let then = engine.read_known(&this, crate::known::Known::Then)?;
     engine.call_function(then, this, vec![Value::Undefined, argument(args, 0)])
 }
 
@@ -829,7 +829,7 @@ fn set_error_stack(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         return fail("TypeError: the stack setter needs an object");
     };
     let home = engine.global_value("Error");
-    let home = engine.read(&home, "prototype")?;
+    let home = engine.read_known(&home, crate::known::Known::Prototype)?;
     if !matches!(value, Value::Str(_)) || this == home {
         return fail("TypeError: cannot set this stack");
     }

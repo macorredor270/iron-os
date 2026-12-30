@@ -64,7 +64,7 @@ fn make<const KIND: u8>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         return Ok(this);
     }
     // A class derived from this one may have its own `set` or `add`.
-    let prototype = engine.read(&Value::Object(target), "prototype")?;
+    let prototype = engine.read_known(&Value::Object(target), crate::known::Known::Prototype)?;
     let mut adder = None;
     if prototype != Value::Object(kind.id())
         && let (Value::Object(id), Value::Object(prototype)) = (&this, &prototype)

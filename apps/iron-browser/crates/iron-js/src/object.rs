@@ -199,7 +199,7 @@ fn to_string(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
     let tag = match &this {
         Value::Undefined | Value::Tdz => return Ok(Value::str("[object Undefined]")),
         Value::Null => return Ok(Value::str("[object Null]")),
-        _ => engine.read(&this, "@@toStringTag")?,
+        _ => engine.read_known(&this, crate::known::Known::ToStringTag)?,
     };
     if let Value::Str(tag) = tag {
         return Ok(Value::str(&format!("[object {tag}]")));
@@ -225,7 +225,7 @@ fn to_string(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 }
 
 fn to_locale_string(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    let method = engine.read(&this, "toString")?;
+    let method = engine.read_known(&this, crate::known::Known::ToString)?;
     engine.call_function(method, this, Vec::new())
 }
 
