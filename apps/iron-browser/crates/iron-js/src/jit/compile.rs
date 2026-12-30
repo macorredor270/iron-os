@@ -794,6 +794,14 @@ impl<'a> Compiler<'a> {
         self.invalidate_all_xmm();
     }
 
+    /// `Xmm0 = helper(Xmm0, b)`, for the helpers that take and give `f64` bits.
+    fn call_float_helper(&mut self, helper_off: usize) {
+        self.asm.movq_r_x(Reg::Rdi, Xmm::Xmm0);
+        self.asm.movq_r_x(Reg::Rsi, Xmm::Xmm1);
+        self.call_helper(helper_off as i32);
+        self.asm.movq_x_r(Xmm::Xmm0, Reg::Rax);
+    }
+
     /// Converts `src` (`f64`) to exact ECMA-262 `i32` in `dst`.
     fn emit_to_int32(&mut self, dst: Reg, src: Xmm) {
         let done = self.asm.label();
@@ -804,9 +812,7 @@ impl<'a> Compiler<'a> {
         if dst != Reg::Rax {
             self.asm.mov_mem_r(Reg::Rbp, -24, Reg::Rax);
         }
-        if src != Xmm::Xmm0 {
-            self.asm.movsd_xx(Xmm::Xmm0, src);
-        }
+        self.asm.movq_r_x(Reg::Rdi, src);
         self.call_helper(offset_of!(JitHelpers, int32) as i32);
         if dst != Reg::Rax {
             self.asm.mov_rr(dst, Reg::Rax);
@@ -856,7 +862,7 @@ impl<'a> Compiler<'a> {
         self.asm.bind(slow);
         self.asm.mov_r_imm64(Reg::Rax, f64::from(divisor).to_bits());
         self.asm.movq_x_r(Xmm::Xmm1, Reg::Rax);
-        self.call_helper(offset_of!(JitHelpers, modulo) as i32);
+        self.call_float_helper(offset_of!(JitHelpers, modulo));
 
         self.asm.bind(done);
         self.store_num_slot(dst_slot, Xmm::Xmm0);
@@ -924,7 +930,7 @@ impl<'a> Compiler<'a> {
         self.asm.jmp(done);
 
         self.asm.bind(slow);
-        self.call_helper(offset_of!(JitHelpers, modulo) as i32);
+        self.call_float_helper(offset_of!(JitHelpers, modulo));
 
         self.asm.bind(done);
         self.store_num_slot(dst_slot, Xmm::Xmm0);
@@ -952,7 +958,7 @@ impl<'a> Compiler<'a> {
                 self.emit_mod_nums(dst_slot);
             }
             Op::Pow => {
-                self.call_helper(offset_of!(JitHelpers, pow) as i32);
+                self.call_float_helper(offset_of!(JitHelpers, pow));
                 self.store_num_slot(dst_slot, Xmm::Xmm0);
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {

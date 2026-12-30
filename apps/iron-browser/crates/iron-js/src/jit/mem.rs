@@ -1,16 +1,24 @@
-//! W^X executable code buffer using raw x86-64 Linux ABI syscalls.
+//! W^X executable code buffer using raw Linux ABI syscalls.
 //!
-//! Both Linux x86-64 and IRON OS x86-64 expose `SYS_mmap` (9), `SYS_mprotect`
-//! (10) and `SYS_munmap` (11) with the exact same calling convention and flags,
-//! so this works identically in `#![no_std]` on IRON OS and in host tests on
+//! IRON OS follows the Linux numbers and calling convention on each
+//! architecture, so this works in `#![no_std]` on IRON OS and in host tests on
 //! Linux without any third-party crate or libc dependency.
 
 use core::arch::asm;
 use core::ptr::NonNull;
 
+#[cfg(target_arch = "x86_64")]
 const SYS_MMAP: usize = 9;
+#[cfg(target_arch = "x86_64")]
 const SYS_MPROTECT: usize = 10;
+#[cfg(target_arch = "x86_64")]
 const SYS_MUNMAP: usize = 11;
+#[cfg(target_arch = "aarch64")]
+const SYS_MMAP: usize = 222;
+#[cfg(target_arch = "aarch64")]
+const SYS_MPROTECT: usize = 226;
+#[cfg(target_arch = "aarch64")]
+const SYS_MUNMAP: usize = 215;
 
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
@@ -62,9 +70,11 @@ impl CodeBuf {
         let ptr = NonNull::new(raw as *mut u8)?;
         unsafe {
             core::ptr::copy_nonoverlapping(code.as_ptr(), ptr.as_ptr(), code.len());
-            let rc = syscall3(SYS_MPROTECT, raw as usize, len, PROT_READ | PROT_EXEC);
+            // On AArch64 the kernel also makes the instruction cache coherent.
+            let prot = PROT_READ | PROT_EXEC;
+            let rc = syscall6(SYS_MPROTECT, raw as usize, len, prot, 0, 0, 0);
             if is_err(rc) {
-                let _ = syscall2(SYS_MUNMAP, raw as usize, len);
+                let _ = syscall6(SYS_MUNMAP, raw as usize, len, 0, 0, 0, 0);
                 return None;
             }
         }
@@ -87,7 +97,7 @@ impl CodeBuf {
 impl Drop for CodeBuf {
     fn drop(&mut self) {
         unsafe {
-            let _ = syscall2(SYS_MUNMAP, self.ptr.as_ptr() as usize, self.len);
+            let _ = syscall6(SYS_MUNMAP, self.ptr.as_ptr() as usize, self.len, 0, 0, 0, 0);
         }
     }
 }
@@ -98,42 +108,34 @@ fn is_err(ret: isize) -> bool {
     (-4095..0).contains(&ret)
 }
 
-#[inline(always)]
-unsafe fn syscall2(num: usize, a1: usize, a2: usize) -> isize {
+#[cfg(target_arch = "aarch64")]
+unsafe fn syscall6(
+    num: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
     let ret: isize;
     unsafe {
         asm!(
-            "syscall",
-            inlateout("rax") num as isize => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            lateout("rcx") _,
-            lateout("r11") _,
+            "svc 0",
+            in("x8") num,
+            inlateout("x0") a1 => ret,
+            in("x1") a2,
+            in("x2") a3,
+            in("x3") a4,
+            in("x4") a5,
+            in("x5") a6,
             options(nostack),
         );
     }
     ret
 }
 
-#[inline(always)]
-unsafe fn syscall3(num: usize, a1: usize, a2: usize, a3: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        asm!(
-            "syscall",
-            inlateout("rax") num as isize => ret,
-            in("rdi") a1,
-            in("rsi") a2,
-            in("rdx") a3,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
-#[inline(always)]
+#[cfg(target_arch = "x86_64")]
 unsafe fn syscall6(
     num: usize,
     a1: usize,
@@ -162,7 +164,7 @@ unsafe fn syscall6(
     ret
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 

@@ -273,9 +273,9 @@ impl Frame {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn encode_jit_value(value: &Value) -> (u64, u8) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit)]
         {
             match value {
                 Value::Number(n) => (n.to_bits(), crate::jit::TAG_NUM),
@@ -286,16 +286,16 @@ impl Frame {
                 _ => (0, crate::jit::TAG_OTHER),
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(jit))]
         {
             let _ = value;
             (0, 0)
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn decode_jit_value(chunk: &Chunk, bits: u64, tag: u8) -> Value {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(jit)]
         {
             match tag {
                 crate::jit::TAG_NUM => Value::Number(f64::from_bits(bits)),
@@ -310,14 +310,14 @@ impl Frame {
                 _ => Value::Undefined,
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(jit))]
         {
             let _ = (chunk, bits, tag);
             Value::Undefined
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_can_osr(&self) -> bool {
         self.stack.is_empty()
             && self.handlers.is_empty()
@@ -325,22 +325,22 @@ impl Frame {
                 || (self.regs.is_empty() && self.chunk.registers.is_empty()))
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_this_encoded(&self) -> (u64, u8) {
         Frame::encode_jit_value(&self.env.get(0))
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_env_ptr(&self) -> *const ScopeEnv {
         Rc::as_ptr(&self.env)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_env_rc(&self) -> Rc<ScopeEnv> {
         self.env.clone()
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_receiver_encoded(&self, at: usize) -> (u64, u8) {
         match self.stack.get(at.wrapping_sub(1)) {
             Some(v) => Frame::encode_jit_value(v),
@@ -348,12 +348,12 @@ impl Frame {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn chunk_rc(&self) -> Rc<Chunk> {
         self.chunk.clone()
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_pack_regs(&self, regs: &mut [u64], tags: &mut [u8]) {
         for (i, val) in self.regs.iter().enumerate() {
             let (bits, tag) = Frame::encode_jit_value(val);
@@ -362,7 +362,7 @@ impl Frame {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_unpack_regs(&mut self, regs: &[u64], tags: &[u8], dirty: &[u8]) {
         for (i, &changed) in dirty.iter().enumerate() {
             if changed != 0
@@ -373,7 +373,7 @@ impl Frame {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_restore_state(
         &mut self,
         exit_ip: usize,
@@ -390,7 +390,7 @@ impl Frame {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_peek_call(&self, count: u8, method: bool) -> Option<(ObjId, usize)> {
         let at = self.stack.len().checked_sub(usize::from(count) + 1)?;
         if method && at == 0 {
@@ -402,7 +402,7 @@ impl Frame {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_receiver_is_object_or_nullish(&self, at: usize) -> bool {
         matches!(
             self.stack.get(at.wrapping_sub(1)),
@@ -410,7 +410,7 @@ impl Frame {
         )
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_pack_call_args(
         &self,
         at: usize,
@@ -436,13 +436,13 @@ impl Frame {
         true
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_finish_call(&mut self, at: usize, method: bool, result: Value) {
         self.stack.truncate(at - usize::from(method));
         self.stack.push(result);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_take_call(
         &mut self,
         at: usize,
@@ -464,7 +464,7 @@ impl Frame {
         (this, args)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_push(&mut self, value: Value) {
         self.stack.push(value);
     }
@@ -3851,22 +3851,22 @@ impl Engine {
         Ok(Some(frame))
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_can_nest(&self, max_jit_depth: usize) -> bool {
         self.jit_depth < max_jit_depth && self.trace.len() + self.jit_depth < MAX_FRAMES
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_enter_call(&mut self) {
         self.jit_depth += 1;
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_leave_call(&mut self) {
         self.jit_depth = self.jit_depth.saturating_sub(1);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_steps_left(&self) -> i64 {
         self.limits
             .max_steps
@@ -3874,7 +3874,7 @@ impl Engine {
             .min(i64::MAX as u64) as i64
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_sync_steps_left(&mut self, steps_left: i64) {
         if self.limits.max_steps > i64::MAX as u64 {
             return;
@@ -3889,7 +3889,7 @@ impl Engine {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_check_steps(&mut self) -> Result<(), Unwind> {
         if self.steps > self.limits.max_steps {
             return Err(broken("execution step limit exceeded"));
@@ -3897,7 +3897,7 @@ impl Engine {
         Ok(())
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_cached_global(
         &self,
         hit: &core::cell::Cell<crate::value::Hit>,
@@ -3906,7 +3906,7 @@ impl Engine {
             .cached_global(self.global_object, hit, self.lexical_stamp)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_write_global(
         &mut self,
         hit: &core::cell::Cell<crate::value::Hit>,
@@ -3916,18 +3916,18 @@ impl Engine {
             .write_global(self.global_object, hit, self.lexical_stamp, value)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_global_is_writable(&self, hit: &core::cell::Cell<crate::value::Hit>) -> bool {
         self.heap
             .global_slot_writable(self.global_object, hit, self.lexical_stamp)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_global_object_id(&self) -> ObjId {
         self.global_object
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_warm_global(&mut self, chunk: &Chunk, index: u32) {
         if let Some(Constant::Str(name)) = chunk.constants.get(index as usize)
             && !self.lexicals.contains_key(&**name)
@@ -3936,27 +3936,27 @@ impl Engine {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_global_this_encoded(&self) -> (u64, u8) {
         Frame::encode_jit_value(&self.global_this)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_gc_needed(&self) -> bool {
         self.collectable && (cfg!(feature = "gc-stress") || self.heap.live_len() > self.collect_at)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_can_alloc(&self) -> bool {
         self.heap.live_len() < self.limits.max_memory && !self.jit_gc_needed()
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_note_missing(&mut self, id: ObjId, name: Text) {
         self.push_missing(Some(Value::Object(id)), name);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_simple_closure_raw(
         &self,
         id: ObjId,
@@ -3979,7 +3979,7 @@ impl Engine {
         ))
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_simple_closure(
         &self,
         id: ObjId,
@@ -4006,7 +4006,7 @@ impl Engine {
         Some((proto.clone(), env.clone(), *home))
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_destructure_fast(&self, id: ObjId) -> bool {
         let lists = Proto::ListIterator.id();
         self.heap.get_property(lists, "next") == self.heap.get_property(lists, "$!next")
@@ -4014,7 +4014,7 @@ impl Engine {
             && self.is_plain_list(id)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_make_closure(
         &mut self,
         proto: &Rc<crate::bytecode::FunctionProto>,
@@ -4028,12 +4028,12 @@ impl Engine {
         })
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_define_prop(&mut self, obj: ObjId, key: &str, value: Value) {
         self.heap.define(obj, key, value, Attr::data());
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_global_exists(&self, name: &str) -> Option<bool> {
         if self.lexicals.contains_key(name) {
             return Some(true);
@@ -4047,7 +4047,7 @@ impl Engine {
         Some(self.heap.find(self.global_object, name).is_some())
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_has_prop(&mut self, id: ObjId, key: &str) -> Result<bool, Unwind> {
         let prev = self.collectable;
         self.collectable = false;
@@ -4056,7 +4056,7 @@ impl Engine {
         res
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_delete_prop(&mut self, id: ObjId, key: &str) -> Result<bool, Unwind> {
         let prev = self.collectable;
         self.collectable = false;
@@ -4065,7 +4065,7 @@ impl Engine {
         res
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_instanceof(&mut self, left: &Value, right: &Value) -> Result<bool, Unwind> {
         let prev = self.collectable;
         self.collectable = false;
@@ -4074,7 +4074,7 @@ impl Engine {
         res
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_plain_native(&self, id: ObjId) -> Option<NativeFn> {
         let Some(Object::Native {
             function, props, ..
@@ -4088,7 +4088,7 @@ impl Engine {
         Some(*function)
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn jit_call_native(
         &mut self,
         function: NativeFn,
@@ -4102,7 +4102,7 @@ impl Engine {
         res
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn jit_finish_deopt_call(
         &mut self,

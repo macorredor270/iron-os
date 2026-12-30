@@ -1,83 +1,89 @@
-//! Native x86-64 baseline JIT compiler and runtime bridge for `iron-js`.
+//! Native baseline JIT compiler and runtime bridge for `iron-js`.
 //!
 //! Written 100% from scratch in `#![no_std]` + `alloc` Rust with W^X
-//! executable memory (`mmap` RW -> emit -> `mprotect` RX). Compiles out to a
-//! zero-cost stub on non-x86-64 architectures.
+//! executable memory (`mmap` RW -> emit -> `mprotect` RX). One compiler, one
+//! assembler per architecture (x86-64 and AArch64); it compiles out to a
+//! zero-cost stub elsewhere.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
+#[cfg_attr(target_arch = "aarch64", path = "asm_a64.rs")]
 mod asm;
-#[cfg(target_arch = "x86_64")]
+// The AArch64 encoder, checked from the host.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[allow(dead_code)]
+mod asm_a64;
+#[cfg(jit)]
 mod compile;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 mod mem;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 use crate::bytecode::Chunk;
 use crate::vm::{Engine, Exit, Frame, Unwind};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 use alloc::boxed::Box;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 use alloc::rc::Rc;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 use alloc::vec;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 use alloc::vec::Vec;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 use core::cell::{Cell, OnceCell};
 
 /// Value tags shared between x86-64 machine code and Rust helpers.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const TAG_OTHER: u8 = 0;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const TAG_NUM: u8 = 1;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const TAG_OBJ: u8 = 2;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const TAG_BOOL: u8 = 3;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const TAG_UNDEF: u8 = 4;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const TAG_NULL: u8 = 5;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const TAG_STR_CONST: u8 = 6;
 
 /// Exit status codes written by JIT epilogue into [`JitContext::status`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const STATUS_RETURN: u32 = 0;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const STATUS_DEOPT: u32 = 1;
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) const STATUS_STEP_LIMIT: u32 = 2;
 
 /// Number of calls or backward loop jumps before compiling a [`Chunk`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 const TIER_UP: u16 = 16;
 
 /// Maximum native JIT-to-JIT call nesting depth before falling back to VM frames.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 const MAX_JIT_CALL_DEPTH: u32 = 128;
 
 /// Maximum stack-resident locals for zero-allocation direct JIT function calls.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 const FAST_LOCALS: usize = 64;
 
 /// Maximum virtual stack slots supported by the baseline JIT.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 const MAX_SPILL: usize = 96;
 
 /// Maximum deopts before disabling JIT for a chunk (avoids thrashing).
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 const MAX_DEOPTS: u8 = 16;
 
 /// Per-[`Chunk`] JIT hotness counter and cached compiled code.
 #[derive(Default)]
 pub(crate) struct JitSlot {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     hits: Cell<u16>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     deopts: Cell<u8>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     compiled: OnceCell<Option<Box<compile::CompiledChunk>>>,
 }
 
@@ -99,7 +105,7 @@ impl PartialEq for JitSlot {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 impl JitSlot {
     #[inline(always)]
     fn bump(&self) -> bool {
@@ -131,7 +137,7 @@ impl JitSlot {
 }
 
 /// One 16-byte tagged slot on the JIT virtual operand stack.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct JitVal {
@@ -140,12 +146,12 @@ pub(crate) struct JitVal {
 }
 
 /// C-ABI helper function table invoked from native x86-64 JIT code.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 #[repr(C)]
 pub(crate) struct JitHelpers {
-    pub modulo: extern "C" fn(f64, f64) -> f64,
-    pub pow: extern "C" fn(f64, f64) -> f64,
-    pub int32: extern "C" fn(f64) -> i32,
+    pub modulo: extern "C" fn(u64, u64) -> u64,
+    pub pow: extern "C" fn(u64, u64) -> u64,
+    pub int32: extern "C" fn(u64) -> i32,
     pub get_field: extern "C" fn(*mut JitContext, u64, u32, u32, *mut u64) -> u32,
     pub set_field: extern "C" fn(*mut JitContext, *const JitVal, u32, u32) -> u32,
     pub get_prop: extern "C" fn(*mut JitContext, *const JitVal, *mut u64) -> u32,
@@ -172,7 +178,7 @@ pub(crate) struct JitHelpers {
     pub call: extern "C" fn(*mut JitContext, u32, u32, *const JitVal, *mut u64) -> u32,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 static HELPERS: JitHelpers = JitHelpers {
     modulo: helper_modulo,
     pow: helper_pow,
@@ -204,7 +210,7 @@ static HELPERS: JitHelpers = JitHelpers {
 };
 
 /// Execution state passed in `RDI` (pinned to `RBX`) into compiled x86-64 code.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 #[repr(C)]
 pub(crate) struct JitContext {
     pub regs: *mut u64,
@@ -235,7 +241,7 @@ pub(crate) struct JitContext {
     pub pending_err: Option<Unwind>,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 #[inline(always)]
 fn encode_value(v: &crate::value::Value) -> (u64, u8) {
     use crate::value::{ALL, Value};
@@ -249,7 +255,7 @@ fn encode_value(v: &crate::value::Value) -> (u64, u8) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 #[inline(always)]
 fn decode_value(chunk: &Chunk, bits: u64, tag: u8) -> crate::value::Value {
     use crate::value::Value;
@@ -269,22 +275,24 @@ fn decode_value(chunk: &Chunk, bits: u64, tag: u8) -> crate::value::Value {
 
 // ------------------------------------------------------------------ helpers
 
-#[cfg(target_arch = "x86_64")]
-extern "C" fn helper_modulo(a: f64, b: f64) -> f64 {
-    crate::math::modulo(a, b)
+#[cfg(jit)]
+// Numbers cross as their bits: IRON OS builds x86-64 programs with soft-float,
+// so an `f64` argument there travels in an integer register, not in XMM.
+extern "C" fn helper_modulo(a: u64, b: u64) -> u64 {
+    crate::math::modulo(f64::from_bits(a), f64::from_bits(b)).to_bits()
 }
 
-#[cfg(target_arch = "x86_64")]
-extern "C" fn helper_pow(a: f64, b: f64) -> f64 {
-    crate::math::pow(a, b)
+#[cfg(jit)]
+extern "C" fn helper_pow(a: u64, b: u64) -> u64 {
+    crate::math::pow(f64::from_bits(a), f64::from_bits(b)).to_bits()
 }
 
-#[cfg(target_arch = "x86_64")]
-extern "C" fn helper_int32(a: f64) -> i32 {
-    crate::value::int32(a)
+#[cfg(jit)]
+extern "C" fn helper_int32(a: u64) -> i32 {
+    crate::value::int32(f64::from_bits(a))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_get_field(
     ctx: *mut JitContext,
     obj_bits: u64,
@@ -321,7 +329,7 @@ extern "C" fn helper_get_field(
     u32::from(tag)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_set_field(
     ctx: *mut JitContext,
     slots: *const JitVal,
@@ -349,7 +357,7 @@ extern "C" fn helper_set_field(
     u32::from(engine.heap.set_field(obj.bits as u32, name, site, &value))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 #[inline(always)]
 fn fast_index(bits: u64, tag: u8) -> Option<usize> {
     if tag != TAG_NUM {
@@ -365,7 +373,7 @@ fn fast_index(bits: u64, tag: u8) -> Option<usize> {
     None
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_get_prop(
     ctx: *mut JitContext,
     slots: *const JitVal,
@@ -422,7 +430,7 @@ extern "C" fn helper_get_prop(
     u32::from(TAG_OTHER)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_set_prop(ctx: *mut JitContext, slots: *const JitVal, _strict: u32) -> u32 {
     let obj = unsafe { *slots };
     let key = unsafe { *slots.add(1) };
@@ -472,7 +480,7 @@ extern "C" fn helper_set_prop(ctx: *mut JitContext, slots: *const JitVal, _stric
     0
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_get_global(ctx: *mut JitContext, const_idx: u32, out_bits: *mut u64) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let engine = unsafe { &mut *ctx.engine };
@@ -494,7 +502,7 @@ extern "C" fn helper_get_global(ctx: *mut JitContext, const_idx: u32, out_bits: 
     u32::from(tag)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_get_global_or_undef(
     ctx: *mut JitContext,
     const_idx: u32,
@@ -516,7 +524,7 @@ extern "C" fn helper_get_global_or_undef(
     u32::from(TAG_OTHER)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_resolve_global(ctx: *mut JitContext, const_idx: u32) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let engine = unsafe { &*ctx.engine };
@@ -531,7 +539,7 @@ extern "C" fn helper_resolve_global(ctx: *mut JitContext, const_idx: u32) -> u32
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_set_global(
     ctx: *mut JitContext,
     const_idx: u32,
@@ -555,7 +563,7 @@ extern "C" fn helper_set_global(
     u32::from(engine.jit_write_global(&site.hit, &value))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_get_env(
     ctx: *mut JitContext,
     hops: u32,
@@ -585,7 +593,7 @@ extern "C" fn helper_get_env(
     u32::from(tag)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_set_env(
     ctx: *mut JitContext,
     hops: u32,
@@ -612,7 +620,7 @@ extern "C" fn helper_set_env(
     1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_alloc_obj(ctx: *mut JitContext, kind: u32, out_bits: *mut u64) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let engine = unsafe { &mut *ctx.engine };
@@ -628,7 +636,7 @@ extern "C" fn helper_alloc_obj(ctx: *mut JitContext, kind: u32, out_bits: *mut u
     1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_array_push(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     let arr = unsafe { *slots };
     let val = unsafe { *slots.add(1) };
@@ -645,7 +653,7 @@ extern "C" fn helper_array_push(ctx: *mut JitContext, slots: *const JitVal) -> u
     1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_array_hole(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     let arr = unsafe { *slots };
     if arr.tag != TAG_OBJ {
@@ -660,7 +668,7 @@ extern "C" fn helper_array_hole(ctx: *mut JitContext, slots: *const JitVal) -> u
     1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_object_set(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     let obj = unsafe { *slots };
     let key = unsafe { *slots.add(1) };
@@ -679,7 +687,7 @@ extern "C" fn helper_object_set(ctx: *mut JitContext, slots: *const JitVal) -> u
     1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_object_proto(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     let obj = unsafe { *slots };
     let proto = unsafe { *slots.add(1) };
@@ -699,7 +707,7 @@ extern "C" fn helper_object_proto(ctx: *mut JitContext, slots: *const JitVal) ->
     1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_destructure_open(
     ctx: *mut JitContext,
     slots: *const JitVal,
@@ -721,7 +729,7 @@ extern "C" fn helper_destructure_open(
 
 /// Nothing to close unless the slot holds a real iterator: an array walked in
 /// place has no `return`. Answers 0 to leave it to the interpreter.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_iter_close(ctx: *mut JitContext, hops: u32, slot: u32) -> u32 {
     let ctx = unsafe { &mut *ctx };
     if ctx.env.is_null() || hops < ctx.hops_bias {
@@ -744,7 +752,7 @@ extern "C" fn helper_iter_close(ctx: *mut JitContext, hops: u32, slot: u32) -> u
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_iter_step(
     ctx: *mut JitContext,
     slots: *const JitVal,
@@ -772,7 +780,7 @@ extern "C" fn helper_iter_step(
     u32::from(tag)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_iter_rest(
     ctx: *mut JitContext,
     slots: *const JitVal,
@@ -797,7 +805,7 @@ extern "C" fn helper_iter_rest(
     u32::from(TAG_OBJ)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_in_op(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     let key = unsafe { *slots };
     let obj = unsafe { *slots.add(1) };
@@ -819,7 +827,7 @@ extern "C" fn helper_in_op(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_instanceof_op(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     let left = unsafe { *slots };
     let right = unsafe { *slots.add(1) };
@@ -840,7 +848,7 @@ extern "C" fn helper_instanceof_op(ctx: *mut JitContext, slots: *const JitVal) -
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_delete_op(ctx: *mut JitContext, slots: *const JitVal, strict: u32) -> u32 {
     let obj = unsafe { *slots };
     let key = unsafe { *slots.add(1) };
@@ -870,7 +878,7 @@ extern "C" fn helper_delete_op(ctx: *mut JitContext, slots: *const JitVal, stric
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_make_closure(ctx: *mut JitContext, idx: u32, out_bits: *mut u64) -> u32 {
     let ctx = unsafe { &mut *ctx };
     let Some(env) = ctx.env_rc.as_ref().cloned() else {
@@ -889,7 +897,7 @@ extern "C" fn helper_make_closure(ctx: *mut JitContext, idx: u32, out_bits: *mut
     1
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 extern "C" fn helper_call(
     ctx: *mut JitContext,
     argc: u32,
@@ -1139,7 +1147,7 @@ extern "C" fn helper_call(
     0
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 #[inline(always)]
 fn run_code(compiled: &compile::CompiledChunk, offset: usize, ctx: &mut JitContext) {
     type EntryFn = extern "C" fn(*mut JitContext, *const u8);
@@ -1151,7 +1159,7 @@ fn run_code(compiled: &compile::CompiledChunk, offset: usize, ctx: &mut JitConte
 // ------------------------------------------------------- VM entry points
 
 /// Attempts On-Stack Replacement (OSR) at a backward-jump loop header `target_ip`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) fn try_osr(
     engine: &mut Engine,
     frame: &mut Frame,
@@ -1292,7 +1300,7 @@ pub(crate) fn try_osr(
 
 /// Attempts to execute a hot simple function call directly in native x86-64
 /// without allocating a [`Frame`] or [`ScopeEnv`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(jit)]
 pub(crate) fn try_call_simple(
     engine: &mut Engine,
     caller: &mut Frame,
@@ -1454,7 +1462,7 @@ pub(crate) fn try_call_simple(
     Ok(true)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(jit))]
 pub(crate) fn try_osr(
     _engine: &mut Engine,
     _frame: &mut Frame,
@@ -1463,7 +1471,7 @@ pub(crate) fn try_osr(
     Ok(None)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(jit))]
 pub(crate) fn try_call_simple(
     _engine: &mut Engine,
     _caller: &mut Frame,
