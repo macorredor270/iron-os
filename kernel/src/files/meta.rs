@@ -373,7 +373,7 @@ pub fn mkdirat(
     result((|| {
         let path = read_path(user, path)?;
         let start = base(process, dirfd, &path)?;
-        let umask = process.umask;
+        let umask = process.fs.lock().umask;
         with_fs(&process.cred, |fs| {
             fs.mkdir(start, &path, mode as u32 & !umask & 0o7777)
         })
@@ -420,6 +420,33 @@ pub fn renameat(
             let old = absolute(fs, old_start, &old)?;
             let new = absolute(fs, new_start, &new)?;
             fs.rename(ROOT, &old, &new)
+        })
+        .map(|_| 0)
+    })())
+}
+
+pub fn linkat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    old_dirfd: u64,
+    old: u64,
+    new_dirfd: u64,
+    new: u64,
+    flags: u64,
+) -> i64 {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    result((|| {
+        // AT_EMPTY_PATH (naming an open descriptor) is not offered.
+        if flags & !AT_SYMLINK_FOLLOW != 0 {
+            return Err(EINVAL);
+        }
+        let old = read_path(user, old)?;
+        let new = read_path(user, new)?;
+        let old_start = base(process, old_dirfd, &old)?;
+        let new_start = base(process, new_dirfd, &new)?;
+        with_fs(&process.cred, |fs| {
+            let ino = fs.lookup(old_start, &old, flags & AT_SYMLINK_FOLLOW != 0)?;
+            fs.link(ino, new_start, &new)
         })
         .map(|_| 0)
     })())
@@ -491,8 +518,9 @@ pub fn readlinkat(
 
 pub fn getcwd(process: &mut Process, user: &mut dyn UserSpace, address: u64, size: u64) -> i64 {
     result((|| {
-        let path = match &process.proc_cwd {
-            Some(path) => path.clone(),
+        let proc_cwd = process.fs.lock().proc_cwd.clone();
+        let path = match proc_cwd {
+            Some(path) => path,
             None => with_fs(&process.cred, |fs| fs.path_of(cwd(process)))?,
         };
         if (size as usize) < path.len() + 1 {
@@ -517,11 +545,11 @@ pub fn chdir(process: &mut Process, user: &mut dyn UserSpace, path: u64) -> i64 
             Some(super::proc::Entry::Directory(_))
         ) {
             // The real `/proc` directory stands in wherever an inode is needed.
-            process.cwd = with_fs(&process.cred, |fs| fs.lookup(ROOT, "/proc", true))?;
-            process.proc_cwd = Some(path);
+            let ino = with_fs(&process.cred, |fs| fs.lookup(ROOT, "/proc", true))?;
+            let mut state = process.fs.lock();
+            (state.cwd, state.proc_cwd) = (ino, Some(path));
             return Ok(0);
         }
-        process.proc_cwd = None;
         let start = cwd(process);
         let ino = with_fs(&process.cred, |fs| {
             let ino = fs.lookup(start, &path, true)?;
@@ -532,7 +560,8 @@ pub fn chdir(process: &mut Process, user: &mut dyn UserSpace, path: u64) -> i64 
                 Err(ENOTDIR)
             }
         })?;
-        process.cwd = ino;
+        let mut state = process.fs.lock();
+        (state.cwd, state.proc_cwd) = (ino, None);
         Ok(0)
     })())
 }
@@ -544,7 +573,7 @@ pub fn fchdir(process: &mut Process, fd: u64) -> i64 {
             return Err(ENOTDIR);
         }
         with_fs(&process.cred, |fs| fs.access(file.ino, X))?;
-        process.cwd = file.ino;
+        process.fs.lock().cwd = file.ino;
         Ok(0)
     })())
 }

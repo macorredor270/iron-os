@@ -124,9 +124,11 @@ impl UserSpace for Fake {
 
 fn process() -> Process {
     Process {
-        brk_start: 0x60_0000,
-        brk_end: 0x60_0000,
-        mmap_top: 0x7f00_0000_0000,
+        mm: Arc::new(SpinLock::new(Mm {
+            brk_start: 0x60_0000,
+            brk_end: 0x60_0000,
+            mmap_top: 0x7f00_0000_0000,
+        })),
         ..Process::new(7, "/bin/test")
     }
 }
@@ -954,17 +956,20 @@ fn signal_state_distinguishes_ignored_default_and_caught_actions() {
     let mut state = SignalState::default();
     let default_ignored = (1 << (17 - 1)) | (1 << (18 - 1)) | (1 << (23 - 1));
     assert_eq!(state.ignored_mask() & default_ignored, default_ignored);
-    state.actions[9].handler = 1; // SIGUSR1 explicitly ignored.
-    state.actions[11].handler = 0x1234; // SIGUSR2 caught.
-    state.actions[12].handler = 2; // SIGPIPE caught.
+    state.actions.lock()[9].handler = 1; // SIGUSR1 explicitly ignored.
+    state.actions.lock()[11].handler = 0x1234; // SIGUSR2 caught.
+    state.actions.lock()[12].handler = 2; // SIGPIPE caught.
     let ignored = state.ignored_mask();
     assert_ne!(ignored & (1 << 9), 0);
     assert_eq!(ignored & (1 << 11), 0);
     assert_eq!(ignored & (1 << 12), 0);
+    // The threads of a group see one table; exec leaves them theirs.
+    let sibling = state.clone();
     state.reset_caught_on_exec();
-    assert_eq!(state.actions[9].handler, 1);
-    assert_eq!(state.actions[11].handler, 0);
-    assert_eq!(state.actions[12].handler, 0);
+    assert_eq!(state.actions.lock()[9].handler, 1);
+    assert_eq!(state.actions.lock()[11].handler, 0);
+    assert_eq!(state.actions.lock()[12].handler, 0);
+    assert_eq!(sibling.actions.lock()[11].handler, 0x1234);
 }
 
 #[test]
@@ -1003,7 +1008,7 @@ fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
             ),
             0
         );
-        assert_eq!(process.signals.actions[12].handler, 1);
+        assert_eq!(process.signals.actions.lock()[12].handler, 1);
         let mut previous_handler = [0u8; 8];
         assert!(user.copy_from_user(0x40_0100, &mut previous_handler));
         assert_eq!(u64::from_le_bytes(previous_handler), 0);
@@ -1024,9 +1029,9 @@ fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
             ),
             0
         );
-        assert_eq!(process.signals.actions[9].handler, 0x40_0200);
-        assert_eq!(process.signals.actions[9].restorer, 0x40_0300);
-        assert_eq!(process.signals.actions[9].mask, 1 << 11);
+        assert_eq!(process.signals.actions.lock()[9].handler, 0x40_0200);
+        assert_eq!(process.signals.actions.lock()[9].restorer, 0x40_0300);
+        assert_eq!(process.signals.actions.lock()[9].mask, 1 << 11);
 
         // SA_SIGINFO and SA_ONSTACK are accepted now that delivery supports them.
         let mut advanced = action.clone();
@@ -1043,8 +1048,8 @@ fn signal_actions_and_masks_round_trip_for_64_and_32_bit_abis() {
             ),
             0
         );
-        assert_eq!(process.signals.actions[9].handler, 0x40_0200);
-        assert_ne!(process.signals.actions[9].flags & SA_SIGINFO, 0);
+        assert_eq!(process.signals.actions.lock()[9].handler, 0x40_0200);
+        assert_ne!(process.signals.actions.lock()[9].flags & SA_SIGINFO, 0);
 
         // Block SIGUSR1 while ensuring SIGKILL and SIGSTOP stay unblockable.
         let requested = (1u64 << 9) | SIGKILL_BIT | SIGSTOP_BIT;
@@ -1541,7 +1546,7 @@ fn file_mmap_does_not_adopt_a_range_another_thread_took() {
         .unwrap();
     let path = put_path(&mut user, 0x40_0000, "/raced.so");
     let fd = call(&mut p, &mut user, Sys::Openat, [CWD, path, 0, 0, 0, 0]);
-    let taken = p.mmap_top - 4096;
+    let taken = p.mm.lock().mmap_top - 4096;
     user.raced = Some(taken);
     let address = call(
         &mut p,

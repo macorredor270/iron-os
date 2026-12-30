@@ -364,18 +364,18 @@ pub(super) fn sys_execve(
         Err(e) => return fail_exec(e),
     };
     let who = context.process.cred.clone();
-    let (resolved, final_args, image) =
-        match resolve_program(context.process.cwd, &path, &raw_args, &who) {
-            Ok(res) => res,
-            Err(e) => return fail_exec(e),
-        };
+    let cwd = context.process.fs.lock().cwd;
+    let (resolved, final_args, image) = match resolve_program(cwd, &path, &raw_args, &who) {
+        Ok(res) => res,
+        Err(e) => return fail_exec(e),
+    };
     let arch = platform();
     let abi = arch.abi();
     let arg_refs: Vec<&str> = final_args.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = envs.iter().map(String::as_str).collect();
     // The final binary's bits count: a script's own set-id bits do not.
     let (mode, uid, gid) = vfs::with(|fs| {
-        let ino = fs.lookup(context.process.cwd, &resolved, true)?;
+        let ino = fs.lookup(cwd, &resolved, true)?;
         fs.stat(ino).map(|stat| (stat.mode, stat.uid, stat.gid))
     })
     .and_then(Result::ok)
@@ -389,7 +389,7 @@ pub(super) fn sys_execve(
         &arg_refs,
         &env_refs,
         &mut context.random,
-        context.process.cwd,
+        cwd,
         &who,
         &cred,
     ) {
@@ -422,9 +422,12 @@ pub(super) fn sys_execve(
     context.process.signals.alt_stack_depth = 0;
     context.process.clear_child_tid = 0;
     context.signal_frames.clear();
-    context.process.brk_start = loaded.brk;
-    context.process.brk_end = loaded.brk;
-    context.process.mmap_top = loaded.mmap_top;
+    // A new cursor, not a store: a vfork child still shares its parent's.
+    context.process.mm = Arc::new(SpinLock::new(linux::Mm {
+        brk_start: loaded.brk,
+        brk_end: loaded.brk,
+        mmap_top: loaded.mmap_top,
+    }));
     context.process.executable = resolved.clone();
     // H7.6: the policy follows the executable, not the parent process.
     context.process.sandbox = sandbox;

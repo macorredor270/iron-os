@@ -162,7 +162,7 @@ pub(super) fn absolute(process: &Process, dirfd: u64, path: String) -> String {
         return path;
     }
     let directory = if dirfd as i32 == AT_FDCWD {
-        process.proc_cwd.clone()
+        process.fs.lock().proc_cwd.clone()
     } else {
         process.files.lock().get(dirfd).ok().and_then(|file| {
             // A `/proc` directory keeps its own path in the first line.

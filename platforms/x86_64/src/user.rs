@@ -380,6 +380,8 @@ fn map_number(number: u64) -> Sys {
         217 => Sys::Getdents64,
         257 => Sys::Openat,
         258 => Sys::Mkdirat,
+        86 => Sys::Link,
+        265 => Sys::Linkat,
         263 => Sys::Unlinkat,
         264 => Sys::Renameat,
         266 => Sys::Symlinkat,

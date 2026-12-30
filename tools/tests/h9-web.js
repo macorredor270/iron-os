@@ -124,6 +124,18 @@ console.log(require('react-dom/server').renderToString(createElement('b', null, 
         await serves('node_modules/vite/bin/vite.js', ['--port', '5181', '--host', '127.0.0.1'],
             'http://127.0.0.1:5181/main.jsx', 'REACT-MARK');
     },
+    // H12: the published package answers without signing in.
+    async claude() {
+        env.DISABLE_AUTOUPDATER = '1';
+        env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+        await npm('install', '@anthropic-ai/claude-code');
+        // npm 12 does not run install scripts unasked; this one puts the native
+        // binary of the platform in place of the placeholder.
+        await run(process.execPath, ['node_modules/@anthropic-ai/claude-code/install.cjs']);
+        const claude = path.join(dir, 'node_modules/.bin/claude');
+        assert.match(await run(claude, ['--version']), /Claude Code/);
+        assert.match(await run(claude, ['--help']), /Usage: claude/);
+    },
     async next() {
         await npm('install', 'next', 'react', 'react-dom');
         file('app/layout.js', 'export default function L({ children }) { return <html><body>{children}</body></html>; }');

@@ -201,6 +201,7 @@ mod nr {
     pub const MKDIRAT: usize = 258;
     pub const FSTATAT: usize = 262;
     pub const UNLINKAT: usize = 263;
+    pub const LINKAT: usize = 265;
     pub const RENAMEAT: usize = 264;
     pub const SYMLINKAT: usize = 266;
     pub const READLINKAT: usize = 267;
@@ -277,6 +278,7 @@ mod nr {
     pub const MKDIRAT: usize = 296;
     pub const FSTATAT64: usize = 300;
     pub const UNLINKAT: usize = 301;
+    pub const LINKAT: usize = 303;
     pub const RENAMEAT: usize = 302;
     pub const SYMLINKAT: usize = 304;
     pub const READLINKAT: usize = 305;
@@ -296,6 +298,7 @@ mod nr {
     pub const IOCTL: usize = 29;
     pub const MKDIRAT: usize = 34;
     pub const UNLINKAT: usize = 35;
+    pub const LINKAT: usize = 37;
     pub const SYMLINKAT: usize = 36;
     pub const RENAMEAT: usize = 38;
     pub const CHDIR: usize = 49;
@@ -896,6 +899,27 @@ pub fn renameat(old_dirfd: isize, old: &str, new_dirfd: isize, new: &str) -> Res
         })
     })
     .map(|_| ())
+}
+
+pub fn linkat(old_dirfd: isize, old: &str, new_dirfd: isize, new: &str) -> Result<(), i64> {
+    with_cstr(old, |old_ptr| {
+        with_cstr(new, |new_ptr| {
+            // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments
+            // refer to live buffers sized as the syscall expects.
+            check(unsafe {
+                syscall6(
+                    nr::LINKAT,
+                    old_dirfd as usize,
+                    old_ptr as usize,
+                    new_dirfd as usize,
+                    new_ptr as usize,
+                    0,
+                    0,
+                )
+            })
+        })
+        .map(|_| ())
+    })
 }
 
 pub fn symlinkat(target: &str, new_dirfd: isize, linkpath: &str) -> Result<(), i64> {
@@ -1601,14 +1625,23 @@ pub fn execve(path: &str, argv: &[&str], envp: &[&str]) -> i64 {
 }
 
 pub fn mmap_anon(len: usize, prot: usize) -> Result<usize, i64> {
-    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    mmap_at(0, len, prot, MAP_PRIVATE | MAP_ANONYMOUS)
+}
+
+/// Anonymous memory at exactly `address`, replacing what was mapped there.
+pub fn mmap_fixed(address: usize, len: usize, prot: usize) -> Result<usize, i64> {
+    const MAP_FIXED: usize = 0x10;
+    mmap_at(address, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED)
+}
+
+fn mmap_at(address: usize, len: usize, prot: usize, flags: usize) -> Result<usize, i64> {
     #[cfg(target_arch = "x86")]
     let nr_mmap = nr::MMAP2;
     #[cfg(not(target_arch = "x86"))]
     let nr_mmap = nr::MMAP;
     // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
     // integers.
-    check(unsafe { syscall6(nr_mmap, 0, len, prot, flags, usize::MAX, 0) })
+    check(unsafe { syscall6(nr_mmap, address, len, prot, flags, usize::MAX, 0) })
 }
 
 pub fn mprotect(addr: usize, len: usize, prot: usize) -> Result<(), i64> {
