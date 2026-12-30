@@ -94,3 +94,6 @@ opt-level = 3
 
 [profile.release.package.iron-browser-core]
 opt-level = 3
+
+[profile.release.package.iron-browser-iron]
+opt-level = 3

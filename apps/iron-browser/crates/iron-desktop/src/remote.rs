@@ -421,7 +421,12 @@ impl Page {
                 self.old.clear();
                 self.old.extend_from_slice(&c.pixels);
                 self.gui.frame_into(c);
-                damage::changes(c.width, &self.old, &c.pixels)
+                let mut rects = damage::changes(c.width, &self.old, &c.pixels);
+                // Whole rows travel in one piece; parts of them, one by one.
+                for r in rects.iter_mut().filter(|r| r.w * 2 > width) {
+                    (r.x, r.w) = (0, width);
+                }
+                rects
             }
             slot => {
                 *slot = Some(self.gui.frame());

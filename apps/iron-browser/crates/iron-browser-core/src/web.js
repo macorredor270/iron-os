@@ -1395,7 +1395,13 @@
   var scheduling = {
     setTimeout: function (f, delay) { return addTimer(f, delay, false, Array.from(arguments).slice(2)); },
     setInterval: function (f, delay) { return addTimer(f, delay, true, Array.from(arguments).slice(2)); },
-    requestAnimationFrame: function (f) { return addTimer(f, 16, false, null); },
+    // On a fixed 60 Hz grid: 16 ms after the last frame *ended* would add the
+    // time each frame takes, and a page that needs 13 ms would run at 34.
+    // Whole milliseconds may fire a little before the line: that one is done.
+    requestAnimationFrame: function (f) {
+      var period = 1000 / 60, line = Math.floor((clock + 2) / period) + 1;
+      return addTimer(f, Math.round(line * period) - clock, false, null);
+    },
     requestIdleCallback: function (f) {
       return addTimer(function () { f({ didTimeout: false, timeRemaining: function () { return 50; } }); }, 1, false, []);
     },

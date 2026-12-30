@@ -8,10 +8,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use iron_browser_core::browser::KeyDecoder;
 use iron_browser_core::gui::{Event, Gui};
+use iron_browser_core::layout::Rect;
 use iron_browser_core::paint::Canvas;
 use iron_browser_core::tabs::Shortcut;
 use iron_desktop::keys::{Chords, SUPER};
-use iron_browser_core::layout::Rect;
 use iron_rt::sys;
 
 #[cfg(target_arch = "x86_64")]
@@ -62,6 +62,42 @@ fn pwrite(fd: usize, data: &[u8], offset: u64) -> bool {
         done += r as usize;
     }
     true
+}
+
+/// RGB bytes to the device's BGRx.
+fn to_xrgb(src: &[u8], out: &mut [u8]) {
+    #[allow(unused_mut)]
+    let mut done = 0;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 9) != 0 {
+        // SAFETY: the processor has SSSE3, just checked.
+        done = unsafe { to_xrgb_ssse3(src, out) };
+    }
+    let rest = src[done * 3..].as_chunks::<3>().0;
+    for (px, d) in rest.iter().zip(out[done * 4..].as_chunks_mut::<4>().0) {
+        *d = [px[2], px[1], px[0], 0];
+    }
+}
+
+/// Four pixels at a time; returns how many were converted.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[target_feature(enable = "ssse3")]
+fn to_xrgb_ssse3(src: &[u8], out: &mut [u8]) -> usize {
+    use core::arch::x86_64::{_mm_loadu_si128, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128};
+    let order = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    let mut n = 0;
+    while (n + 4) * 4 <= out.len() && n * 3 + 16 <= src.len() {
+        // SAFETY: 16 bytes are left in both, checked above; unaligned accesses.
+        unsafe {
+            let px = _mm_loadu_si128(src.as_ptr().add(n * 3).cast());
+            _mm_storeu_si128(
+                out.as_mut_ptr().add(n * 4).cast(),
+                _mm_shuffle_epi8(px, order),
+            );
+        }
+        n += 4;
+    }
+    n
 }
 
 pub(crate) struct Screen {
@@ -174,7 +210,12 @@ impl Screen {
             self.base = self.height - self.base; // the hidden picture
         }
         let behind = core::mem::take(&mut self.behind);
-        for r in behind.iter().chain(&damage) {
+        let covered = |r: &Rect| {
+            damage.iter().any(|d| {
+                d.x <= r.x && d.y <= r.y && r.x + r.w <= d.x + d.w && r.y + r.h <= d.y + d.h
+            })
+        };
+        for r in behind.iter().filter(|r| !covered(r)).chain(&damage) {
             self.put_rect(
                 canvas,
                 r.x as usize,
@@ -204,18 +245,23 @@ impl Screen {
         if x >= x1 || y >= y1 {
             return;
         }
+        // Whole rows go out in one piece; parts of them, one by one.
+        let whole = self.pitch == self.width * 4 && canvas.width == self.width;
+        let (x, x1) = if whole && (x1 - x) * 2 > self.width {
+            (0, self.width)
+        } else {
+            (x, x1)
+        };
         // Rows that fill the pitch are contiguous on the device: send them
-        // in bands. Others take one write each.
-        let band = if (x1 - x) * 4 == self.pitch { 16 } else { 1 };
+        // in bands that fit the processor's cache. Others take one write each.
+        let band = if (x1 - x) * 4 == self.pitch { 32 } else { 1 };
         let mut row = y;
         while row < y1 {
             let end = (row + band).min(y1);
-            self.bytes.clear();
-            for r in row..end {
+            self.bytes.resize((end - row) * (x1 - x) * 4, 0);
+            for (r, out) in (row..end).zip(self.bytes.chunks_exact_mut((x1 - x) * 4)) {
                 let src = &canvas.pixels[(r * canvas.width + x) * 3..(r * canvas.width + x1) * 3];
-                for px in src.as_chunks::<3>().0 {
-                    self.bytes.extend_from_slice(&[px[2], px[1], px[0], 0]);
-                }
+                to_xrgb(src, out);
             }
             pwrite(
                 self.fd,

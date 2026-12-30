@@ -62,6 +62,8 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 const MAX_FILES: usize = 1024;
 /// Largest single read/write handled at once.
 const MAX_TRANSFER: usize = 1 << 20;
+/// Piece of a long transfer that is copied at a time.
+const COPY_CHUNK: usize = 64 << 10;
 
 const O_ACCMODE: u32 = 3;
 const O_WRONLY: u32 = 1;
@@ -982,6 +984,26 @@ pub fn read(
         {
             return Err(ESPIPE);
         }
+        if length as usize > COPY_CHUNK && file.is_regular() && file.snapshot.is_none() {
+            // Through a buffer that stays in the processor's cache.
+            let mut done = 0;
+            while done < length {
+                let part = (length - done).min(COPY_CHUNK as u64);
+                let data = read_file(process, user, &file, part as usize, at.map(|a| a + done))?;
+                if !user.copy_to_user(address + done, &data) {
+                    return if done > 0 {
+                        Ok(done as i64)
+                    } else {
+                        Err(EFAULT)
+                    };
+                }
+                done += data.len() as u64;
+                if (data.len() as u64) < part {
+                    break;
+                }
+            }
+            return Ok(done as i64);
+        }
         let data = read_file(process, user, &file, length as usize, at)?;
         if user.copy_to_user(address, &data) {
             Ok(data.len() as i64)
@@ -1007,12 +1029,61 @@ pub fn write(
             return Err(ESPIPE);
         }
         let length = (length as usize).min(MAX_TRANSFER);
-        let mut data = vec![0u8; length];
-        if !user.copy_from_user(address, &mut data) {
-            return Err(EFAULT);
+        if file.device == Some(Device::Framebuffer) {
+            let mut offset = file.offset.lock();
+            let position = at.unwrap_or(*offset);
+            let Some(pixels) = crate::fb::direct(position, length) else {
+                drop(offset);
+                return write_whole(process, user, &file, address, length, at);
+            };
+            if !user.copy_from_user(address, pixels) {
+                return Err(EFAULT);
+            }
+            if at.is_none() {
+                *offset = position + pixels.len() as u64;
+            }
+            return Ok(pixels.len() as i64);
         }
-        Ok(write_file(process, user, &file, &data, at)? as i64)
+        if length > COPY_CHUNK
+            && file.is_regular()
+            && file.snapshot.is_none()
+            && *file.flags.lock() & O_APPEND == 0
+        {
+            let mut data = vec![0u8; COPY_CHUNK];
+            let mut done = 0;
+            while done < length {
+                let part = &mut data[..(length - done).min(COPY_CHUNK)];
+                let written = if user.copy_from_user(address + done as u64, part) {
+                    write_file(process, user, &file, part, at.map(|a| a + done as u64))
+                } else {
+                    Err(EFAULT)
+                };
+                match written {
+                    Ok(n) if n > 0 => done += n,
+                    Ok(_) => break,
+                    Err(_) if done > 0 => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(done as i64);
+        }
+        write_whole(process, user, &file, address, length, at)
     })())
+}
+
+fn write_whole(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    file: &OpenFile,
+    address: u64,
+    length: usize,
+    at: Option<u64>,
+) -> Result<i64, i64> {
+    let mut data = vec![0u8; length];
+    if !user.copy_from_user(address, &mut data) {
+        return Err(EFAULT);
+    }
+    Ok(write_file(process, user, file, &data, at)? as i64)
 }
 
 /// `readv`/`writev`: `vector` points to `count` iovecs of two words.

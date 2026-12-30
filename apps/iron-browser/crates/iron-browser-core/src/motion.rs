@@ -8,7 +8,7 @@ use iron_dom::NodeId;
 use iron_layout::{Layout, LayoutBox};
 
 /// Milliseconds between frames; the renderer is software.
-pub(crate) const MOTION_MS: u64 = 33;
+pub(crate) const MOTION_MS: u64 = 16;
 
 /// shortcut: boxes followed on one page, the rest stay still.
 const MAX_MOVING: usize = 256;

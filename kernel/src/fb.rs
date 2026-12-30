@@ -176,6 +176,21 @@ pub fn release() {
     }
 }
 
+/// The pixels at byte `offset`, up to `length` bytes, to be written without a
+/// copy in between. `None` when they need converting or are out of range.
+pub fn direct(offset: u64, length: usize) -> Option<&'static mut [u8]> {
+    let st = FB.lock();
+    let a = st.adapter?;
+    let size = a.info.pitch as u64 * a.info.height as u64 * u64::from(a.pictures());
+    if offset >= size || SWAP_RED_BLUE.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let n = (length as u64).min(size - offset) as usize;
+    // SAFETY: device memory mapped for good, in range; programs that write the
+    // same pixels at once only mix colours.
+    Some(unsafe { core::slice::from_raw_parts_mut((a.base + offset as usize) as *mut u8, n) })
+}
+
 /// Copies `data` to the framebuffer at byte `offset`; returns the count.
 pub fn write(offset: u64, data: &[u8]) -> usize {
     let st = FB.lock();

@@ -6,71 +6,156 @@
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
 
-/// # Safety
-///
-/// `destination` must be valid for writes of `count` bytes.
-#[cfg_attr(not(test), unsafe(no_mangle))]
-pub unsafe extern "C" fn memset(destination: *mut c_void, value: i32, count: usize) -> *mut c_void {
-    let destination = destination.cast::<u8>();
-    for index in 0..count {
-        // SAFETY: caller guarantees both pointers are valid for `count` bytes (C mem* contract)
-        // and `index < count`.
-        unsafe { write_volatile(destination.add(index), value as u8) };
+/// Fills `n` bytes. The string instructions move a cache line at a time.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn fill(d: *mut u8, value: u8, n: usize) {
+    // SAFETY: the caller gives `n` writable bytes; the direction flag is clear (ABI).
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("rep stosb", inout("rcx") n => _, inout("rdi") d => _,
+            in("al") value, options(nostack, preserves_flags));
+        #[cfg(target_arch = "x86")]
+        core::arch::asm!("rep stosb", inout("ecx") n => _, inout("edi") d => _,
+            in("al") value, options(nostack, preserves_flags));
     }
-    destination.cast::<c_void>()
+}
+
+/// Copies `n` bytes upwards.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn copy_up(d: *mut u8, s: *const u8, n: usize) {
+    // SAFETY: the caller gives `n` valid bytes at both; the direction flag is clear
+    // (ABI). On x86-32 the compiler keeps `esi` for itself, so it is swapped.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("rep movsb", inout("rcx") n => _, inout("rdi") d => _,
+            inout("rsi") s => _, options(nostack, preserves_flags));
+        #[cfg(target_arch = "x86")]
+        core::arch::asm!("xchg esi, {s}", "rep movsb", "xchg esi, {s}",
+            s = inout(reg) s => _, inout("ecx") n => _, inout("edi") d => _,
+            options(nostack, preserves_flags));
+    }
+}
+
+/// Fills `n` bytes, whole aligned words where it can: with the MMU off, memory
+/// takes no unaligned access.
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[inline(always)]
+unsafe fn fill(d: *mut u8, value: u8, n: usize) {
+    let word = usize::from_ne_bytes([value; size_of::<usize>()]);
+    let mut i = 0;
+    // SAFETY: every write is below `n`, and word writes are aligned.
+    unsafe {
+        while i < n && !(d as usize + i).is_multiple_of(size_of::<usize>()) {
+            write_volatile(d.add(i), value);
+            i += 1;
+        }
+        while i + size_of::<usize>() <= n {
+            write_volatile(d.add(i).cast::<usize>(), word);
+            i += size_of::<usize>();
+        }
+        while i < n {
+            write_volatile(d.add(i), value);
+            i += 1;
+        }
+    }
+}
+
+/// Copies `n` bytes upwards, whole words when both ends can be aligned.
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[inline(always)]
+unsafe fn copy_up(d: *mut u8, s: *const u8, n: usize) {
+    const W: usize = size_of::<usize>();
+    let mut i = 0;
+    // SAFETY: every access is below `n`, and word accesses are aligned.
+    unsafe {
+        if (d as usize ^ s as usize).is_multiple_of(W) {
+            while i < n && !(d as usize + i).is_multiple_of(W) {
+                write_volatile(d.add(i), read_volatile(s.add(i)));
+                i += 1;
+            }
+            while i + 4 * W <= n {
+                let (from, to) = (s.add(i).cast::<usize>(), d.add(i).cast::<usize>());
+                let words = [
+                    read_volatile(from),
+                    read_volatile(from.add(1)),
+                    read_volatile(from.add(2)),
+                    read_volatile(from.add(3)),
+                ];
+                write_volatile(to, words[0]);
+                write_volatile(to.add(1), words[1]);
+                write_volatile(to.add(2), words[2]);
+                write_volatile(to.add(3), words[3]);
+                i += 4 * W;
+            }
+        }
+        while i < n {
+            write_volatile(d.add(i), read_volatile(s.add(i)));
+            i += 1;
+        }
+    }
 }
 
 /// # Safety
-///
-/// `destination` must be valid for writes and `source` for reads of `count` bytes, and the regions must not overlap.
+/// `destination` must be valid for `count` bytes.
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub unsafe extern "C" fn memset(destination: *mut c_void, value: i32, count: usize) -> *mut c_void {
+    // SAFETY: same contract.
+    unsafe { fill(destination.cast(), value as u8, count) };
+    destination
+}
+
+/// # Safety
+/// Both pointers must be valid for `count` bytes, without overlap.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn memcpy(
     destination: *mut c_void,
     source: *const c_void,
     count: usize,
 ) -> *mut c_void {
-    let destination_bytes = destination.cast::<u8>();
-    let source_bytes = source.cast::<u8>();
-    for index in 0..count {
-        // SAFETY: caller guarantees both pointers are valid for `count` bytes (C mem* contract)
-        // and `index < count`.
-        let byte = unsafe { read_volatile(source_bytes.add(index)) };
-        // SAFETY: caller guarantees both pointers are valid for `count` bytes (C mem* contract)
-        // and `index < count`.
-        unsafe { write_volatile(destination_bytes.add(index), byte) };
-    }
+    // SAFETY: same contract.
+    unsafe { copy_up(destination.cast(), source.cast(), count) };
     destination
 }
 
 /// # Safety
-///
-/// `destination` must be valid for writes and `source` for reads of `count` bytes; the regions may overlap.
+/// Both pointers must be valid for `count` bytes; they may overlap.
 #[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn memmove(
     destination: *mut c_void,
     source: *const c_void,
     count: usize,
 ) -> *mut c_void {
-    let destination_bytes = destination.cast::<u8>();
-    let source_bytes = source.cast::<u8>();
-    let destination_address = destination as usize;
-    let source_address = source as usize;
-    if destination_address <= source_address
-        || destination_address >= source_address.saturating_add(count)
-    {
-        // SAFETY: same contract as this function: valid pointers for `count` bytes.
-        unsafe { memcpy(destination, source, count) }
-    } else {
-        for index in (0..count).rev() {
-            // SAFETY: caller guarantees both pointers are valid for `count` bytes (C mem*
-            // contract) and `index < count`.
-            let byte = unsafe { read_volatile(source_bytes.add(index)) };
-            // SAFETY: caller guarantees both pointers are valid for `count` bytes (C mem*
-            // contract) and `index < count`.
-            unsafe { write_volatile(destination_bytes.add(index), byte) };
+    let (d, s) = (destination.cast::<u8>(), source.cast::<u8>());
+    let ahead = (d as usize).wrapping_sub(s as usize);
+    // SAFETY: valid for `count` bytes (contract). Going up is right unless the
+    // destination starts inside the source; then the copy goes down.
+    unsafe {
+        if ahead >= count {
+            copy_up(d, s, count);
+        } else if ahead > 0 {
+            const W: usize = size_of::<usize>();
+            let mut i = count;
+            // Words may go down when they do not overlap each other.
+            if ahead.is_multiple_of(W) {
+                while i > 0 && !(d as usize + i).is_multiple_of(W) {
+                    i -= 1;
+                    write_volatile(d.add(i), read_volatile(s.add(i)));
+                }
+                while i >= W {
+                    i -= W;
+                    let word = read_volatile(s.add(i).cast::<usize>());
+                    write_volatile(d.add(i).cast::<usize>(), word);
+                }
+            }
+            while i > 0 {
+                i -= 1;
+                write_volatile(d.add(i), read_volatile(s.add(i)));
+            }
         }
-        destination
     }
+    destination
 }
 
 /// # Safety
