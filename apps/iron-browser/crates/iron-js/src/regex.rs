@@ -484,6 +484,13 @@ fn case_variants(code: u32) -> Vec<u32> {
     let Some(c) = char::from_u32(code) else {
         return vec![code];
     };
+    // Of ASCII, only these two have partners further away.
+    if c.is_ascii() && !matches!(c, 'k' | 'K' | 's' | 'S') {
+        return match c.is_ascii_alphabetic() {
+            true => vec![code, code ^ 32],
+            false => vec![code],
+        };
+    }
     if let Some(orbit) = ORBITS.iter().find(|orbit| orbit.contains(c)) {
         return orbit.chars().map(u32::from).collect();
     }
@@ -508,6 +515,13 @@ fn case_variants(code: u32) -> Vec<u32> {
 }
 
 fn same_letter(a: u32, b: u32, unicode: bool) -> bool {
+    if a < 128 && b < 128 {
+        return a == b || a ^ b == 32 && matches!(a | 32, 0x61..=0x7a);
+    }
+    // ASCII has partners outside of it only with full folding.
+    if !unicode && (a < 128 || b < 128) {
+        return false;
+    }
     // Only full Unicode folding links these to another letter.
     let unicode_only = |c| {
         matches!(

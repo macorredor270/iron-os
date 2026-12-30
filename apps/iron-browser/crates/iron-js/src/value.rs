@@ -579,6 +579,40 @@ pub enum Slot {
     Accessor(Option<Value>),
 }
 
+/// The named properties of the objects that are not plain, by the object: asked
+/// for each time an array or a node is read, so finding out takes no search.
+#[derive(Debug, Clone, Default)]
+struct Extras(Vec<Option<Box<PlainObject>>>);
+
+impl Extras {
+    #[inline]
+    fn get(&self, id: ObjId) -> Option<&PlainObject> {
+        self.0.get(id as usize)?.as_deref()
+    }
+
+    fn get_mut(&mut self, id: ObjId) -> Option<&mut PlainObject> {
+        self.0.get_mut(id as usize)?.as_deref_mut()
+    }
+
+    /// Those of `id`, none yet if it had none.
+    fn make(&mut self, id: ObjId) -> &mut PlainObject {
+        let at = id as usize;
+        if at >= self.0.len() {
+            self.0.resize_with(at + 1, || None);
+        }
+        self.0[at].get_or_insert_default()
+    }
+
+    /// Forgets those of the objects without a mark.
+    fn keep(&mut self, marks: &[bool]) {
+        for (fields, marked) in self.0.iter_mut().zip(marks) {
+            if !marked {
+                *fields = None;
+            }
+        }
+    }
+}
+
 /// The built-in prototypes, always the first objects of a heap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Proto {
@@ -1013,7 +1047,7 @@ pub struct Heap {
     pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
     /// Named properties of arrays, dates and the like, which seldom have any.
-    extras: BTreeMap<ObjId, PlainObject>,
+    extras: Extras,
     /// Sloppy mapped `arguments` objects: maps element index -> parameter slot in `ScopeEnv`.
     mapped_args: BTreeMap<ObjId, (Rc<ScopeEnv>, Vec<Option<u16>>)>,
     /// The lowest and the highest of them.
@@ -1053,7 +1087,7 @@ impl Heap {
             typed_getters: Default::default(),
             buffer_bytes: 0,
             objects: Vec::new(),
-            extras: BTreeMap::new(),
+            extras: Extras::default(),
             mapped_args: BTreeMap::new(),
             mapped_ids: (ObjId::MAX, 0),
             bare: Cell::new(None),
@@ -1349,7 +1383,7 @@ impl Heap {
                 collected += 1;
             }
         }
-        self.extras.retain(|id, _| marks[*id as usize]);
+        self.extras.keep(&marks);
         self.mapped_args.retain(|id, _| marks[*id as usize]);
         self.mapped_ids = match (
             self.mapped_args.keys().next(),
@@ -1516,7 +1550,7 @@ impl Heap {
             | Object::Function { props: fields, .. }
             | Object::Native { props: fields, .. } => fields.props.id(),
             Object::Proxy { .. } => return None,
-            _ => self.extras.get(&id).map_or(0, |fields| fields.props.id()),
+            _ => self.extras.get(id).map_or(0, |fields| fields.props.id()),
         })
     }
 
@@ -1903,7 +1937,7 @@ impl Heap {
             Object::Plain(fields)
             | Object::Function { props: fields, .. }
             | Object::Native { props: fields, .. } => Some(fields),
-            _ => self.extras.get(&id),
+            _ => self.extras.get(id),
         }
     }
 
@@ -1914,7 +1948,7 @@ impl Heap {
             | Object::Native { props: fields, .. } => Some(fields),
             Object::Symbol { .. } => None,
             // A proxy keeps here only the private members defined on it.
-            _ => Some(self.extras.entry(id).or_default()),
+            _ => Some(self.extras.make(id)),
         }
     }
 
@@ -1943,7 +1977,7 @@ impl Heap {
                 None if key == "length" => {
                     let writable = self
                         .extras
-                        .get(&id)
+                        .get(id)
                         .is_none_or(|fields| fields.props.get("$fixed").is_none());
                     (count(elements.len()), Attr { writable, ..LENGTH })
                 }
@@ -2103,7 +2137,7 @@ impl Heap {
 
     /// Whether an array has anything besides its elements, accessors included.
     pub(crate) fn has_extras(&self, id: ObjId) -> bool {
-        self.extras.contains_key(&id)
+        self.extras.get(id).is_some()
     }
 
     /// Whether no prototype of `id` has an index property: a hole is then absent.
@@ -2131,7 +2165,7 @@ impl Heap {
     fn are_bare(&self, id: ObjId) -> bool {
         self.chain(id).skip(1).all(|owner| {
             let (elements, named) = match self.get(owner) {
-                Some(Object::Array(elements)) => (elements.len(), self.extras.get(&owner)),
+                Some(Object::Array(elements)) => (elements.len(), self.extras.get(owner)),
                 Some(Object::Plain(plain)) if self.primitive_of(owner).is_none() => {
                     (0, Some(plain))
                 }
@@ -2267,7 +2301,7 @@ impl Heap {
             && let Some(index) = array_index(key).filter(|index| *index < MAX_ARRAY)
         {
             if attr == Attr::data() {
-                if let Some(fields) = self.extras.get_mut(&id) {
+                if let Some(fields) = self.extras.get_mut(id) {
                     fields.remove(key);
                 }
             } else {
@@ -2277,7 +2311,7 @@ impl Heap {
                     elements.resize(index + 1, Value::Tdz);
                 }
                 let root = self.root.clone();
-                let fields = self.extras.entry(id).or_default();
+                let fields = self.extras.make(id);
                 fields.drop_accessor(key);
                 fields.props.put(
                     key,
@@ -2318,7 +2352,7 @@ impl Heap {
             return true;
         }
         // An element kept by name is written like any other property.
-        if self.extras.get(&id).is_some_and(|fields| {
+        if self.extras.get(id).is_some_and(|fields| {
             array_index(key).is_some() && fields.props.position(key).is_some()
         }) {
             return false;
@@ -2362,7 +2396,7 @@ impl Heap {
             return false;
         }
         let mut length = length.min(MAX_ARRAY);
-        let Some(fields) = self.extras.get(&id) else {
+        let Some(fields) = self.extras.get(id) else {
             return false;
         };
         let mut gone: Vec<(usize, Rc<str>, bool)> = fields
@@ -2379,7 +2413,7 @@ impl Heap {
                 length = index + 1;
                 break;
             }
-            if let Some(fields) = self.extras.get_mut(&id) {
+            if let Some(fields) = self.extras.get_mut(id) {
                 fields.remove(&name);
             }
         }
@@ -2488,7 +2522,7 @@ impl Heap {
             let Some(slot) = slot else { continue };
             let val = env.get(slot);
             let key = index.to_string();
-            if let Some(fields) = self.extras.get_mut(&id)
+            if let Some(fields) = self.extras.get_mut(id)
                 && let Some((stored, _)) = fields.props.get_mut(&key)
                 && !matches!(stored, Value::Tdz)
             {
@@ -2506,7 +2540,7 @@ impl Heap {
         let Some(val) = self.mapped_get(id, index) else {
             return;
         };
-        if let Some(fields) = self.extras.get_mut(&id)
+        if let Some(fields) = self.extras.get_mut(id)
             && let Some((stored, _)) = fields.props.get_mut(key)
             && !matches!(stored, Value::Tdz)
         {
@@ -2521,7 +2555,7 @@ impl Heap {
 
     pub(crate) fn is_arguments(&self, id: ObjId) -> bool {
         self.extras
-            .get(&id)
+            .get(id)
             .is_some_and(|fields| fields.props.get("$arguments").is_some())
     }
 
@@ -2617,7 +2651,7 @@ impl Heap {
         {
             *slot = Value::Tdz;
             // An accessor at that index goes with it.
-            if let Some(fields) = self.extras.get_mut(&id) {
+            if let Some(fields) = self.extras.get_mut(id) {
                 fields.remove(key);
             }
             self.mapped_unmap(id, index);
@@ -2729,18 +2763,20 @@ impl Heap {
 
 /// `"12"` is an array index; `"1.2"`, `"-1"` and `"01"` are not.
 pub fn array_index(key: &str) -> Option<usize> {
-    if key.is_empty() || key.len() > 10 {
+    let bytes = key.as_bytes();
+    // Most keys are names, which the first byte tells.
+    if !bytes.first()?.is_ascii_digit() || bytes.len() > 10 {
         return None;
     }
-    if key.len() > 1 && key.starts_with('0') {
+    if bytes.len() > 1 && bytes[0] == b'0' {
         return None;
     }
     let mut value = 0usize;
-    for c in key.chars() {
-        if !c.is_ascii_digit() {
+    for byte in bytes {
+        if !byte.is_ascii_digit() {
             return None;
         }
-        value = value * 10 + (c as u8 - b'0') as usize;
+        value = value * 10 + usize::from(byte - b'0');
     }
     // `2**32 - 1` is a name like any other.
     (value < 0xffff_ffff).then_some(value)
