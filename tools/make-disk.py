@@ -2,7 +2,7 @@
 """Builds the IRON OS disk image with the Guardian (layout: guardian/src/store.rs).
 
 LBA 0 MBR, LBA 1.. Guardian, LBA 2048 Guardian zone (table, password record,
-protected kernels), LBA 34816 system area (table, active kernels).
+protected kernels), LBA 43008 system area (table, active kernels).
 """
 import argparse
 import hashlib
@@ -11,9 +11,9 @@ from pathlib import Path
 
 SECTOR = 512
 ZONE_LBA = 2048
-ZONE_SECTORS = 32768
+ZONE_SECTORS = 40960
 SYSTEM_LBA = ZONE_LBA + ZONE_SECTORS
-SLOT_SECTORS = 8192
+SLOT_SECTORS = 10240
 FIRST_SLOT = 8
 MBR_LIMIT = (0x80000 - 0x10000) // SECTOR
 

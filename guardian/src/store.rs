@@ -3,9 +3,9 @@
 //! ```text
 //! LBA 0            IRON OS MBR (loads the Guardian)
 //! LBA 1..          Guardian image
-//! LBA 2048         Guardian zone (16 MiB): table "IRONGRD1", password
+//! LBA 2048         Guardian zone (20 MiB): table "IRONGRD1", password
 //!                  record "IRONPWD1", protected (known-good) kernels
-//! LBA 34816        System area: table "IRONSYS1" and the active kernels,
+//! LBA 43008        System area: table "IRONSYS1" and the active kernels,
 //!                  which IRON OS's root may replace
 //! ```
 //! A table is one sector: magic[8], version u32, count u32, then up to 7
@@ -19,10 +19,10 @@ use alloc::vec::Vec;
 use iron_core::crypto::{constant_time_eq, hmac, sha256::Sha256};
 
 pub const ZONE_LBA: u64 = 2048;
-pub const ZONE_SECTORS: u64 = 32768;
+pub const ZONE_SECTORS: u64 = 40960;
 pub const SYSTEM_LBA: u64 = ZONE_LBA + ZONE_SECTORS;
-/// Each kernel slot in the system area: 4 MiB.
-pub const SLOT_SECTORS: u64 = 8192;
+/// Each kernel slot in the system area: 5 MiB.
+pub const SLOT_SECTORS: u64 = 10240;
 pub const FIRST_SLOT: u64 = 8;
 pub const ZONE_MAGIC: &[u8; 8] = b"IRONGRD1";
 pub const SYSTEM_MAGIC: &[u8; 8] = b"IRONSYS1";

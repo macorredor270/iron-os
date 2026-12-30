@@ -21,11 +21,11 @@ guardian = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guardian)
 
 SECTOR = 512
-ZONE_LBA, SYSTEM_LBA = 2048, 34816
-DATA_LBA, DATA_SECTORS = 65536, 32768
-EBR_LBA, LOGICAL_LBA, LOGICAL_SECTORS = 100_000, 102_048, 4096
-STORE_LBA = ZONE_LBA + 16392
-SLOT = (32768 - 16392) // 2
+ZONE_LBA, SYSTEM_LBA = 2048, 43008
+DATA_LBA, DATA_SECTORS = 75776, 32768
+EBR_LBA, LOGICAL_LBA, LOGICAL_SECTORS = 110_000, 112_048, 4096
+STORE_LBA = ZONE_LBA + 20488
+SLOT = (40960 - 20488) // 2
 
 
 def read(disk, lba, sectors):
@@ -50,7 +50,7 @@ def state(disk):
     kernels = b""
     for index in range(2):  # the slots' unused tail is not part of the system
         lba, size = struct.unpack_from("<II", table, 16 + index * 64 + 16)
-        kernels += read(disk, lba, 8192)[:size]
+        kernels += read(disk, lba, 10240)[:size]
     parts = (read(disk, 0, 1), table + kernels, read(disk, DATA_LBA, DATA_SECTORS),
              read(disk, EBR_LBA, 1), read(disk, LOGICAL_LBA, LOGICAL_SECTORS))
     return [hashlib.sha256(part).hexdigest() for part in parts]
@@ -105,7 +105,7 @@ def main():
         write(disk, EBR_LBA * SECTOR, noise(SECTOR))
         write(disk, LOGICAL_LBA * SECTOR, noise(LOGICAL_SECTORS * SECTOR))
         write(disk, DATA_LBA * SECTOR, noise(DATA_SECTORS * SECTOR))
-        write(disk, SYSTEM_LBA * SECTOR, noise((8 + 2 * 8192) * SECTOR))
+        write(disk, SYSTEM_LBA * SECTOR, noise((8 + 2 * 10240) * SECTOR))
         machine = terminal(disk)
         try:
             run(machine, "snapshot restore 1", "Nothing written.")

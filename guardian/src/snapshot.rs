@@ -15,7 +15,7 @@
 //!          compressed unless packed is 0. Zero blocks are not stored.
 //! ```
 //!
-//! shortcut: about 4 MiB of compressed data per snapshot (what is free in the
+//! shortcut: about 5 MiB of compressed data per snapshot (what is free in the
 //! zone); more needs a bigger kernel-protected area.
 
 use crate::console::{self, put_dec, put_hex_bytes, puts};
@@ -33,7 +33,7 @@ const SLOTS: u64 = 2;
 const SLOT: u64 = (store::ZONE_SECTORS - STORE) / SLOTS;
 const PAYLOAD: u64 = SLOT - 1;
 /// Partitions must start above the system area: room for three kernel slots.
-const DATA_FLOOR: u64 = SYSTEM_LBA + 8 + 28672;
+const DATA_FLOOR: u64 = SYSTEM_LBA + store::FIRST_SLOT + 3 * store::SLOT_SECTORS;
 /// Disk transfer size in sectors (64 KiB) and zero-detection block (4 KiB).
 const CHUNK: u64 = 128;
 const BLOCK: usize = 8 * SECTOR;

@@ -19,7 +19,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DISK = os.path.join(ROOT, "build", "iron-disk.img")
 SECTOR = 512
-SYSTEM_LBA = 2048 + 32768
+SYSTEM_LBA = 2048 + 40960
 PASSWORD = "clave-ñ-segura"
 
 

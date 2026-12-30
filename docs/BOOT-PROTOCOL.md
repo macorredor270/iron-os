@@ -26,7 +26,7 @@ This path inserts IRON Guardian between the MBR and the operating-system kernel.
    - LBA 0: MBR.
    - LBA 1 onward: Guardian image.
    - LBA 2048: Guardian zone, including the `IRONGRD1` table, password record and known-good kernel copies.
-   - LBA 34816: system area, including the `IRONSYS1` table and active kernel copies.
+   - LBA 43008: system area, including the `IRONSYS1` table and active kernel copies.
 4. Before starting an active kernel, Guardian checks its SHA-256 against the digest stored in the system-area table. If it is missing or does not match, Guardian tries the known-good copy in its zone. `restore` copies verified protected images back into the system area.
 5. Guardian transfers the selected ELF to the kernel through the Multiboot2 hand-off. The shared x86 entry then establishes long mode for x86-64 or continues in protected mode for x86-32.
 

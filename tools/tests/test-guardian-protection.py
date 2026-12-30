@@ -12,7 +12,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DISK = os.path.join(ROOT, "build", "iron-disk.img")
-SECTOR, ZONE_LBA, ZONE_SECTORS = 512, 2048, 32768
+SECTOR, ZONE_LBA, ZONE_SECTORS = 512, 2048, 40960
 PASSWORD = "clave-ñ-segura"
 DEVICE = os.environ.get("IRON_GUARDIAN_DEVICE", "virtio")
 DEVICES = {
