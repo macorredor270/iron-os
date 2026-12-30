@@ -4385,6 +4385,10 @@ impl Engine {
         frame.ip = ip + 1;
         frame.stack = stack;
         let prev = core::mem::replace(&mut self.collectable, false);
+        if matches!(chunk.code[ip], Op::Call(_) | Op::CallMethod(_)) {
+            // Compiled code does not say what it read: an error looks in the code.
+            (self.last_prop, self.last_global) = (None, None);
+        }
         let mut done = self.jit_step(&chunk, &mut frame, &chunk.code[ip]);
         if let Ok(Exit::Call(next)) = done {
             done = self.complete(next).map(|value| {
