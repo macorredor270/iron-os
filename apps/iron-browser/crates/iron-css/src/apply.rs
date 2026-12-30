@@ -7,7 +7,9 @@ use alloc::vec::Vec;
 use crate::animation;
 use crate::background::{apply_layers, parse_position};
 use crate::color::{Color, parse_color};
-use crate::effects::{parse_blend, parse_clip_path, parse_filters, parse_matrix, parse_rotate};
+use crate::effects::{
+    parse_angle, parse_blend, parse_clip_path, parse_filters, parse_matrix, parse_rotate,
+};
 use crate::grid::{
     MAX_TRACKS, area_name, line_names, parse_grid_area, parse_grid_areas, parse_grid_placement,
     parse_grid_tracks, parse_named_placement,
@@ -927,19 +929,21 @@ fn set(
         "transform" => {
             style.stacks = lower != "none";
             let (translate, scale) = parse_transform(value, em)?;
-            let matrix = parse_matrix(value);
+            let (matrix, angle) = (parse_matrix(value), parse_angle(value));
             (style.translate, style.scale) = (translate, scale);
             if matrix.is_some() {
                 // The matrix already holds the scale.
                 style.scale = [1000; 2];
             }
-            if matrix.is_some() || style.effects.is_some() {
-                style.effects_mut().matrix = matrix;
+            if matrix.is_some() || angle != 0 || style.effects.is_some() {
+                let effects = style.effects_mut();
+                (effects.matrix, effects.angle) = (matrix, angle);
             }
         }
         "rotate" => {
             style.stacks |= lower != "none";
-            style.effects_mut().rotate = parse_rotate(value)
+            let effects = style.effects_mut();
+            (effects.rotate, effects.turned) = parse_rotate(value);
         }
         "isolation" => style.stacks |= lower == "isolate",
         "will-change" => {

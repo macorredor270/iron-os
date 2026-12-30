@@ -383,6 +383,7 @@ fn frame(host: &mut Host, node: usize, id: u32, now: i64, budget: f64) -> [f64; 
                 rgba: picture.rgba,
                 density: 1,
                 vector: None,
+                kept: None,
             };
             show(host, node, image, foreign);
         }

@@ -26,6 +26,7 @@ mod grid;
 mod hints;
 mod links;
 mod media;
+mod mix;
 mod restyle;
 mod selector;
 mod sheet;
@@ -36,7 +37,7 @@ mod tests;
 mod values;
 mod vars;
 
-pub use animation::{Easing, Keyframes, Timing, animate, needs_layout, transition};
+pub use animation::{Easing, Keyframes, Resolve, Timing, animate, needs_layout, transition};
 pub use background::{BackgroundImage, BackgroundLayer, BackgroundSize, Gradient, Layers, Shape};
 pub use cascade::{
     ADOPTS, RuleCache, StyleMap, cascade, cascade_after, cascade_cached, cascade_of, cascade_sized,

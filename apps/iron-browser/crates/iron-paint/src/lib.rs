@@ -12,6 +12,7 @@ mod boxes;
 mod effects;
 pub mod font;
 pub mod logo;
+mod shadow;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -867,8 +868,7 @@ impl Canvas {
         self.draw_image_clipped(rect, image, None);
     }
 
-    /// Draws a `box-shadow`: a rounded rect, blurred by stacking softer and
-    /// wider rounded rects behind the solid core.
+    /// Draws a `box-shadow`.
     pub fn draw_shadow(&mut self, rect: Rect, radius: i32, blur: i32, color: Color) {
         self.shadow(rect, radius, blur, color, None);
     }
@@ -881,8 +881,14 @@ impl Canvas {
         color: Color,
         hole: Option<(Rect, [i32; 4])>,
     ) {
+        if color.a == 0 || rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        if blur > 0 {
+            return self.blurred(rect, radius, blur, color, hole, false);
+        }
         // `color` outside the box that casts the shadow.
-        let outside = |color: Color, x: f32, y: f32| match hole {
+        let outside = |x: f32, y: f32| match hole {
             Some((r, radii))
                 if (r.x..r.x + r.w).contains(&(x as i32))
                     && (r.y..r.y + r.h).contains(&(y as i32))
@@ -892,9 +898,6 @@ impl Canvas {
             }
             _ => color,
         };
-        if color.a == 0 || rect.w <= 0 || rect.h <= 0 {
-            return;
-        }
         // The band between the caster's corners shows none of its shadow.
         let under = hole.map(|(r, radii)| {
             let reach = radii.into_iter().fold(0, i32::max);
@@ -904,29 +907,7 @@ impl Canvas {
                 ..r
             }
         });
-        if blur <= 0 {
-            self.fill_shape(rect, [radius.max(0); 4], 0, color, under, |x, y| {
-                outside(color, x, y)
-            });
-            return;
-        }
-        let steps = blur.clamp(1, 12);
-        for step in (0..steps).rev() {
-            let grow = step * blur / steps;
-            let layer = Rect {
-                x: rect.x - grow,
-                y: rect.y - grow,
-                w: rect.w + grow * 2,
-                h: rect.h + grow * 2,
-            };
-            let alpha = (u32::from(color.a) * (steps as u32 - step as u32) / (steps as u32 * 2))
-                .min(255) as u8;
-            let layer_color = Color { a: alpha, ..color };
-            let corners = [radius.max(0) + grow; 4];
-            self.fill_shape(layer, corners, 0, color, under, |x, y| {
-                outside(layer_color, x, y)
-            });
-        }
+        self.fill_shape(rect, [radius.max(0); 4], 0, color, under, outside);
     }
 
     /// Draws `image` inside `box_rect` honouring `object-fit`.
@@ -959,6 +940,8 @@ impl Canvas {
             .filter(|_| w > image.width || h > image.height)
             .and_then(|v| v.at(w, h));
         let image = redrawn.as_deref().unwrap_or(image);
+        let scaled = image.scaled(w, h);
+        let image = scaled.as_deref().unwrap_or(image);
         let (cw, ch) = (self.width as i32, self.height as i32);
         let (mut x0, mut x1) = (rect.x.max(0), (rect.x + rect.w).min(cw));
         let (mut y0, mut y1) = (rect.y.max(0), (rect.y + rect.h).min(ch));
@@ -973,6 +956,9 @@ impl Canvas {
             x1 = x1.min(clip.x + clip.w);
             y0 = y0.max(clip.y);
             y1 = y1.min(clip.y + clip.h);
+        }
+        if (image.width, image.height) == (w, h) {
+            return self.draw_pixels(rect, image, (x0, y0, x1, y1));
         }
         let (iw, ih) = (image.width as i64, image.height as i64);
         // Reduced to half or less, a pixel averages several of the image.
@@ -1039,6 +1025,38 @@ impl Canvas {
                     let below = self.pixels[i + k] as u32;
                     self.pixels[i + k] = ((px[k] * alpha + below * (255 - alpha)) / 255) as u8;
                 }
+            }
+        }
+    }
+
+    /// An image as large as `rect`, pixel by pixel, from `x0, y0` to `x1, y1`.
+    fn draw_pixels(&mut self, rect: Rect, image: &Image, (x0, y0, x1, y1): (i32, i32, i32, i32)) {
+        if x0 >= x1 {
+            return;
+        }
+        let round = self.round.filter(|&round| reaches_corners(round, rect));
+        for y in y0..y1 {
+            let row = (y - rect.y) as usize * image.width;
+            let from = row + (x0 - rect.x) as usize;
+            let source = &image.rgba[from * 4..(from + (x1 - x0) as usize) * 4];
+            let to = y as usize * self.width + x0 as usize;
+            let target = &mut self.pixels[to * 3..(to + (x1 - x0) as usize) * 3];
+            let pixels = target.as_chunks_mut::<3>().0;
+            for (x, (out, &[r, g, b, a])) in
+                pixels.iter_mut().zip(source.as_chunks::<4>().0).enumerate()
+            {
+                let color = if self.silhouette {
+                    Color::WHITE
+                } else {
+                    Color { r, g, b, a }
+                };
+                let alpha = match round {
+                    Some((r, radii)) => {
+                        (f32::from(a) * coverage(r, radii, x0 + x as i32, y) + 0.5) as u32
+                    }
+                    None => u32::from(a),
+                };
+                blend_over(out, color, alpha);
             }
         }
     }
@@ -1785,6 +1803,7 @@ mod corner_tests {
             rgba: alloc::vec![255, 0, 0, 255],
             density: 1,
             vector: None,
+            kept: None,
         });
         let rect = Rect {
             x: 0,
@@ -1818,6 +1837,7 @@ mod corner_tests {
             rgba: alloc::vec![255, 0, 0, 255],
             density: 1,
             vector: None,
+            kept: None,
         };
         let rect = Rect {
             x: 0,

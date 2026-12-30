@@ -5,11 +5,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::apply::apply;
-use crate::color::Color;
+use crate::mix::*;
 use crate::sheet::{Declaration, Stylesheet, parse_declarations};
 use crate::style::ComputedStyle;
 use crate::syntax::{block_body, block_end, find_top, hash, split_outside, words};
-use crate::values::{Length, parse_number};
+use crate::values::parse_number;
 
 /// Most frames kept per `@keyframes` rule.
 const MAX_FRAMES: usize = 64;
@@ -36,7 +36,9 @@ pub struct Timing {
     pub backwards: bool,
     pub easing: Easing,
     /// Transitions only: bit mask of the property groups covered.
-    pub property: u8,
+    pub property: u16,
+    /// `animation-play-state: paused`.
+    pub paused: bool,
 }
 
 /// An `animation-timing-function`; numbers are in thousandths.
@@ -68,7 +70,8 @@ impl Timing {
         forwards: false,
         backwards: false,
         easing: Easing::Bezier([250, 100, 250, 1000]),
-        property: u8::MAX,
+        property: u16::MAX,
+        paused: false,
     };
 }
 
@@ -151,16 +154,25 @@ fn parse_easing(word: &str) -> Option<Easing> {
     }
 }
 
-fn property_mask(name: &str) -> u8 {
+fn property_mask(name: &str) -> u16 {
     match name {
-        "all" => u8::MAX,
-        "opacity" => 1,
-        "color" => 2,
-        "background" | "background-color" => 4,
-        "transform" | "translate" | "scale" => 8,
-        "width" | "height" => 16,
-        "top" | "right" | "bottom" | "left" => 64,
-        _ if name.starts_with("margin") => 32,
+        "all" => u16::MAX,
+        "opacity" => OPACITY,
+        "color" => COLOR,
+        "background-color" => BACKGROUND,
+        "background" => BACKGROUND | LAYERS,
+        "transform" | "translate" | "scale" | "rotate" => TRANSFORM,
+        "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" => SIZE,
+        "top" | "right" | "bottom" | "left" | "inset" => OFFSETS,
+        "filter" | "backdrop-filter" | "-webkit-backdrop-filter" | "clip-path" => EFFECTS,
+        "box-shadow" => SHADOW,
+        "font-size" | "letter-spacing" | "line-height" | "fill" | "stroke" => TEXT,
+        "flex" | "flex-grow" | "flex-shrink" | "flex-basis" => FLEX,
+        "gap" | "row-gap" | "column-gap" => FLEX,
+        _ if name.starts_with("margin") || name.starts_with("padding") => SPACING,
+        _ if name.starts_with("inset-") => OFFSETS,
+        _ if name.starts_with("border") || name.starts_with("outline") => BORDER,
+        _ if name.starts_with("background-") => LAYERS,
         _ => 0,
     }
 }
@@ -195,7 +207,8 @@ fn parse_item(timing: &mut Timing, property: &str, item: &str) {
             "forwards" => (timing.forwards, timing.backwards) = (true, false),
             "backwards" => (timing.forwards, timing.backwards) = (false, true),
             "both" => (timing.forwards, timing.backwards) = (true, true),
-            "running" | "paused" => {}
+            "running" => timing.paused = false,
+            "paused" => timing.paused = true,
             "none" if longhand == Some("fill-mode") => {
                 (timing.forwards, timing.backwards) = (false, false)
             }
@@ -266,47 +279,9 @@ fn ease(timing: &Timing, t: i64) -> i64 {
     }
 }
 
-/// `a` moved `t` thousandths of the way to `b`; what cannot be interpolated
-/// switches half way.
-fn mix(a: &ComputedStyle, b: &ComputedStyle, t: i64) -> ComputedStyle {
-    let number = |a: i32, b: i32| (i64::from(a) + (i64::from(b) - i64::from(a)) * t / 1000) as i32;
-    let byte = |a: u8, b: u8| number(a.into(), b.into()).clamp(0, 255) as u8;
-    let color = |a: Color, b: Color| Color {
-        r: byte(a.r, b.r),
-        g: byte(a.g, b.g),
-        b: byte(a.b, b.b),
-        a: byte(a.a, b.a),
-    };
-    let length = |a: Length, b: Length| match (a, b) {
-        (Length::Px(a), Length::Px(b)) => Length::Px(number(a, b)),
-        (Length::Percent(a), Length::Percent(b)) => Length::Percent(number(a, b)),
-        // A zero takes the other side's unit.
-        (Length::Px(0), Length::Percent(b)) => Length::Percent(number(0, b)),
-        (Length::Percent(a), Length::Px(0)) => Length::Percent(number(a, 0)),
-        _ => {
-            if t < 500 {
-                a
-            } else {
-                b
-            }
-        }
-    };
-    let mut out = if t < 500 { a.clone() } else { b.clone() };
-    out.opacity = byte(a.opacity, b.opacity);
-    out.color = color(a.color, b.color);
-    out.background = color(a.background, b.background);
-    out.width = length(a.width, b.width);
-    out.height = length(a.height, b.height);
-    for i in 0..2 {
-        out.translate[i] = length(a.translate[i], b.translate[i]);
-        out.scale[i] = number(a.scale[i], b.scale[i]);
-    }
-    for i in 0..4 {
-        out.margin[i] = length(a.margin[i], b.margin[i]);
-        out.offsets[i] = length(a.offsets[i], b.offsets[i]);
-    }
-    out
-}
+/// What a value in a keyframe comes to on the element: without variables or
+/// units of the page. See [`crate::StyleMap::frame_value`].
+pub type Resolve<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
 /// The style of an element with animations, `elapsed` milliseconds after it
 /// appeared, and whether it will still change. With `reduced_motion` it jumps
@@ -314,71 +289,101 @@ fn mix(a: &ComputedStyle, b: &ComputedStyle, t: i64) -> ComputedStyle {
 pub fn animate(
     style: &ComputedStyle,
     sheets: &[Stylesheet],
+    resolve: &Resolve<'_>,
     elapsed: u32,
     reduced_motion: bool,
 ) -> (ComputedStyle, bool) {
     let mut out = style.clone();
     let mut running = false;
     for timing in [style.animation].into_iter().chain(style.more_animations) {
-        let (next, more) = animate_one(&out, timing, sheets, elapsed, reduced_motion);
-        out = next;
-        running |= more;
+        running |= animate_one(&mut out, timing, sheets, resolve, elapsed, reduced_motion);
     }
     (out, running)
 }
 
+/// Properties of a keyframe that say how, not what.
+fn is_timing(d: &Declaration) -> bool {
+    d.name.starts_with("animation")
+}
+
 fn animate_one(
-    style: &ComputedStyle,
+    out: &mut ComputedStyle,
     timing: Timing,
     sheets: &[Stylesheet],
+    resolve: &Resolve<'_>,
     elapsed: u32,
     reduced_motion: bool,
-) -> (ComputedStyle, bool) {
+) -> bool {
     let found = sheets
         .iter()
         .rev()
         .flat_map(|s| s.keyframes.iter().rev())
         .find(|k| k.name == timing.name);
-    let Some(keyframes) = found.filter(|_| timing.name != 0 && timing.duration > 0) else {
-        return (style.clone(), false);
+    let Some(keyframes) = found.filter(|_| timing.name != 0) else {
+        return false;
     };
     let duration = i64::from(timing.duration);
     let mut since = i64::from(elapsed) - i64::from(timing.delay);
     let total = timing.iterations.map(|n| duration * i64::from(n));
-    let done = reduced_motion || total.is_some_and(|t| since >= t);
+    let done = reduced_motion || (duration <= 0 && since >= 0) || total.is_some_and(|t| since >= t);
     if (done && !timing.forwards) || (!done && since < 0 && !timing.backwards) {
-        return (style.clone(), !done);
+        return !done;
     }
     since = since.max(0);
-    let (iteration, mut at) = if done {
+    let (iteration, mut at) = if done || duration <= 0 {
         let last = i64::from(timing.iterations.unwrap_or(1).max(1)) - 1;
-        (last, 1000)
+        (last, if done { 1000 } else { 0 })
     } else {
         (since / duration, since % duration * 1000 / duration)
     };
     if timing.reverse != (timing.alternate && iteration % 2 == 1) {
         at = 1000 - at;
     }
-    let styled = |declarations: &[Declaration]| {
+    let style = out.clone();
+    let styled = |d: Option<&Declaration>| {
         let mut out = style.clone();
-        for d in declarations {
-            let value: String = d.value.clone();
-            apply(&mut out, style, &d.name, &value);
+        if let Some(d) = d
+            && let Some(value) = resolve(&d.value)
+        {
+            apply(&mut out, &style, &d.name, &value);
         }
         out
     };
-    // Missing end frames are the element's own style.
-    let before = keyframes.frames.iter().rev().find(|f| i64::from(f.0) <= at);
-    let after = keyframes.frames.iter().find(|f| i64::from(f.0) >= at);
-    let (from, start) =
-        before.map_or_else(|| (style.clone(), 0), |f| (styled(&f.1), i64::from(f.0)));
-    let (to, end) = after.map_or_else(|| (style.clone(), 1000), |f| (styled(&f.1), i64::from(f.0)));
-    let t = if end > start {
-        (at - start) * 1000 / (end - start)
-    } else {
-        1000
-    };
-    (mix(&from, &to, ease(&timing, t)), !done)
+    // Each property goes between the frames that name it; missing end frames
+    // are the element's own style.
+    let mut names: Vec<&str> = Vec::new();
+    for d in keyframes.frames.iter().flat_map(|f| &f.1) {
+        if !is_timing(d) && !names.contains(&d.name.as_str()) {
+            names.push(&d.name);
+        }
+    }
+    for name in names {
+        let mut frames = keyframes
+            .frames
+            .iter()
+            .filter_map(|f| Some((f, f.1.iter().rfind(|d| d.name == name)?)));
+        let before = frames.clone().rfind(|(f, _)| i64::from(f.0) <= at);
+        let after = frames.find(|(f, _)| i64::from(f.0) >= at);
+        let start = before.map_or(0, |(f, _)| i64::from(f.0));
+        let end = after.map_or(1000, |(f, _)| i64::from(f.0));
+        let t = if end > start {
+            (at - start) * 1000 / (end - start)
+        } else {
+            1000
+        };
+        // A frame may say how to leave it.
+        let mut timing = timing;
+        let own = before.and_then(|(f, _)| {
+            let easing = |d: &&Declaration| d.name == "animation-timing-function";
+            f.1.iter().rfind(easing)
+        });
+        if let Some(easing) = own.and_then(|d| parse_easing(&d.value.to_ascii_lowercase())) {
+            timing.easing = easing;
+        }
+        let (from, to) = (styled(before.map(|b| b.1)), styled(after.map(|a| a.1)));
+        take(out, &mix(&from, &to, ease(&timing, t)), name);
+    }
+    !done
 }
 
 /// The style `elapsed` milliseconds after an element's style changed from
@@ -394,7 +399,8 @@ pub fn transition(
     if reduced_motion {
         return (out, false);
     }
-    for bit in (0..7).map(|i| 1u8 << i) {
+    let from = &passable(from, to);
+    for bit in (0..GROUPS).map(|i| 1u16 << i) {
         // The last item naming a property wins.
         let Some(timing) = [to.transition]
             .into_iter()
@@ -407,24 +413,21 @@ pub fn transition(
         if timing.duration <= 0 || since >= i64::from(timing.duration) {
             continue;
         }
-        let t = since.max(0) * 1000 / i64::from(timing.duration);
-        let mixed = mix(from, to, ease(&timing, t));
-        match bit {
-            1 => out.opacity = mixed.opacity,
-            2 => out.color = mixed.color,
-            4 => out.background = mixed.background,
-            8 => (out.translate, out.scale) = (mixed.translate, mixed.scale),
-            16 => (out.width, out.height) = (mixed.width, mixed.height),
-            32 => out.margin = mixed.margin,
-            _ => out.offsets = mixed.offsets,
+        let mut start = to.clone();
+        mix_group(&mut start, from, to, 0, bit);
+        if start == *to {
+            continue;
         }
+        let t = since.max(0) * 1000 / i64::from(timing.duration);
+        mix_group(&mut out, from, to, ease(&timing, t), bit);
         running = true;
     }
     (out, running)
 }
 
-/// Whether going from `a` to `b` resizes anything; if not, only opacity,
-/// colours and `translate` differ and the boxes can be patched in place.
+/// Whether going from `a` to `b` resizes anything; if not the boxes can be
+/// patched in place. A `scale` counts as painted: the caller puts it in the
+/// matrix of the effects.
 pub fn needs_layout(a: &ComputedStyle, b: &ComputedStyle) -> bool {
     let mut border = b.border;
     for (side, old) in border.iter_mut().zip(a.border) {
@@ -436,6 +439,20 @@ pub fn needs_layout(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         background: a.background,
         color: a.color,
         translate: a.translate,
+        scale: a.scale,
+        stacks: a.stacks,
+        clipped_away: a.clipped_away,
+        effects: a.effects.clone(),
+        shadows: a.shadows.clone(),
+        outline: a.outline,
+        outline_offset: a.outline_offset,
+        radius: a.radius,
+        layers: a.layers.clone(),
+        object_position: a.object_position,
+        animation: a.animation,
+        more_animations: a.more_animations,
+        transition: a.transition,
+        more_transitions: a.more_transitions,
         ..b.clone()
     };
     painted != *a
@@ -455,11 +472,44 @@ mod tests {
         parse_timing(&mut list, "animation", "fade 1s linear forwards");
         style.animation = list[0];
         let sheets = [sheet];
-        let (mid, running) = animate(&style, &sheets, 500, false);
+        let (mid, running) = animate(&style, &sheets, &|v| Some(v.into()), 500, false);
         assert!(running && (120..136).contains(&mid.opacity));
-        assert_eq!(animate(&style, &sheets, 2000, false).0.opacity, 255);
-        assert!(!animate(&style, &sheets, 0, true).1);
+        assert_eq!(
+            animate(&style, &sheets, &|v| Some(v.into()), 2000, false)
+                .0
+                .opacity,
+            255
+        );
+        assert!(!animate(&style, &sheets, &|v| Some(v.into()), 0, true).1);
         assert!(!transition(&style, &style, 0, false).1);
+    }
+
+    #[test]
+    fn each_property_goes_between_the_frames_that_name_it() {
+        let sheet = crate::sheet::parse_stylesheet(
+            "@keyframes a { 0% { opacity: 0; transform: translateY(100px) } \
+             50% { opacity: 1 } to { transform: none } } \
+             @keyframes turn { to { transform: rotate(360deg) } } \
+             @keyframes grow { from { width: 0; filter: blur(10px) } to { width: 200px } }",
+        );
+        let sheets = [sheet];
+        let at = |animation: &str, ms: u32| {
+            let mut style = ComputedStyle::INITIAL;
+            let mut list = [Timing::NONE; MAX_TIMINGS];
+            parse_timing(&mut list, "animation", animation);
+            style.animation = list[0];
+            animate(&style, &sheets, &|v| Some(v.into()), ms, false).0
+        };
+        use crate::values::Length;
+        let half = at("a 1s linear", 500);
+        assert_eq!((half.opacity, half.translate[1]), (255, Length::Px(50)));
+        let quarter = at("turn 1s linear infinite", 250);
+        let matrix = quarter.effects.as_ref().and_then(|e| e.matrix).unwrap();
+        assert!(matrix[0].abs() < 3 && matrix[1] > 995, "{matrix:?}");
+        let grown = at("grow 1s linear", 500);
+        assert_eq!(grown.width, Length::Px(100));
+        let blur = &grown.effects.as_ref().unwrap().filter;
+        assert_eq!(blur[..], [crate::Filter::Blur(5)]);
     }
 
     #[test]

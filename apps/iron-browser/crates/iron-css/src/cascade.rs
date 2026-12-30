@@ -40,6 +40,8 @@ pub struct StyleMap {
     sizes: BTreeMap<usize, (i32, i32)>,
     dark_page: bool,
     quirks: bool,
+    /// The viewport and the font size of the root element.
+    page: ((i32, i32), i32),
     /// Elements taken from the previous cascade.
     pub(crate) reused: usize,
 }
@@ -48,6 +50,42 @@ impl StyleMap {
     /// The value of the custom property `name` (`--x`) at `node`.
     pub fn custom_property(&self, node: NodeId, name: &str) -> Option<&str> {
         self.custom.get(node.0)?.get(name)
+    }
+
+    /// The `value` of a declaration outside the cascade (in a keyframe) for
+    /// `node`, whose style is `style`, with its variables and units worked out.
+    pub fn frame_value(&self, node: NodeId, style: &ComputedStyle, value: &str) -> Option<String> {
+        let mut value = String::from(value);
+        if value.contains("var(") || value.contains("env(") {
+            value = self.custom.get(node.0)?.substitute(&value)?;
+        }
+        let lower = value.to_ascii_lowercase();
+        if lower.contains("currentcolor") {
+            let Color { r, g, b, a } = style.color;
+            let color = format!("#{r:02x}{g:02x}{b:02x}{a:02x}");
+            value = replace_word(&value, "currentcolor", &color);
+        }
+        let (viewport, root) = self.page;
+        if ["vw", "vh", "vi", "vb", "vm", "rem", "cq"]
+            .iter()
+            .any(|unit| lower.contains(unit))
+        {
+            let units = Units {
+                viewport,
+                root,
+                container: viewport,
+            };
+            value = expand_units(&value, &units);
+        }
+        if find_math(&lower, 0).is_some() && !lower.contains("(from ") {
+            value = expand_calc(&value, style.font_size)?;
+        }
+        Some(value)
+    }
+
+    /// Changes the style of `node` and returns the one it had.
+    pub fn replace(&mut self, node: NodeId, style: Style) -> Option<Style> {
+        self.styles.get_mut(node.0)?.replace(style)
     }
 
     /// Background images to load: the key that styles carry, and the address.
@@ -761,6 +799,7 @@ fn cascade_nodes(
         sizes: sizes.clone(),
         dark_page: meta_dark(doc),
         quirks: doc.quirks,
+        page: (viewport, root_font),
         reused: 0,
     };
     let mut reuse = previous
@@ -1006,6 +1045,7 @@ fn cascade_nodes(
         out.uncounted = out.pseudo.clone();
     }
     crate::counters::number(doc, &mut out);
+    out.page.1 = root_font;
     out
 }
 

@@ -17,6 +17,10 @@ pub struct Effects {
     pub matrix: Option<[i32; 4]>,
     /// The `rotate` property, in thousandths like `matrix`.
     pub rotate: Option<[i32; 4]>,
+    /// How far each of them turns, whole turns included, in thousandths of a
+    /// degree: what an animation goes through.
+    pub angle: i32,
+    pub turned: i32,
     pub origin: [Length; 2],
     pub clip: Option<ClipPath>,
     pub filter: Vec<Filter>,
@@ -28,12 +32,28 @@ impl Effects {
     pub const NONE: Effects = Effects {
         matrix: None,
         rotate: None,
+        angle: 0,
+        turned: 0,
         origin: [Length::Percent(50_000); 2],
         clip: None,
         filter: Vec::new(),
         backdrop: Vec::new(),
         blend: Blend::Normal,
     };
+
+    /// The whole transform of a box: `rotate`, then `transform`.
+    pub fn linear(&self) -> Option<[i64; 4]> {
+        let wide = |m: [i32; 4]| m.map(i64::from);
+        match (self.rotate.map(wide), self.matrix.map(wide)) {
+            (Some(r), Some(m)) => Some([
+                (r[0] * m[0] + r[2] * m[1]) / 1000,
+                (r[1] * m[0] + r[3] * m[1]) / 1000,
+                (r[0] * m[2] + r[2] * m[3]) / 1000,
+                (r[1] * m[2] + r[3] * m[3]) / 1000,
+            ]),
+            (r, m) => r.or(m),
+        }
+    }
 
     /// Whether the box has to be painted on a layer of its own.
     pub fn layered(&self) -> bool {
@@ -104,13 +124,13 @@ fn degrees(text: &str) -> Option<f64> {
     Some(f64::from(n) / 1000.0 * turn)
 }
 
-fn rotation(angle: f64) -> [f64; 4] {
+pub(crate) fn rotation(angle: f64) -> [f64; 4] {
     let (sin, cos) = sin_cos(angle);
     [cos, sin, -sin, cos]
 }
 
 /// `first` applied after `then`, both as `a b c d` column by column.
-fn compose(m: [f64; 4], n: [f64; 4]) -> [f64; 4] {
+pub(crate) fn compose(m: [f64; 4], n: [f64; 4]) -> [f64; 4] {
     [
         m[0] * n[0] + m[2] * n[1],
         m[1] * n[0] + m[3] * n[1],
@@ -160,10 +180,26 @@ pub(crate) fn parse_matrix(value: &str) -> Option<[i32; 4]> {
     (!plain || total[0] < 0.0 || total[3] < 0.0).then(|| milli(total))
 }
 
-/// The `rotate` property.
-pub(crate) fn parse_rotate(value: &str) -> Option<[i32; 4]> {
-    let angle = degrees(value.split_ascii_whitespace().last()?)?;
-    (angle != 0.0).then(|| milli(rotation(angle)))
+/// Thousandths of a degree.
+fn turns(angle: f64) -> i32 {
+    (angle * 1000.0).clamp(-2e9, 2e9) as i32
+}
+
+/// How far the `rotate()` of a `transform` turn in all.
+pub(crate) fn parse_angle(value: &str) -> i32 {
+    let turn = |function: &str| {
+        let (name, rest) = function.split_once('(')?;
+        let own = name.eq_ignore_ascii_case("rotate") || name.eq_ignore_ascii_case("rotatez");
+        degrees(rest.strip_suffix(')')?).filter(|_| own)
+    };
+    turns(words(value).into_iter().filter_map(turn).sum())
+}
+
+/// The `rotate` property: its matrix and its angle.
+pub(crate) fn parse_rotate(value: &str) -> (Option<[i32; 4]>, i32) {
+    let last = value.split_ascii_whitespace().last();
+    let angle = last.and_then(degrees).unwrap_or(0.0);
+    ((angle != 0.0).then(|| milli(rotation(angle))), turns(angle))
 }
 
 /// `filter` and `backdrop-filter`; `None` when a function is unknown.

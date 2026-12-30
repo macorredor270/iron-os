@@ -32,6 +32,7 @@ fn main() {
         rgba,
         density: 1,
         vector: None,
+        kept: None,
     });
     let mut layout = iron_layout::layout(&doc, &styles, width, 600);
     for name in ["before", "after"] {
@@ -65,7 +66,8 @@ fn main() {
         style.translate = [Length::Px(60), Length::Px(0)];
         let style = Rc::new(style.clone());
         if name == "before" {
-            println!("repainted in place: {}", layout.repaint(node, &style));
+            let path = layout.paths(&[node.0].into()).remove(&node.0).expect("box");
+            println!("repainted in place: {}", layout.repaint(&path, &style));
         }
     }
 }

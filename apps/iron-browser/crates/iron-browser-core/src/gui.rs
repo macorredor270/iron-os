@@ -165,6 +165,8 @@ pub struct Gui {
     sheets: Option<(iron_css::Stylesheet, iron_css::PageSheets)>,
     /// CSS animations and transitions of `layout`.
     motions: Motions,
+    /// When what moves may lay the page out again: see [`Gui::resize`].
+    resize_at: u64,
     /// Selected page text: start and end points in document coordinates.
     selection: Option<((i32, i32), (i32, i32))>,
     items: Vec<DisplayItem>,
@@ -251,6 +253,7 @@ impl Gui {
             containers: BTreeMap::new(),
             sheets: None,
             motions: Motions::default(),
+            resize_at: 0,
             selection: None,
             items: Vec::new(),
             background: WHITE,
@@ -362,8 +365,7 @@ impl Gui {
             None,
         );
         self.background = iron_paint::canvas_background(&layout);
-        let old = self.layout.as_ref().filter(|_| !turned);
-        self.motions.keep(old, &layout);
+        self.motions.keep(!turned && self.layout.is_some(), &layout);
         self.layout = Some(layout);
         self.styles = Some(styles);
         self.selection = None;
@@ -374,6 +376,40 @@ impl Gui {
         self.obey_scroll();
         self.viewed = None;
         self.sync_view();
+    }
+
+    /// Lays the same page out again with the sizes its animations and
+    /// transitions give now.
+    fn resize(&mut self) {
+        let view = self.page_size();
+        let Some(styles) = &mut self.styles else {
+            return;
+        };
+        let changed = self.motions.styles();
+        let rest: Vec<_> = changed
+            .into_iter()
+            .filter_map(|(node, style)| Some((node, styles.replace(node, style)?)))
+            .collect();
+        let browser = &self.browser;
+        let sizes = |id| {
+            let (w, h) = browser.image(id)?.natural();
+            Some((w as i32, h as i32))
+        };
+        let layout = iron_layout::layout_fonts(
+            &self.dom,
+            styles,
+            view,
+            &sizes,
+            iron_layout::Face::Sans,
+            &browser.fonts(),
+        );
+        for (node, style) in rest {
+            styles.replace(node, style);
+        }
+        self.background = iron_paint::canvas_background(&layout);
+        self.motions.moved(&layout);
+        self.layout = Some(layout);
+        self.scroll = self.scroll.min(self.max_scroll());
     }
 
     /// Scrolls to where the page asked for.
@@ -1314,14 +1350,25 @@ impl Gui {
             self.relayout();
             let seen = (self.scroll, self.scroll + self.view_height());
             if let Some(layout) = &mut self.layout {
-                let (changed, running) = self.motions.frame(
+                let frame = self.motions.frame(
                     layout,
                     self.view.as_ref(),
-                    self.sheets.as_ref().map_or(&[], |s| s.1.sheets()),
+                    (
+                        self.sheets.as_ref().map_or(&[], |s| s.1.sheets()),
+                        self.styles.as_ref(),
+                    ),
                     seen,
                     now,
                 );
-                if changed {
+                let mut running = frame.running;
+                let resized = frame.resized && (now >= self.resize_at || !running);
+                if resized {
+                    self.resize();
+                    let after = loader.now_ms().unwrap_or(now);
+                    self.resize_at = after + 2 * after.saturating_sub(now);
+                }
+                running |= frame.resized && !resized;
+                if resized || frame.changed {
                     self.viewed = None;
                     self.sync_view();
                     tick.redrawn = true;
@@ -2342,6 +2389,38 @@ mod tests {
         clock.0 = 1500;
         assert_eq!(gui.tick(&mut clock).next, None);
         assert_eq!(opacity(&gui), 255);
+    }
+
+    #[test]
+    fn an_animation_brings_a_box_from_outside_the_window_and_leaves_it() {
+        struct Clock(u64);
+        impl Loader for Clock {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok(b"<style>@keyframes up{to{transform:none;opacity:1}}\
+                    #a{position:fixed;bottom:0;transform:translateY(100vh);opacity:0;\
+                    animation:.3s forwards up}</style><div id=a>in</div>"
+                    .to_vec())
+            }
+            fn now_ms(&mut self) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+        let mut clock = Clock(0);
+        let mut gui = Gui::new(400, 300, "/p.html", &mut clock);
+        for now in [0, 100, 400, 2000] {
+            clock.0 = now;
+            gui.tick(&mut clock);
+        }
+        fn find(b: &LayoutBox) -> Option<&LayoutBox> {
+            if b.label.starts_with("<div#a") {
+                return Some(b);
+            }
+            b.children.iter().find_map(find)
+        }
+        let layout = gui.layout.as_ref().unwrap();
+        let a = find(layout.root.as_ref().unwrap()).unwrap();
+        assert_eq!(a.style.opacity, 255);
+        assert!(a.border_box().y < 300);
     }
 
     #[test]

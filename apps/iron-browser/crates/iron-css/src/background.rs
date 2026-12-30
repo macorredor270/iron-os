@@ -64,6 +64,39 @@ impl Layers {
         })
     }
 
+    /// Positions and sizes on their way from `a` to `b`; the images of the
+    /// nearer one.
+    pub(crate) fn mix(
+        a: &Layers,
+        b: &Layers,
+        t: i64,
+        length: fn(Length, Length, i64) -> Length,
+    ) -> Layers {
+        let pair = |a: &[Length; 2], b: &[Length; 2]| [0, 1].map(|i| length(a[i], b[i], t));
+        let mut out = if t < 500 { a.clone() } else { b.clone() };
+        let count = a.positions.len().max(b.positions.len());
+        out.positions = (0..count)
+            .map(|i| {
+                let of = |l: &Layers| l.positions[i % l.positions.len()];
+                pair(&of(a), &of(b))
+            })
+            .collect();
+        let count = a.sizes.len().max(b.sizes.len());
+        out.sizes = (0..count)
+            .map(|i| {
+                let of = |l: &Layers| l.sizes[i % l.sizes.len()];
+                match (of(a), of(b)) {
+                    (BackgroundSize::Lengths(a), BackgroundSize::Lengths(b)) => {
+                        BackgroundSize::Lengths(pair(&a, &b))
+                    }
+                    (a, _) if t < 500 => a,
+                    (_, b) => b,
+                }
+            })
+            .collect();
+        out
+    }
+
     /// Topmost first, without the empty ones.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = BackgroundLayer> + '_ {
         self.images

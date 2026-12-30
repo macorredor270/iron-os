@@ -1008,6 +1008,7 @@ fn decode_dib(data: &[u8]) -> Option<Image> {
         rgba,
         density: 1,
         vector: None,
+        kept: None,
     })
 }
 

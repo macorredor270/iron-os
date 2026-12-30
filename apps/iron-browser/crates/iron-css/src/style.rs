@@ -554,6 +554,14 @@ impl ComputedStyle {
         self.grid_template.as_deref().unwrap_or(&NONE)
     }
 
+    /// Whether an animation or a transition may change its `scale`.
+    pub fn rescales(&self) -> bool {
+        let mut animations = [self.animation].into_iter().chain(self.more_animations);
+        let mut transitions = [self.transition].into_iter().chain(self.more_transitions);
+        animations.any(|t| t.name != 0)
+            || transitions.any(|t| t.duration > 0 && t.property & crate::mix::TRANSFORM != 0)
+    }
+
     pub fn effects_mut(&mut self) -> &mut crate::Effects {
         Rc::make_mut(
             self.effects

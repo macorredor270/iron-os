@@ -177,23 +177,24 @@ fn main() -> ExitCode {
             // `down=N` turns the wheel N notches, at the pace of a hand.
             if let Some(n) = key.strip_prefix("down=").and_then(|n| n.parse().ok()) {
                 let from = std::time::Instant::now();
-                let mut worst = std::time::Duration::ZERO;
+                let (mut worst, mut sum) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
                 for _ in 0..n {
                     let step = std::time::Instant::now();
                     gui.handle(core::gui::Event::Wheel(1), loader);
                     gui.tick(loader);
                     gui.frame();
                     worst = worst.max(step.elapsed());
+                    sum += step.elapsed();
                     std::thread::sleep(
                         std::time::Duration::from_millis(16).saturating_sub(step.elapsed()),
                     );
                 }
                 let settled = from.elapsed();
-                while from.elapsed() < settled + std::time::Duration::from_secs(1) {
+                while from.elapsed() < settled + std::time::Duration::from_secs(2) {
                     gui.tick(loader);
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                println!("{n} notches, slowest {worst:?}");
+                println!("{n} notches, mean {:?}, slowest {worst:?}", sum / n.max(1));
                 continue;
             }
             let command = key

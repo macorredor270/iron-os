@@ -50,51 +50,12 @@ fn reach(filters: &[Filter]) -> i32 {
         .min(1000)
 }
 
-/// The bounding box of `r` taken through the matrix (thousandths) at `origin`.
-fn transformed(r: Rect, m: [i64; 4], origin: (i32, i32)) -> Rect {
-    let corners = [
-        (r.x, r.y),
-        (r.x + r.w, r.y),
-        (r.x, r.y + r.h),
-        (r.x + r.w, r.y + r.h),
-    ];
-    let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-    for (x, y) in corners {
-        let (x, y) = (i64::from(x - origin.0), i64::from(y - origin.1));
-        let tx = m[0] * x + m[2] * y;
-        let ty = m[1] * x + m[3] * y;
-        x0 = x0.min(tx.div_euclid(1000));
-        y0 = y0.min(ty.div_euclid(1000));
-        x1 = x1.max((tx + 999).div_euclid(1000));
-        y1 = y1.max((ty + 999).div_euclid(1000));
-    }
-    let near = |v: i64| v.clamp(-(1 << 22), 1 << 22) as i32;
-    Rect {
-        x: near(x0) + origin.0,
-        y: near(y0) + origin.1,
-        w: near(x1 - x0),
-        h: near(y1 - y0),
-    }
-}
-
-/// The whole transform of a box: `rotate`, then `transform`.
-fn matrix(effect: &Effects) -> Option<[i64; 4]> {
-    let wide = |m: [i32; 4]| m.map(i64::from);
-    match (effect.rotate.map(wide), effect.matrix.map(wide)) {
-        (Some(r), Some(m)) => Some([
-            (r[0] * m[0] + r[2] * m[1]) / 1000,
-            (r[1] * m[0] + r[3] * m[1]) / 1000,
-            (r[0] * m[2] + r[2] * m[3]) / 1000,
-            (r[1] * m[2] + r[3] * m[3]) / 1000,
-        ]),
-        (r, m) => r.or(m),
-    }
-}
-
 /// Everything a layer can paint over, for culling and clipping.
 pub(crate) fn bounds(source: Rect, origin: (i32, i32), effect: &Effects) -> Rect {
     let grown = grown(source, reach(&effect.filter));
-    matrix(effect).map_or(grown, |m| union(source, transformed(grown, m, origin)))
+    effect.linear().map_or(grown, |m| {
+        union(source, iron_layout::transformed(grown, m, origin))
+    })
 }
 
 /// One box blur pass along lines of `length` pixels.
@@ -326,7 +287,7 @@ fn blend(mode: Blend, below: u32, over: u32) -> u32 {
 
 impl Canvas {
     /// The part of the canvas that can be painted now.
-    fn open_area(&self) -> Rect {
+    pub(crate) fn open_area(&self) -> Rect {
         let all = Rect {
             x: 0,
             y: 0,
@@ -381,7 +342,7 @@ impl Canvas {
         if target.w <= 0 || target.h <= 0 {
             return;
         }
-        let matrix = matrix(effect);
+        let matrix = effect.linear();
         // The inverse, in thousandths; a flat matrix shows nothing.
         let back = match matrix {
             None => None,
@@ -394,7 +355,7 @@ impl Canvas {
             }
         };
         let margin = reach(&effect.filter);
-        let needed = back.map_or(target, |m| transformed(target, m, origin));
+        let needed = back.map_or(target, |m| iron_layout::transformed(target, m, origin));
         let needed = intersect(grown(needed, margin + 1), grown(source, margin));
         if needed.w <= 0 || needed.h <= 0 {
             return;
@@ -518,13 +479,15 @@ impl Canvas {
         if color.a == 0 || area.w <= 0 || area.h <= 0 {
             return;
         }
+        if blur > 0 {
+            return self.blurred(rect, radius, blur, color, Some(hole), true);
+        }
         let half = (rect.w.min(rect.h) / 2).max(0);
         let r = radius.clamp(0, half) as f32;
         let (hw, hh) = (rect.w.max(0) as f32 / 2.0, rect.h.max(0) as f32 / 2.0);
         let (cx, cy) = (rect.x as f32 + hw, rect.y as f32 + hh);
-        let soft = blur.max(1) as f32;
         // Deeper than this the shadow does not reach.
-        let clear = grown(rect, -(blur + radius).max(1));
+        let clear = grown(rect, -(1 + radius).max(1));
         for y in area.y..area.y + area.h {
             for x in area.x..area.x + area.w {
                 if (clear.x..clear.x + clear.w).contains(&x)
@@ -537,7 +500,7 @@ impl Canvas {
                 let (ox, oy) = (qx.max(0.0), qy.max(0.0));
                 let d = iron_font::math::sqrt(ox * ox + oy * oy) + qx.max(qy).min(0.0) - r;
                 let lit = if rect.w > 0 && rect.h > 0 {
-                    (0.5 - d / soft).clamp(0.0, 1.0)
+                    (0.5 - d).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
@@ -563,7 +526,7 @@ mod tests {
             w: 40,
             h: 10,
         };
-        let turned = transformed(r, [0, 1000, -1000, 0], (20, 5));
+        let turned = iron_layout::transformed(r, [0, 1000, -1000, 0], (20, 5));
         assert_eq!((turned.w, turned.h), (10, 40));
     }
 }

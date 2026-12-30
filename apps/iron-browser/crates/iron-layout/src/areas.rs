@@ -9,6 +9,16 @@ use iron_dom::NodeId;
 use super::{Layout, LayoutBox, Marker, Rect, translate};
 
 impl LayoutBox {
+    /// `transform-origin`, on the page.
+    pub fn origin(&self, effects: &iron_css::Effects) -> (i32, i32) {
+        let bb = self.border_box();
+        let at = |l: Length, size: i32| l.resolve(size).unwrap_or(0);
+        (
+            bb.x + at(effects.origin[0], bb.w),
+            bb.y + at(effects.origin[1], bb.h),
+        )
+    }
+
     /// Children from bottom to top: tree order, reordered by `z-index`, with
     /// sticky boxes above their in-flow siblings.
     pub fn paint_order(&self) -> Vec<&LayoutBox> {
@@ -110,6 +120,10 @@ impl Layout {
 
     fn areas(&self, own: &Own) -> Vec<(NodeId, Rect)> {
         fn walk(b: &LayoutBox, clip: Option<Rect>, own: &Own, out: &mut Vec<(NodeId, Rect)>) {
+            // What scales to nothing has no place to point at.
+            if b.style.clipped_away {
+                return;
+            }
             let start = out.len();
             if b.style.visible {
                 own(b, out);
@@ -120,13 +134,25 @@ impl Layout {
             } else {
                 clip
             };
+            for child in b.paint_order() {
+                walk(child, inner, own, out);
+            }
+            // shortcut: what is cut inside a turned box is cut unturned.
+            let turned = b
+                .style
+                .effects
+                .as_ref()
+                .and_then(|e| Some((e, e.linear()?)));
+            if let Some((effects, matrix)) = turned {
+                let origin = b.origin(effects);
+                for area in &mut out[start..] {
+                    area.1 = transformed(area.1, matrix, origin);
+                }
+            }
             if let Some(clip) = clip {
                 for area in &mut out[start..] {
                     area.1 = intersect(area.1, clip);
                 }
-            }
-            for child in b.paint_order() {
-                walk(child, inner, own, out);
             }
         }
         let mut out = Vec::new();
@@ -136,6 +162,33 @@ impl Layout {
         out.retain(|(_, r)| r.w > 0 && r.h > 0);
         out.reverse();
         out
+    }
+}
+
+/// The bounding box of `r` taken through the matrix (thousandths) at `origin`.
+pub fn transformed(r: Rect, m: [i64; 4], origin: (i32, i32)) -> Rect {
+    let corners = [
+        (r.x, r.y),
+        (r.x + r.w, r.y),
+        (r.x, r.y + r.h),
+        (r.x + r.w, r.y + r.h),
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    for (x, y) in corners {
+        let (x, y) = (i64::from(x - origin.0), i64::from(y - origin.1));
+        let tx = m[0] * x + m[2] * y;
+        let ty = m[1] * x + m[3] * y;
+        x0 = x0.min(tx.div_euclid(1000));
+        y0 = y0.min(ty.div_euclid(1000));
+        x1 = x1.max((tx + 999).div_euclid(1000));
+        y1 = y1.max((ty + 999).div_euclid(1000));
+    }
+    let near = |v: i64| v.clamp(-(1 << 22), 1 << 22) as i32;
+    Rect {
+        x: near(x0) + origin.0,
+        y: near(y0) + origin.1,
+        w: near(x1 - x0),
+        h: near(y1 - y0),
     }
 }
 

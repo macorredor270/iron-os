@@ -190,11 +190,7 @@ impl Painter<'_> {
         let mut items = Vec::new();
         self.group(&mut items, b);
         let bb = b.border_box();
-        let at = |l: Length, size: i32| l.resolve(size).unwrap_or(0);
-        let origin = (
-            bb.x + at(effect.origin[0], bb.w),
-            bb.y + at(effect.origin[1], bb.h),
-        );
+        let origin = b.origin(&effect);
         let half = (bb.w.min(bb.h) / 2).max(0);
         let radius = b
             .style

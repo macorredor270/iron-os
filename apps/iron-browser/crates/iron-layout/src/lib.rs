@@ -25,7 +25,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -41,6 +41,7 @@ use iron_dom::{Document, NodeId, NodeKind};
 pub use iron_font::{FontBook, FontSet};
 
 mod areas;
+pub use areas::transformed;
 mod flex;
 mod grid;
 mod inline;
@@ -1261,13 +1262,22 @@ fn relative(lb: &mut LayoutBox, cb: i32) {
         translate(lb, dx, dy);
     }
     if lb.style.scale != [1000; 2] {
-        let b = lb.border_box();
-        let center = (b.x + b.w / 2, b.y + b.h / 2);
+        if lb.style.scale.contains(&0) && lb.style.rescales() {
+            // It will grow: its boxes keep their size until then.
+            lb.style = restyle(&lb.style, |s| s.clipped_away = true);
+            return;
+        }
+        let center = lb.origin(
+            lb.style
+                .effects
+                .as_deref()
+                .unwrap_or(&iron_css::Effects::NONE),
+        );
         scale_box(lb, center, lb.style.scale.map(|s| s.clamp(0, 10_000)));
     }
 }
 
-/// `transform: scale()` about `center`, applied to the geometry so that
+/// `transform: scale()` about `transform-origin`, applied to the geometry so that
 /// painting and hit testing agree.
 // shortcut: glyph widths follow the vertical factor.
 fn scale_box(lb: &mut LayoutBox, center: (i32, i32), scale: [i32; 2]) {
@@ -2485,65 +2495,95 @@ pub fn layout(doc: &Document, styles: &StyleMap, width: i32, height: i32) -> Lay
 /// Like [`layout`], with the natural sizes of the loaded `<img>` elements
 /// (the others are laid out as their `alt` text by the caller's DOM).
 impl Layout {
-    /// Gives `node`'s box a style that only repaints (see
-    /// [`iron_css::needs_layout`]); false means the page must be laid out again.
-    pub fn repaint(&mut self, node: NodeId, style: &Style) -> bool {
-        fn find(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
-            if b.node == Some(node) {
-                return Some(b);
-            }
-            b.children.iter_mut().find_map(|c| find(c, node))
+    /// Gives the box at `path` (the index of each child on the way from the
+    /// root) a style that only repaints (see [`iron_css::needs_layout`]); false
+    /// means the page must be laid out again.
+    pub fn repaint(&mut self, path: &[usize], style: &Style) -> bool {
+        let mut at = self.root.as_mut();
+        for &i in path {
+            at = at.and_then(|b| b.children.get_mut(i));
         }
-        match self.root.as_mut().and_then(|root| find(root, node)) {
-            Some(b) if !iron_css::needs_layout(&b.style, style) => {
-                let size = b.border_box();
-                let moved = |s: &ComputedStyle, axis: usize| {
-                    let length = if axis == 0 { size.w } else { size.h };
-                    s.translate[axis].resolve(length).unwrap_or(0)
-                };
-                let dx = moved(style, 0) - moved(&b.style, 0);
-                let dy = moved(style, 1) - moved(&b.style, 1);
-                if b.style.color != style.color {
-                    // Another element's text here may or may not inherit the
-                    // colour, which only the cascade knows: lay out again.
-                    if !only_text_of(b, node) {
-                        return false;
-                    }
-                    recolor(b, style.color);
-                }
-                translate(b, dx, dy);
-                let cut = b.style.scrolls && b.style.clips && style.scrolls;
-                b.style = Rc::clone(style);
-                if cut {
-                    b.style = restyle(style, |new| new.clips = true);
-                }
-                true
-            }
-            _ => false,
+        let Some(b) = at.filter(|b| !iron_css::needs_layout(&b.style, style)) else {
+            return false;
+        };
+        let size = b.border_box();
+        let moved = |s: &ComputedStyle, axis: usize| {
+            let length = if axis == 0 { size.w } else { size.h };
+            s.translate[axis].resolve(length).unwrap_or(0)
+        };
+        let dx = moved(style, 0) - moved(&b.style, 0);
+        let dy = moved(style, 1) - moved(&b.style, 1);
+        if b.style.color != style.color {
+            recolor(b, b.style.color, style.color);
         }
+        if (dx, dy) != (0, 0) {
+            translate(b, dx, dy);
+        }
+        let cut = b.style.scrolls && b.style.clips && style.scrolls;
+        b.style = Rc::clone(style);
+        if cut {
+            b.style = restyle(style, |new| new.clips = true);
+        }
+        true
+    }
+
+    /// The way to the first box of each of `nodes`, for [`Layout::repaint`].
+    pub fn paths(&self, nodes: &BTreeSet<usize>) -> BTreeMap<usize, Vec<usize>> {
+        fn walk(
+            b: &LayoutBox,
+            nodes: &BTreeSet<usize>,
+            path: &mut Vec<usize>,
+            out: &mut BTreeMap<usize, Vec<usize>>,
+        ) {
+            if let Some(node) = b.node
+                && nodes.contains(&node.0)
+                && !out.contains_key(&node.0)
+            {
+                out.insert(node.0, path.clone());
+            }
+            for (i, child) in b.children.iter().enumerate() {
+                path.push(i);
+                walk(child, nodes, path, out);
+                path.pop();
+            }
+        }
+        let mut out = BTreeMap::new();
+        if let Some(root) = self.root.as_ref().filter(|_| !nodes.is_empty()) {
+            walk(root, nodes, &mut Vec::new(), &mut out);
+        }
+        out
+    }
+
+    /// The box at one of those paths.
+    pub fn box_at(&self, path: &[usize]) -> Option<&LayoutBox> {
+        let mut at = self.root.as_ref()?;
+        for &i in path {
+            at = at.children.get(i)?;
+        }
+        Some(at)
     }
 }
 
-/// Gives all the text in `b` and its anonymous children a colour.
-fn recolor(b: &mut LayoutBox, color: Color) {
-    for f in b.lines.iter_mut().flat_map(|l| &mut l.fragments) {
-        f.style.color = color;
+/// Gives the text in `b` that has the colour `old` another.
+// shortcut: text below that was given the same colour by a rule changes too.
+fn recolor(b: &mut LayoutBox, old: Color, color: Color) {
+    let marker = match &mut b.marker {
+        Some(Marker::Text(f)) => Some(f),
+        _ => None,
+    };
+    for f in b
+        .lines
+        .iter_mut()
+        .flat_map(|l| &mut l.fragments)
+        .chain(marker)
+    {
+        if f.style.color == old {
+            f.style.color = color;
+        }
     }
     for child in &mut b.children {
-        recolor(child, color);
+        recolor(child, old, color);
     }
-}
-
-/// Whether all the text in `b` takes its colour from `node` itself.
-fn only_text_of(b: &LayoutBox, node: NodeId) -> bool {
-    b.marker.is_none()
-        && b.lines
-            .iter()
-            .flat_map(|l| &l.fragments)
-            .all(|f| f.style.owner == node.0 as u32 + 1)
-        && b.children
-            .iter()
-            .all(|c| c.node.is_none() && only_text_of(c, node))
 }
 
 pub fn layout_with_images(
