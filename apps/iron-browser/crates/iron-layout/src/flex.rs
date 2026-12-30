@@ -121,6 +121,7 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                         _ => Display::Block,
                     };
                     new.float = None;
+                    stack_item(new);
                 });
                 sources.push(Source::Element(child, s));
             }
@@ -159,6 +160,8 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         let s = definite(s, definite_height(&style, width));
         let s = settle(ctx, node, s, content, width, depth + 1);
         let picture = node.is_some_and(|n| natural_size(ctx, n).is_some());
+        // Whether the least width of the container is being looked for.
+        let trial = ctx.measuring.get() > 0 && width <= 1;
         let mr = resolve4(s.margin, width);
         let auto = mr.map(|m| m.is_none());
         let margin = mr.map(|m| m.unwrap_or(0));
@@ -231,6 +234,11 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 let content = measured().0 - edges.0;
                 own.resolve(width).map_or(content, |w| content.min(w - out))
             };
+            // An item with a width of its own asks for all of it, however
+            // short its contents could be.
+            if let (Length::Px(w), true) = (own, trial) {
+                it.min = it.min.max(w - out);
+            }
         }
         let axis = usize::from(column);
         let bound = |l: Length| match l {
@@ -238,9 +246,13 @@ pub(super) fn layout_flex(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
             _ if !column && width < UNBOUNDED => l.resolve(width),
             _ => None,
         };
+        // Only a picture may shrink to nothing.
+        let free = !column && trial && !picture;
         let out = outset(&s, axis, width);
         let bound = |l| bound(l).map(|v| v - out);
-        if let Some(max) = bound(s.max_size[axis]) {
+        if let Some(max) = bound(s.max_size[axis])
+            && (!free || matches!(s.max_size[axis], Length::Px(_)))
+        {
             it.max = max.max(0);
             it.min = it.min.min(it.max);
         }

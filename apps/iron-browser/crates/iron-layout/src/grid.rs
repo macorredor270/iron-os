@@ -40,7 +40,10 @@ struct Lines {
 struct Demand {
     start: usize,
     span: usize,
+    /// The least it stands, and as wide as its longest word: what a
+    /// `min-content` track gives it.
     min: i32,
+    narrow: i32,
     max: i32,
 }
 
@@ -82,6 +85,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 _ => Display::Block,
             };
             new.float = None;
+            stack_item(new);
         });
         items.push(Item {
             node,
@@ -177,14 +181,15 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
         .iter_mut()
         .zip(slots.iter().zip(&places))
         .map(|(item, (slot, place))| {
-            let (mut min, mut max) = (0, 0);
+            let (mut min, mut narrow, mut max) = (0, 0, 0);
             if by_content || unbounded {
-                (min, max) = breadth(ctx, item, width);
+                (min, narrow, max) = breadth(ctx, item, width);
             }
             Demand {
                 start: slot[1],
                 span: place[1].span,
                 min,
+                narrow,
                 max,
             }
         })
@@ -239,6 +244,7 @@ pub(super) fn layout_grid(ctx: &Ctx<'_>, node: NodeId, lb: &mut LayoutBox, depth
                 start: slot[0],
                 span: place[0].span,
                 min: if bx.style.clips { 0 } else { h },
+                narrow: h,
                 max: h,
             }
         })
@@ -344,8 +350,9 @@ fn aligned(align: Align, free: i32) -> i32 {
     }
 }
 
-/// The least and most width `item` asks for, margins included.
-fn breadth(ctx: &Ctx<'_>, item: &mut Item, width: i32) -> (i32, i32) {
+/// The least width `item` asks for, the one of its longest word and the most,
+/// margins included.
+fn breadth(ctx: &Ctx<'_>, item: &mut Item, width: i32) -> (i32, i32, i32) {
     let style = item.style.clone();
     let content = item.content();
     item.style = settle(ctx, item.node, style, content, width, item.depth);
@@ -364,24 +371,24 @@ fn breadth(ctx: &Ctx<'_>, item: &mut Item, width: i32) -> (i32, i32) {
         }),
         _ => None,
     };
-    let (mut min, mut max) = match bound(s.width) {
-        Some(w) => (w, w),
+    let (mut min, mut narrow, mut max) = match bound(s.width) {
+        Some(w) => (w, w, w),
         None => {
             let content = item.content();
             let (min, max) = content_widths(ctx, item.node, s.clone(), content, item.depth);
-            (if s.clips_x { 0 } else { min }, max)
+            (if s.clips_x { 0 } else { min }, min, max)
         }
     };
     if let Some(most) = bound(s.max_size[0]) {
-        (min, max) = (min.min(most), max.min(most));
+        (min, narrow, max) = (min.min(most), narrow.min(most), max.min(most));
     }
     if let Some(least) = bound(s.min_size[0]) {
         // A `min-width` of its own is the least the track owes it, however
         // wide its content.
-        // shortcut: a `min-content` track takes it too.
-        (min, max) = (least, max.max(least));
+        (min, narrow, max) = (least, narrow.max(least), max.max(least));
     }
-    ((min + outer).max(0), (max + outer).max(0))
+    let whole = |w: i32| (w + outer).max(0);
+    (whole(min), whole(narrow), whole(max))
 }
 
 /// Track sizes along one axis: contents first, then the free part of `room`
@@ -411,16 +418,16 @@ fn size_tracks(
     for d in demands.iter().filter(|d| d.span == 1) {
         let t = &tracks[d.start];
         if t.min < 0 {
-            let least = if t.length == Length::MaxContent {
-                d.max
-            } else {
-                d.min
+            let least = match t.length {
+                Length::MaxContent => d.max,
+                Length::MinContent => d.narrow,
+                _ => d.min,
             };
             base[d.start] = base[d.start].max(least);
         }
         if by_content(t) {
             let up_to = if t.length == Length::MinContent {
-                d.min
+                d.narrow
             } else {
                 d.max
             };

@@ -1020,6 +1020,14 @@ fn push_pseudo(ctx: &Ctx<'_>, node: NodeId, after: bool, at: Option<(i32, i32)>)
     }
 }
 
+/// Items of a flex or grid container obey `z-index` without a `position`.
+fn stack_item(style: &mut ComputedStyle) {
+    if style.z_index.is_some() && style.position == Position::Static {
+        style.position = Position::Relative;
+        style.offsets = [Length::Auto; 4];
+    }
+}
+
 /// Runs a measurement layout: nothing it queues is kept.
 fn measuring<T>(ctx: &Ctx<'_>, f: impl FnOnce() -> T) -> T {
     let mark = ctx.pending.borrow().len();
@@ -1776,7 +1784,17 @@ fn layout_fresh(
     };
     let stretched = (cb - ml.unwrap_or(0) - mr.unwrap_or(0) - edges).max(0);
     let wanted = specified.unwrap_or(stretched);
-    let limited = limit(&style, 0, wanted, cb);
+    // In a search for the least width a percentage has nothing to be of, and
+    // only a picture may shrink to nothing.
+    let free = ctx.measuring.get() > 0
+        && cb <= 1
+        && picture.is_none()
+        && !matches!(style.max_size[0], Length::Px(_));
+    let limited = if free {
+        wanted.max(limit(&style, 0, 0, cb))
+    } else {
+        limit(&style, 0, wanted, cb)
+    };
     // A `min-width` / `max-width` that bites behaves like a given width.
     let width = match (specified.is_some() || limited != wanted).then_some(limited) {
         Some(w) => {

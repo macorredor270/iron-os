@@ -28,7 +28,6 @@ struct Painter<'a> {
 }
 
 /// Whether `b` paints all it holds as one, keeping their `z-index` inside.
-// shortcut: a flex or grid item with a `z-index` but no `position` does not.
 fn context(b: &LayoutBox) -> bool {
     let s = &b.style;
     let placed = match s.position {
