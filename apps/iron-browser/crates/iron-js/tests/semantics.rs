@@ -22,6 +22,15 @@ fn check(cases: &[(&str, &str)]) {
     }
 }
 
+/// The same checks `tests/qemu.sh` runs inside IRON OS on every architecture.
+#[test]
+fn architecture_checks() {
+    let mut engine = Engine::new(Limits::default());
+    let value = engine.eval(concat!(include_str!("arch.js"), "r"));
+    let value = value.map_err(|error| error.message).unwrap();
+    assert_eq!(value.to_js_string(engine.heap()).to_string(), "ARCH-OK");
+}
+
 #[test]
 fn temporal_dead_zone() {
     check(&[

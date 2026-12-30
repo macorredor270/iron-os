@@ -307,7 +307,8 @@ fn test262() {
     }
     files.retain(|f| f.to_string_lossy().contains(&filter));
     files.sort();
-    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // Four at most: the machine is shared, and a loaded one times tests out.
+    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get().min(4));
     let work = std::env::temp_dir().join(format!("iron-test262-{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
     // Dealt like cards: slow tests sit in the same folders, so a shard of
@@ -358,9 +359,17 @@ fn test262() {
                 .or_default() += 1;
         }
     }
-    // `TEST262_FAILS=file` lists every failing path with its reason.
-    if let Ok(path) = std::env::var("TEST262_FAILS") {
-        std::fs::write(path, &failures).unwrap();
+    // Every failing path with its reason: `TEST262_FAILS=file`, or the
+    // repository's ignored `build/` directory.
+    let path = std::env::var("TEST262_FAILS").unwrap_or_else(|_| {
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../build/test262-fails.txt"
+        )
+        .into()
+    });
+    if let Err(error) = std::fs::write(&path, &failures) {
+        println!("failure list not written to {path}: {error}");
     }
     let (mut passed, mut total) = (0, 0);
     for (folder, (p, t)) in &folders {

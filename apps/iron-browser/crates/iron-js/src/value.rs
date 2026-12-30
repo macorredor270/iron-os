@@ -1770,7 +1770,7 @@ impl Heap {
 
     /// Whether a cached global slot can be safely promoted for writable JIT access.
     #[inline]
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(jit)]
     pub(crate) fn global_slot_writable(&self, id: ObjId, site: &Cell<Hit>, stamp: u32) -> bool {
         let hit = site.get();
         if hit.stamp != stamp || hit.depth != 0 {
