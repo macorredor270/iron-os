@@ -1374,6 +1374,7 @@ impl<'a> Lexer<'a> {
 }
 
 /// Tokenize `src` completely.
+#[cfg(test)]
 pub fn tokenize(src: &str) -> Result<Vec<Token>, JsError> {
     Lexer::new(src).tokenize_all()
 }

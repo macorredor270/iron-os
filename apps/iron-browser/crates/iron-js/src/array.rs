@@ -110,8 +110,13 @@ fn present(engine: &Engine, this: &Value, index: u64) -> Option<Value> {
     let Value::Object(id) = this else {
         return None;
     };
-    let Some(Object::Array(items)) = engine.heap().get(*id) else {
-        return None;
+    let items = match engine.heap().get(*id)? {
+        Object::Array(items) => items,
+        Object::Typed(view) if view.kind != crate::typed::Kind::View => {
+            let index = usize::try_from(index).ok()?;
+            return (index < view.measure()[0]).then(|| view.get(index))?;
+        }
+        _ => return None,
     };
     let value = stored(items, index).filter(|value| !matches!(value, Value::Tdz))?;
     (!engine.heap().has_extras(*id)).then(|| value.clone())
@@ -366,6 +371,14 @@ fn is_plain(engine: &mut Engine, this: &Value) -> bool {
 }
 
 fn push(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    if let Value::Object(id) = this
+        && is_plain(engine, &this)
+        && engine.heap().is_writable(id, "length")
+        && let Some(items) = engine.heap_mut().dense(id)
+    {
+        items.extend_from_slice(args);
+        return Ok(Value::Number(items.len() as f64));
+    }
     let this = boxed(engine, &this)?;
     if !is_plain(engine, &this) {
         let length = long_length(engine, &this)?;
@@ -1086,9 +1099,12 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let needle = argument(args, 0);
     let mut bare = None;
     for index in start..length {
-        if !is_hole(engine, &this, index, &mut bare, every)?
-            && strict_equals(&item(engine, &this, index)?, &needle)
-        {
+        let value = match present(engine, &this, index) {
+            Some(value) => value,
+            None if is_hole(engine, &this, index, &mut bare, every)? => continue,
+            None => item(engine, &this, index)?,
+        };
+        if strict_equals(&value, &needle) {
             return Ok(Value::Number(index as f64));
         }
     }

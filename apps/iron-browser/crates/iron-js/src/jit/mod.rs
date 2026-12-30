@@ -28,6 +28,7 @@ use crate::value::{ALL, Proto, ScopeEnv, Slot, Value};
 use crate::vm::{Engine, Exit, Frame, Unwind};
 
 #[cfg(jit)]
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 #[cfg(jit)]
 use alloc::vec;
@@ -300,6 +301,19 @@ pub(crate) struct JitContext {
     pub call_depth: u32,
     pub pending_val: Option<Value>,
     pub pending_err: Option<Unwind>,
+    /// Whether the interpreter below can go on with the calls that are not over.
+    lend: bool,
+    /// Those of the call that made this one stop.
+    handed: Vec<Box<Frame>>,
+}
+
+#[cfg(jit)]
+impl JitContext {
+    /// Whether the interpreter should take over, for a collection.
+    #[inline(always)]
+    fn stops(&self, engine: &Engine) -> bool {
+        self.lend && engine.jit_gc_needed()
+    }
 }
 
 /// `value` for compiled code; [`TAG_OTHER`] for a variable without a value yet,
@@ -1106,17 +1120,24 @@ extern "C" fn helper_call(
             this,
             &args[..taken],
             all,
-            (&mut ctx.steps_left, ctx.call_depth + 1),
+            (&mut ctx.steps_left, ctx.call_depth + 1, ctx.lend),
             false,
         );
         let result = match result {
-            Ok(Done::Encoded(bits, tag)) if tag != TAG_HELD && tag != TAG_STR_CONST => {
+            Ok(Done::Encoded(bits, tag))
+                if tag != TAG_HELD && tag != TAG_STR_CONST && !ctx.stops(engine) =>
+            {
                 engine.jit_held.truncate(mark);
                 unsafe { *out_bits = bits };
                 return u32::from(tag);
             }
             Ok(Done::Encoded(bits, tag)) => Ok(decode(&engine.jit_held, &proto.chunk, bits, tag)),
             Ok(Done::Value(value)) => Ok(value),
+            Ok(Done::Frames(frames)) => {
+                engine.jit_held.truncate(mark);
+                ctx.handed = frames;
+                return 0xff;
+            }
             Err(err) => Err(err),
         };
         engine.jit_held.truncate(mark);
@@ -1163,7 +1184,7 @@ fn deliver(
     match result {
         Ok(value) => {
             let tag = give(engine, &value, out_bits);
-            if tag != u32::from(TAG_OTHER) {
+            if tag != u32::from(TAG_OTHER) && !ctx.stops(engine) {
                 return tag;
             }
             ctx.pending_val = Some(value);
@@ -1302,6 +1323,8 @@ extern "C" fn helper_interpret(
     let result = engine.jit_interpret(ctx.chunk, ip as usize, env, stack);
     ctx.steps_left = engine.jit_steps_left();
     match result {
+        // It jumps, so what comes next is not the next instruction.
+        Ok(Some(value)) if matches!(op, Op::TagCached(_)) => give(engine, &value, out_bits),
         Ok(Some(value)) => deliver(ctx, engine, Ok(value), out_bits),
         Ok(None) => 0xfe,
         Err(err) => {
@@ -1370,12 +1393,23 @@ extern "C" fn helper_loop_env(ctx: *mut JitContext, ip: u32) -> u32 {
 #[cfg(jit)]
 const MAX_ARGS: usize = 16;
 
+/// What became of a call that compiled code might do.
+pub(crate) enum Tried {
+    No,
+    Done,
+    /// Not over: the interpreter goes on with these, the last one first.
+    #[cfg_attr(not(jit), allow(dead_code))]
+    Frames(Vec<Box<Frame>>),
+}
+
 /// What a compiled call came to.
 #[cfg(jit)]
 enum Done {
     /// As compiled code has it; a [`TAG_STR_CONST`] is of the callee.
     Encoded(u64, u8),
     Value(Value),
+    /// Not over: the interpreter goes on with these, the last one first.
+    Frames(Vec<Box<Frame>>),
 }
 
 /// A function that compiled code can run.
@@ -1406,7 +1440,7 @@ impl Ready {
         this: (u64, u8),
         args: &[(u64, u8)],
         all: Option<Vec<Value>>,
-        (steps_left, call_depth): (&mut i64, u32),
+        (steps_left, call_depth, lend): (&mut i64, u32, bool),
         made: bool,
     ) -> Result<Done, Unwind> {
         let [rest, list] = match all {
@@ -1517,9 +1551,13 @@ impl Ready {
             call_depth,
             pending_val: None,
             pending_err: None,
+            lend,
+            handed: Vec::new(),
         };
         engine.jit_enter_call();
+        engine.jit_begin(chunk);
         run_code(compiled, compiled.entry_offset, &mut ctx);
+        engine.jit_end();
         *steps_left = ctx.steps_left;
         if ctx.status == STATUS_RETURN {
             engine.jit_leave_call();
@@ -1531,6 +1569,7 @@ impl Ready {
         if ctx.status == STATUS_DEOPT
             && ctx.pending_err.is_none()
             && ctx.pending_val.is_none()
+            && ctx.handed.is_empty()
             && !engine.jit_gc_needed()
             && engine.jit_held.len() < MAX_HELD
         {
@@ -1562,14 +1601,23 @@ impl Ready {
                     .map(|(&bits, &tag)| decode(held, chunk, bits, tag))
                     .collect();
                 let this = decode(held, chunk, this.0, this.1);
-                engine.jit_resume(
+                let frame = engine.jit_frame(
                     id,
                     (ctx.env_rc.take(), this),
                     registers,
                     (ctx.exit_ip, state),
                     stack,
-                    thrown,
-                )
+                );
+                let due = call_depth == 0 || engine.jit_gc_needed();
+                // Below the interpreter's own loop, where garbage is collected.
+                if lend && thrown.is_none() && (due || !ctx.handed.is_empty()) {
+                    engine.jit_leave_call();
+                    *steps_left = engine.jit_steps_left();
+                    let mut frames = vec![frame?];
+                    frames.append(&mut ctx.handed);
+                    return Ok(Done::Frames(frames));
+                }
+                frame.and_then(|frame| engine.jit_resume(frame, thrown))
             }
         };
         engine.jit_leave_call();
@@ -1668,6 +1716,7 @@ pub(crate) fn try_osr(
         return Ok(None);
     }
 
+    let lend = engine.jit_lends();
     let mut ctx = JitContext {
         regs: regs.as_mut_ptr(),
         tags: tags.as_mut_ptr(),
@@ -1692,6 +1741,8 @@ pub(crate) fn try_osr(
         call_depth: 0,
         pending_val: None,
         pending_err: None,
+        lend,
+        handed: Vec::new(),
     };
 
     engine.jit_enter_call();
@@ -1744,6 +1795,7 @@ pub(crate) fn try_osr(
         _ => {
             if ctx.pending_err.is_none()
                 && ctx.pending_val.is_none()
+                && ctx.handed.is_empty()
                 && !engine.jit_gc_needed()
                 && engine.jit_held.len() < MAX_HELD
             {
@@ -1751,7 +1803,11 @@ pub(crate) fn try_osr(
             }
             let extra = ctx.pending_val.take();
             frame.jit_restore_state(&engine.jit_held, ctx.exit_ip, spilled_slice, extra);
-            ctx.pending_err.take().map_or(Ok(None), Err)
+            let handed = core::mem::take(&mut ctx.handed);
+            match ctx.pending_err.take() {
+                Some(err) => Err(err),
+                None => Ok((!handed.is_empty()).then_some(Exit::Calls(handed))),
+            }
         }
     };
     engine.jit_held.truncate(mark);
@@ -1780,36 +1836,36 @@ pub(crate) fn try_call_simple(
     caller: &mut Frame,
     count: u8,
     method: bool,
-) -> Result<bool, Unwind> {
+) -> Result<Tried, Unwind> {
     if !engine.jit_can_nest(MAX_JIT_CALL_DEPTH as usize) {
-        return Ok(false);
+        return Ok(Tried::No);
     }
     let Some((callee_id, at)) = caller.jit_peek_call(count, method) else {
-        return Ok(false);
+        return Ok(Tried::No);
     };
     let Some((proto_ptr, parent_env_ptr)) = engine.jit_simple_closure_raw(callee_id) else {
-        return Ok(false);
+        return Ok(Tried::No);
     };
     let proto = unsafe { &*proto_ptr };
     if method && !proto.is_arrow && !proto.strict && !caller.jit_receiver_is_object_or_nullish(at) {
-        return Ok(false);
+        return Ok(Tried::No);
     }
     let taken = usize::from(count).min(params(proto));
     if taken > MAX_ARGS || takes_lists(proto) && !engine.jit_can_alloc() {
-        return Ok(false);
+        return Ok(Tried::No);
     }
     let Some(ready) = Ready::of(proto) else {
-        return Ok(false);
+        return Ok(Tried::No);
     };
     let steps_before = engine.jit_steps_left();
     if steps_before <= 16 {
-        return Ok(false);
+        return Ok(Tried::No);
     }
     let mark = engine.jit_held.len();
     let mut args = [(0, TAG_UNDEF); MAX_ARGS];
     if !caller.jit_pack_call_args(&mut engine.jit_held, at, &mut args[..taken]) {
         engine.jit_held.truncate(mark);
-        return Ok(false);
+        return Ok(Tried::No);
     }
     let this = if method {
         caller.jit_receiver_encoded(&mut engine.jit_held, at)
@@ -1817,6 +1873,7 @@ pub(crate) fn try_call_simple(
         (0, TAG_UNDEF)
     };
     let all = takes_lists(proto).then(|| caller.jit_call_args(at).to_vec());
+    let lend = engine.jit_lends();
     let mut steps_left = steps_before - 8;
     let result = ready.run(
         engine,
@@ -1824,18 +1881,25 @@ pub(crate) fn try_call_simple(
         this,
         &args[..taken],
         all,
-        (&mut steps_left, 0),
+        (&mut steps_left, 0, lend),
         false,
     );
     engine.jit_sync_steps_left(steps_left);
     let result = result.map(|done| match done {
-        Done::Encoded(bits, tag) => decode(&engine.jit_held, &proto.chunk, bits, tag),
-        Done::Value(value) => value,
+        Done::Encoded(bits, tag) => Ok(decode(&engine.jit_held, &proto.chunk, bits, tag)),
+        Done::Value(value) => Ok(value),
+        Done::Frames(frames) => Err(frames),
     });
     engine.jit_held.truncate(mark);
     // The callee and what it was given stay on the stack until here.
-    caller.jit_finish_call(at, method, result?);
-    Ok(true)
+    match result? {
+        Ok(value) => caller.jit_finish_call(at, method, Some(value)),
+        Err(frames) => {
+            caller.jit_finish_call(at, method, None);
+            return Ok(Tried::Frames(frames));
+        }
+    }
+    Ok(Tried::Done)
 }
 
 /// Calls the closure `id` for a native, if it is compiled: `None` leaves it to
@@ -1883,7 +1947,7 @@ pub(crate) fn try_call(
     }
     let mut steps_left = steps_before - 8;
     let closure = (id, proto, parent);
-    let steps = (&mut steps_left, 0);
+    let steps = (&mut steps_left, 0, false);
     let all = takes_lists(proto).then(|| args.to_vec());
     let result = ready.run(
         engine,
@@ -1898,6 +1962,8 @@ pub(crate) fn try_call(
     let result = result.map(|done| match done {
         Done::Encoded(bits, tag) => decode(&engine.jit_held, &proto.chunk, bits, tag),
         Done::Value(value) => value,
+        // Only to those that lend.
+        Done::Frames(_) => Value::Undefined,
     });
     engine.jit_held.truncate(mark);
     Some(result.map(|value| match value {
@@ -1922,8 +1988,8 @@ pub(crate) fn try_call_simple(
     _caller: &mut Frame,
     _count: u8,
     _method: bool,
-) -> Result<bool, Unwind> {
-    Ok(false)
+) -> Result<Tried, Unwind> {
+    Ok(Tried::No)
 }
 
 #[cfg(not(jit))]

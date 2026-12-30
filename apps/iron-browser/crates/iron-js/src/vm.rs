@@ -20,6 +20,7 @@ use core::any::Any;
 
 use crate::JsError;
 use crate::bytecode::{Chunk, Constant, LoopEnv, Op, PREFIXES};
+use crate::jit::Tried;
 use crate::known::Known;
 use crate::math;
 use crate::units;
@@ -446,9 +447,9 @@ impl Frame {
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_finish_call(&mut self, at: usize, method: bool, result: Value) {
+    pub(crate) fn jit_finish_call(&mut self, at: usize, method: bool, result: Option<Value>) {
         self.stack.truncate(at - usize::from(method));
-        self.stack.push(result);
+        self.stack.extend(result);
     }
 
     fn trace(&self, values: &mut dyn FnMut(&Value), envs: &mut Vec<Rc<ScopeEnv>>) {
@@ -476,6 +477,8 @@ pub(crate) enum Exit {
     Await(ObjId),
     /// Until this call returns.
     Call(Box<Frame>),
+    /// The same, for calls that one another made: the last one runs.
+    Calls(Vec<Box<Frame>>),
     /// Until the collector has looked at the frames.
     Safepoint,
 }
@@ -642,7 +645,7 @@ pub struct Engine {
     #[cfg(jit)]
     pub(crate) jit_stacks: Vec<Vec<Value>>,
     #[cfg(jit)]
-    jit_frame: Option<Box<Frame>>,
+    jit_spare: Option<Box<Frame>>,
     #[cfg(jit)]
     jit_envs: Vec<Rc<ScopeEnv>>,
     /// Monotonic counter for per-class-evaluation private brand keys.
@@ -735,7 +738,7 @@ impl Engine {
             #[cfg(jit)]
             jit_stacks: Vec::new(),
             #[cfg(jit)]
-            jit_frame: None,
+            jit_spare: None,
             #[cfg(jit)]
             jit_envs: Vec::new(),
             next_private: 0,
@@ -1946,6 +1949,18 @@ impl Engine {
                         Err(unwind) => unwind,
                     }
                 }
+                Ok(Exit::Calls(next)) => {
+                    if self.trace.len() + next.len() <= MAX_FRAMES {
+                        self.trace
+                            .extend(next.iter().map(|frame| frame.chunk.clone()));
+                        calls.extend(next);
+                        if self.due() {
+                            self.safepoint(base, &calls);
+                        }
+                        continue;
+                    }
+                    stack_overflow()
+                }
                 Ok(Exit::Safepoint) => {
                     self.safepoint(base, &calls);
                     continue;
@@ -2285,8 +2300,10 @@ impl Engine {
                 }
                 Op::Dup => frame.push(frame.top()),
                 Op::Call(count) => {
-                    if crate::jit::try_call_simple(self, frame, count, false)? {
-                        continue;
+                    match crate::jit::try_call_simple(self, frame, count, false)? {
+                        Tried::No => {}
+                        Tried::Done => continue,
+                        Tried::Frames(frames) => return Ok(Exit::Calls(frames)),
                     }
                     if let Some(next) = self.call_simple(frame, count, false)? {
                         return Ok(Exit::Call(next));
@@ -2357,8 +2374,10 @@ impl Engine {
         if count <= 1 && self.dense_call(frame, count)? {
             return Ok(None);
         }
-        if crate::jit::try_call_simple(self, frame, count, true)? {
-            return Ok(None);
+        match crate::jit::try_call_simple(self, frame, count, true)? {
+            Tried::No => {}
+            Tried::Done => return Ok(None),
+            Tried::Frames(frames) => return Ok(Some(Exit::Calls(frames))),
         }
         if let Some(next) = self.call_simple(frame, count, true)? {
             return Ok(Some(Exit::Call(next)));
@@ -3661,7 +3680,7 @@ impl Engine {
         // The first function of a task is interpreted: it may collect.
         if !self.safe
             && let Value::Object(id) = callee
-            && let Some(result) = crate::jit::try_call(self, id, &this, &args, false)
+            && let Some(result) = self.jit_from_native(id, &this, &args, false)
         {
             self.recycle(args);
             return result;
@@ -3959,7 +3978,14 @@ impl Engine {
 
     #[cfg(jit)]
     pub(crate) fn jit_can_nest(&self, max_jit_depth: usize) -> bool {
-        self.jit_depth < max_jit_depth && self.trace.len() + self.jit_depth < MAX_FRAMES
+        self.jit_depth < max_jit_depth && self.trace.len() < MAX_FRAMES
+    }
+
+    /// Whether what runs now is the interpreter's own loop, which can take over
+    /// calls that compiled code leaves.
+    #[cfg(jit)]
+    pub(crate) fn jit_lends(&self) -> bool {
+        self.jit_depth == 0
     }
 
     #[cfg(jit)]
@@ -3970,6 +3996,19 @@ impl Engine {
     #[cfg(jit)]
     pub(crate) fn jit_leave_call(&mut self) {
         self.jit_depth = self.jit_depth.saturating_sub(1);
+    }
+
+    /// Among the running functions, for the stack of an error.
+    #[cfg(jit)]
+    #[inline(always)]
+    pub(crate) fn jit_begin(&mut self, chunk: &Rc<Chunk>) {
+        self.trace.push(chunk.clone());
+    }
+
+    #[cfg(jit)]
+    #[inline(always)]
+    pub(crate) fn jit_end(&mut self) {
+        self.trace.pop();
     }
 
     #[cfg(jit)]
@@ -4200,6 +4239,21 @@ impl Engine {
         res
     }
 
+    /// Compiled code called by a built-in, which may hold what no collection
+    /// would see.
+    fn jit_from_native(
+        &mut self,
+        id: ObjId,
+        this: &Value,
+        args: &[Value],
+        made: bool,
+    ) -> Option<Result<Value, Unwind>> {
+        let outer = core::mem::replace(&mut self.collectable, false);
+        let result = crate::jit::try_call(self, id, this, args, made);
+        self.collectable = outer;
+        result
+    }
+
     /// The environment of a call to the closure `id`, its slots empty.
     #[cfg(jit)]
     pub(crate) fn jit_env(&mut self, id: ObjId, chunk: &Chunk) -> Rc<ScopeEnv> {
@@ -4230,18 +4284,16 @@ impl Engine {
         }
     }
 
-    /// Goes on in the interpreter with a call to the closure `id` that compiled
-    /// code left at `ip`. Without an environment of its own, one is made.
+    /// The frame of a call to the closure `id` that compiled code left at `ip`. Without an environment of its own, one is made.
     #[cfg(jit)]
-    pub(crate) fn jit_resume(
+    pub(crate) fn jit_frame(
         &mut self,
         id: ObjId,
         (env, this): (Option<Rc<ScopeEnv>>, Value),
         registers: Vec<Value>,
         (ip, state): (usize, Option<&crate::jit::State>),
         stack: Vec<Value>,
-        thrown: Option<Unwind>,
-    ) -> Result<Value, Unwind> {
+    ) -> Result<Box<Frame>, Unwind> {
         let Some(Object::Function { proto, .. }) = self.heap.get(id) else {
             return Err(broken("a function went away while it ran"));
         };
@@ -4276,6 +4328,16 @@ impl Engine {
         frame.ip = ip;
         frame.stack = stack;
         frame.jit_open_guards(state);
+        Ok(frame)
+    }
+
+    /// Goes on in the interpreter with such a call.
+    #[cfg(jit)]
+    pub(crate) fn jit_resume(
+        &mut self,
+        mut frame: Box<Frame>,
+        thrown: Option<Unwind>,
+    ) -> Result<Value, Unwind> {
         if let Some(unwind) = thrown {
             if is_fatal_limit(&unwind) {
                 return Err(unwind);
@@ -4312,7 +4374,7 @@ impl Engine {
             Rc::from_raw(chunk)
         };
         let env = env.unwrap_or_else(|| self.no_env.clone());
-        let mut frame = match self.jit_frame.take() {
+        let mut frame = match self.jit_spare.take() {
             Some(mut frame) => {
                 frame.chunk = chunk.clone();
                 frame.env = env;
@@ -4338,7 +4400,7 @@ impl Engine {
             self.jit_stacks.push(stack);
         }
         frame.env = self.no_env.clone();
-        self.jit_frame = Some(frame);
+        self.jit_spare = Some(frame);
         match done? {
             Exit::Next => Ok(value),
             _ => Err(broken("compiled code cannot pause")),
@@ -4688,7 +4750,7 @@ impl Engine {
             let this = Value::Object(object);
             let Some(Object::Native { function, .. }) = self.heap.get(id) else {
                 if target == id
-                    && let Some(result) = crate::jit::try_call(self, id, &this, &args, true)
+                    && let Some(result) = self.jit_from_native(id, &this, &args, true)
                 {
                     self.recycle(args);
                     return result.map(Called::Done);
