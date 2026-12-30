@@ -417,6 +417,12 @@ impl Frame {
         }
     }
 
+    /// The arguments of the call [`Frame::jit_peek_call`] found.
+    #[cfg(jit)]
+    pub(crate) fn jit_call_args(&self, at: usize) -> &[Value] {
+        self.stack.get(at + 1..).unwrap_or(&[])
+    }
+
     #[cfg(jit)]
     pub(crate) fn jit_receiver_is_object_or_nullish(&self, at: usize) -> bool {
         matches!(
@@ -577,6 +583,8 @@ pub struct Engine {
     pinned: Vec<Value>,
     /// `Array` and its `@@species` getter, as built in.
     pub(crate) array_species: (ObjId, ObjId),
+    /// `Array.prototype.slice`.
+    pub(crate) array_slice: ObjId,
     /// The texts of [`crate::known::Known`].
     pub(crate) known: Vec<Text>,
     /// The typed array an array method was just called on for.
@@ -696,6 +704,7 @@ impl Engine {
             limits,
             pinned: Vec::new(),
             array_species: Default::default(),
+            array_slice: ObjId::MAX,
             known: crate::known::texts(),
             typed_this: None,
             logs: Vec::new(),
@@ -2515,6 +2524,26 @@ impl Engine {
     #[inline(never)]
     fn rare(&mut self, chunk: &Rc<Chunk>, frame: &mut Frame, at: &Op) -> Result<Exit, Unwind> {
         match *at {
+            Op::GetArg => {
+                let key = frame.stack.len().wrapping_sub(1);
+                if let Some(at) = key.checked_sub(1)
+                    && !matches!(frame.stack[key], Value::Number(_))
+                    && let Value::Object(list) = frame.stack[at]
+                {
+                    // Lists have more names than `arguments` does.
+                    self.heap.make_arguments(list);
+                }
+                self.get_prop(frame)?;
+            }
+            Op::PassArgs(first) => {
+                if let [.., function, method, list] = &frame.stack[..]
+                    && first
+                {
+                    self.pass_arguments(first, [function, method, list]);
+                } else if let [.., function, method, _, list] = &frame.stack[..] {
+                    self.pass_arguments(first, [function, method, list]);
+                }
+            }
             Op::Null => frame.push(Value::Null),
             Op::True => frame.push(Value::Bool(true)),
             Op::False => frame.push(Value::Bool(false)),
@@ -3237,6 +3266,7 @@ impl Engine {
             && let Some(value) = elements.get(*number as usize)
             && *number as usize as f64 == *number
             && !matches!(value, Value::Tdz)
+            && !self.heap.is_mapped(*id)
         {
             return Ok(value.clone());
         }
@@ -3283,6 +3313,7 @@ impl Engine {
         if let (Value::Object(id), Value::Number(number)) = (object, key)
             && *number as usize as f64 == *number
             && !self.heap.sealed.contains(id)
+            && !self.heap.is_mapped(*id)
             && let Some(elements) = self.heap.array_mut(*id)
         {
             let index = *number as usize;
@@ -4039,13 +4070,7 @@ impl Engine {
         let Some(Object::Function { proto, env, .. }) = self.heap.get(id) else {
             return None;
         };
-        if !proto.chunk.simple
-            || proto.is_class
-            || proto.is_async
-            || proto.is_generator
-            || proto.rest.is_some()
-            || proto.lazy.is_some()
-        {
+        if !proto.chunk.runs_through || proto.is_class || proto.lazy.is_some() {
             return None;
         }
         Some((
@@ -4063,14 +4088,7 @@ impl Engine {
         let Some(Object::Function { proto, env, .. }) = self.heap.get(id) else {
             return None;
         };
-        if !proto.chunk.simple
-            || proto.is_derived
-            || proto.is_arrow
-            || proto.is_async
-            || proto.is_generator
-            || proto.rest.is_some()
-            || proto.lazy.is_some()
-        {
+        if !proto.chunk.runs_through || proto.is_derived || proto.is_arrow || proto.lazy.is_some() {
             return None;
         }
         Some((
@@ -4439,6 +4457,64 @@ impl Engine {
         }
     }
 
+    /// What `arguments` starts as in a call to the closure `id`.
+    fn arguments_object(
+        &mut self,
+        id: ObjId,
+        proto: &crate::bytecode::FunctionProto,
+        args: Vec<Value>,
+    ) -> Result<ObjId, Unwind> {
+        if proto.lists_arguments {
+            return Ok(self.heap.alloc_array(args));
+        }
+        let list = self.heap.alloc_arguments(args);
+        if proto.strict {
+            self.poison_callee(list)?;
+        } else {
+            self.heap
+                .set_hidden_property(list, "callee", Value::Object(id));
+        }
+        Ok(list)
+    }
+
+    /// The rest parameter and `arguments` of a call to the closure `id`, which
+    /// got `args`.
+    #[cfg(jit)]
+    pub(crate) fn jit_lists(
+        &mut self,
+        id: ObjId,
+        proto: &crate::bytecode::FunctionProto,
+        args: Vec<Value>,
+    ) -> Result<[Option<ObjId>; 2], Unwind> {
+        let rest = proto.rest.map(|from| {
+            let extra = args.get(usize::from(from)..).unwrap_or(&[]).to_vec();
+            self.heap.alloc_array(extra)
+        });
+        let list = match proto.uses_arguments && !proto.is_arrow {
+            true => Some(self.arguments_object(id, proto, args)?),
+            false => None,
+        };
+        Ok([rest, list])
+    }
+
+    /// [`Op::PassArgs`]: `list` as an argument of `method`, called on `function`.
+    pub(crate) fn pass_arguments(&mut self, first: bool, [function, method, list]: [&Value; 3]) {
+        let &Value::Object(list) = list else {
+            return;
+        };
+        let known = match (method, function) {
+            (&Value::Object(method), _) if !first => method == self.apply_id,
+            (&Value::Object(method), &Value::Object(function)) if method == self.call_id => {
+                self.array_slice == function
+            }
+            _ => false,
+        };
+        // shortcut: without the `callee` it would have had from the start.
+        if !known && self.heap.is_array(list) {
+            self.heap.make_arguments(list);
+        }
+    }
+
     /// The frame of a call to the closure `id`.
     fn activate(
         &mut self,
@@ -4492,20 +4568,14 @@ impl Engine {
             };
             set(0, this);
             if proto.uses_arguments {
-                let list = self.heap.alloc_arguments(args.clone());
-                if proto.strict {
-                    self.poison_callee(list)?;
-                } else {
-                    self.heap
-                        .set_hidden_property(list, "callee", Value::Object(id));
-                    if !proto.mapped_params.is_empty() {
-                        let count = args.len().min(proto.mapped_params.len());
-                        self.heap.set_arguments_map(
-                            list,
-                            env.clone(),
-                            proto.mapped_params[..count].to_vec(),
-                        );
-                    }
+                let list = self.arguments_object(id, &proto, args.clone())?;
+                if !proto.mapped_params.is_empty() {
+                    let count = args.len().min(proto.mapped_params.len());
+                    self.heap.set_arguments_map(
+                        list,
+                        env.clone(),
+                        proto.mapped_params[..count].to_vec(),
+                    );
                 }
                 set(1, Value::Object(list));
             }

@@ -1334,6 +1334,10 @@ pub(crate) fn install(engine: &mut Engine) {
                 .define(method, "length", Value::Number(0.0), attr);
         }
     }
+    if let Value::Object(slice) = engine.heap().get_property(id, "slice") {
+        engine.array_slice = slice;
+        engine.pin(Value::Object(slice));
+    }
     crate::collections::species(engine, "Array");
     if let Value::Object(array) = engine.global_value("Array")
         && let Some(Value::Object(getter)) = engine.heap().getter(array, "@@species")

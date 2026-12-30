@@ -73,6 +73,13 @@ pub enum Op {
     This,
     /// `[object, key] -> [value]`
     GetProp,
+    /// [`Op::GetProp`] of the function's `arguments`, which may still be the
+    /// plain list the call made.
+    GetArg,
+    /// `arguments` as the last argument so far of `f.apply(x, …)` or, if set,
+    /// the first of `f.call(…)`: anything that could tell it from a plain list
+    /// gets the real object.
+    PassArgs(bool),
     /// `[object, key, value] -> [value]`
     SetProp,
     /// Converts top of stack via `ToObject` (for `with`).
@@ -346,6 +353,8 @@ pub struct FunctionProto {
     pub strict: bool,
     /// The body reads `arguments`, which is built only then.
     pub uses_arguments: bool,
+    /// All it does with them is what a plain list can answer.
+    pub lists_arguments: bool,
     /// What `length` says.
     pub length: u16,
     /// Which parameter collects the remaining arguments.
@@ -394,6 +403,9 @@ pub struct Chunk {
     pub n_params: u16,
     /// Set for a function a call only has to hand its parameters.
     pub simple: bool,
+    /// Set for a function that compiled code can run: it never pauses, and no
+    /// parameter is also an element of `arguments`.
+    pub(crate) runs_through: bool,
     pub name: Option<String>,
     /// Where the function starts in its script, in bytes.
     pub at: usize,
@@ -478,9 +490,28 @@ impl Chunk {
         }
     }
 
+    /// Whether the function, or one inside it, may write one of its parameters
+    /// or `arguments`. Before [`Chunk::allocate_registers`].
+    pub(crate) fn writes_arguments(&self, params: &[Option<u16>]) -> bool {
+        let given = |slot: u16| slot == 1 || params.contains(&Some(slot));
+        let mut written = self
+            .code
+            .iter()
+            .any(|op| matches!(*op, Op::SetLocal(slot) if given(slot)));
+        self.seen_from_inside(1, &mut |op, slot| {
+            // A function not compiled yet only tells what it names.
+            written |= given(slot) && (slot != 1 || !matches!(op, Op::GetOuter(..)));
+        });
+        written
+    }
+
     /// The slots that functions `depth` levels down may reach `depth` or more
     /// environments up (loop environments only add hops).
     fn named_from_inside(&self, depth: u16, keep: &mut impl FnMut(u16)) {
+        self.seen_from_inside(depth, &mut |_, slot| keep(slot));
+    }
+
+    fn seen_from_inside(&self, depth: u16, see: &mut dyn FnMut(&Op, u16)) {
         for constant in &self.constants {
             let Constant::Function(proto) = constant else {
                 continue;
@@ -491,10 +522,10 @@ impl Chunk {
                 | Op::IterClose(hops, slot) = *op
                     && hops >= depth
                 {
-                    keep(slot);
+                    see(op, slot);
                 }
             }
-            proto.chunk.named_from_inside(depth.saturating_add(1), keep);
+            proto.chunk.seen_from_inside(depth.saturating_add(1), see);
         }
     }
 

@@ -372,3 +372,41 @@ fn missing_arguments_stay_undefined_once_compiled() {
         bad";
     assert_eq!(eval(source), "0");
 }
+
+/// `arguments` and rest parameters, however they are used and handed on.
+#[test]
+fn calls_with_lists_of_arguments_are_compiled() {
+    let source = "
+        const seen = [];
+        const add = function () { let s = 0; for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s };
+        const rest = (first, ...more) => first * 100 + more.length * 10 + (more[1] || 0);
+        const all = (...list) => list.join();
+        const on = function () { return add.apply(this, arguments) };
+        const tail = function () { return Array.prototype.slice.call(arguments, 1).join('') };
+        const kind = function () { return Object.prototype.toString.call(arguments) };
+        const own = { apply(x, list) { return Array.isArray(list) + ':' + list.length } };
+        const other = function () { return own.apply(null, arguments) };
+        const text = function (k) { return typeof arguments[k] };
+        const spread = function () { return add(...arguments, ...[1, 2]) };
+        const inner = function () { return (() => arguments.length + arguments[0])() };
+        function sloppy(a) { a = 5; return arguments[0] }
+        function kept(a) { const f = () => { a++ }; f(); return arguments[0] }
+        function back(a) { arguments[0] = 9; return a }
+        function strict(a) { 'use strict'; a = 5; return arguments[0] }
+        function named(a) { return arguments.callee === named }
+        function given(a, b) { return arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 'none' }
+        class Made { constructor(a, ...b) { this.n = a + b.length + arguments.length } }
+        const again = function (arguments) { return arguments.length };
+        const once = () => [add(1, 2, 3), add(), rest(1), rest(1, 2, 3, 4), all(), all(1, 'b', null), on(4, 5),
+            tail('a', 'b', 'c'), kind(1), other(1, 2), text('slice'), text('length'), text(0),
+            spread(1, 2), inner(7, 8), sloppy(1), sloppy(), kept(1), back(1), back(), strict(1), named(),
+            given(1), given(1, 2), given(1, undefined), new Made(1, 2, 3).n, again('four')].join('|');
+        const first = once();
+        for (let i = 0; i < 1500; i++) if (once() !== first) return i + ' ' + once();
+        return first";
+    assert_eq!(
+        eval(&format!("(function () {{ {source} }})()")),
+        "6|0|100|133||1,b,|9|bc|[object Arguments]|false:2|undefined|number|number|\
+         6|9|5||2|9||1|true|none|2|none|6|4"
+    );
+}

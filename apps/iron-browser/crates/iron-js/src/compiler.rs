@@ -34,6 +34,8 @@ struct Scope {
     is_env: bool,
     /// Something in this function reads its `arguments`.
     uses_arguments: bool,
+    /// In a way that a plain list of them would not do for.
+    whole_arguments: bool,
     /// The object of a `with` whose properties are names here.
     with: Option<With>,
 }
@@ -48,6 +50,7 @@ impl Scope {
             is_var: true,
             is_env: false,
             uses_arguments: false,
+            whole_arguments: false,
             with: None,
         }
     }
@@ -364,6 +367,7 @@ impl Compiler {
             is_var: false,
             is_env: false,
             uses_arguments: false,
+            whole_arguments: false,
             with: None,
         });
     }
@@ -603,6 +607,7 @@ impl Compiler {
             is_var: false,
             is_env: true,
             uses_arguments: false,
+            whole_arguments: false,
             with: None,
         });
     }
@@ -616,6 +621,7 @@ impl Compiler {
             is_var: true,
             is_env: false,
             uses_arguments: false,
+            whole_arguments: false,
             with: None,
         });
     }
@@ -629,6 +635,7 @@ impl Compiler {
             is_var: true,
             is_env: false,
             uses_arguments: false,
+            whole_arguments: false,
             with: None,
         });
     }
@@ -2595,6 +2602,7 @@ impl Compiler {
                         .find(|scope| scope.names.contains_key("arguments"))
                 {
                     scope.uses_arguments = true;
+                    scope.whole_arguments = true;
                 }
                 if name == "undefined" {
                     self.chunk.push(Op::Undefined);
@@ -2661,7 +2669,7 @@ impl Compiler {
                 for element in elements {
                     match element {
                         Some(Expr::Spread(inner)) => {
-                            self.expression(inner)?;
+                            self.spread(inner)?;
                             self.chunk.push(Op::ArrayPushSpread);
                         }
                         Some(element) => {
@@ -2845,6 +2853,19 @@ impl Compiler {
                 property,
                 optional,
             } => {
+                let listed = match property {
+                    MemberProperty::Named(name) => name == "length",
+                    MemberProperty::Computed(key) => !matches!(**key, Expr::Str(_)),
+                };
+                if listed && self.list_arguments(object) {
+                    self.leave_chain(*optional, 0)?;
+                    self.push_key(property)?;
+                    self.chunk.push(match property {
+                        MemberProperty::Named(_) => Op::GetProp,
+                        MemberProperty::Computed(_) => Op::GetArg,
+                    });
+                    return Ok(());
+                }
                 self.expression(object)?;
                 self.leave_chain(*optional, 0)?;
                 self.push_key(property)?;
@@ -3038,7 +3059,7 @@ impl Compiler {
         }
         let method = self.callee(callee)?;
         self.leave_chain(optional, usize::from(method))?;
-        let count = self.arguments(args)?;
+        let count = self.arguments_to(Some(callee), args)?;
         self.chunk.push(match (count, method) {
             (Some(count), true) => Op::CallMethod(count),
             (Some(count), false) => Op::Call(count),
@@ -3095,15 +3116,90 @@ impl Compiler {
         Ok(())
     }
 
+    /// Pushes the `arguments` of this function, if `object` is them, for a use
+    /// that a plain list serves as well.
+    fn list_arguments(&mut self, object: &Expr) -> bool {
+        const NAME: &str = "arguments";
+        if !matches!(object, Expr::Ident(name) if name == NAME)
+            || self.eval
+            || !self.withs(NAME).is_empty()
+        {
+            return false;
+        }
+        let mut scopes = self.scopes.iter_mut().rev();
+        let Some(scope) = scopes.find(|scope| scope.names.contains_key(NAME)) else {
+            return false;
+        };
+        // Not a parameter or a variable of that name.
+        if !scope.is_function
+            || scope.names.get(NAME) != Some(&1)
+            || scope.names.get("this") != Some(&0)
+            || scope.lets.contains(NAME)
+        {
+            return false;
+        }
+        scope.uses_arguments = true;
+        let resolved = self.resolve(NAME);
+        self.load_plain(&resolved, NAME);
+        true
+    }
+
+    /// Pushes what a spread goes through.
+    fn spread(&mut self, source: &Expr) -> Result<(), JsError> {
+        match self.list_arguments(source) {
+            true => Ok(()),
+            false => self.expression(source),
+        }
+    }
+
+    /// `f.apply(x, arguments)` and `f.call(arguments, …)`, the usual ways to
+    /// hand them on.
+    fn passes_arguments(&mut self, callee: &Expr, args: &[Argument], at: usize) -> bool {
+        let Expr::Member {
+            object,
+            property: MemberProperty::Named(name),
+            ..
+        } = callee
+        else {
+            return false;
+        };
+        let first = match name.as_str() {
+            "apply" if at == 1 && args.len() == 2 => false,
+            "call" if at == 0 => true,
+            _ => return false,
+        };
+        if matches!(**object, Expr::Super) {
+            return false;
+        }
+        let Some(Argument::Expr(argument)) = args.get(at) else {
+            return false;
+        };
+        if !self.list_arguments(argument) {
+            return false;
+        }
+        self.chunk.push(Op::PassArgs(first));
+        true
+    }
+
     /// Push the arguments of a call. `None`: they are one array, because of a
     /// spread or because there are too many for the instruction.
     fn arguments(&mut self, args: &[Argument]) -> Result<Option<u8>, JsError> {
+        self.arguments_to(None, args)
+    }
+
+    fn arguments_to(
+        &mut self,
+        callee: Option<&Expr>,
+        args: &[Argument],
+    ) -> Result<Option<u8>, JsError> {
         if args.len() > 200 || args.iter().any(|arg| matches!(arg, Argument::Spread(_))) {
             self.argument_list(args)?;
             return Ok(None);
         }
-        for argument in args {
-            if let Argument::Expr(argument) = argument {
+        for (at, argument) in args.iter().enumerate() {
+            if let Argument::Expr(argument) = argument
+                && !callee.is_some_and(|callee| self.passes_arguments(callee, args, at))
+            {
                 self.expression(argument)?;
             }
         }
@@ -3119,7 +3215,7 @@ impl Compiler {
                     self.chunk.push(Op::ArrayPush);
                 }
                 Argument::Spread(argument) => {
-                    self.expression(argument)?;
+                    self.spread(argument)?;
                     self.chunk.push(Op::ArrayPushSpread);
                 }
             }
@@ -3940,6 +4036,7 @@ impl Compiler {
             is_derived: false,
             strict: self.strict || has_use_strict(body),
             uses_arguments: false,
+            lists_arguments: false,
             length: length as u16,
             rest: None,
             itself: None,
@@ -4234,6 +4331,12 @@ impl Compiler {
         }
         let strict = core::mem::replace(&mut self.strict, outer_strict);
         let uses_arguments = self.scopes.last().is_some_and(|scope| scope.uses_arguments);
+        let mut lists_arguments = uses_arguments
+            && !self
+                .scopes
+                .last()
+                .is_some_and(|scope| scope.whole_arguments)
+            && !self.evals.iter().any(|at| function.span.contains(at));
         let mut chunk = core::mem::replace(&mut self.chunk, outer_chunk);
         self.loops = outer_loops;
         self.pending_label = outer_label;
@@ -4250,7 +4353,7 @@ impl Compiler {
             .params
             .iter()
             .all(|p| matches!(p, Pattern::Ident(_)));
-        let mapped_params: Vec<Option<u16>> =
+        let mut mapped_params: Vec<Option<u16>> =
             if !strict && uses_arguments && !function.is_arrow && simple_params {
                 let mut seen = BTreeSet::new();
                 let mut slots = alloc::vec![None; function.params.len()];
@@ -4265,6 +4368,11 @@ impl Compiler {
             } else {
                 Vec::new()
             };
+        // Without a write there is nothing to keep in step.
+        lists_arguments &= !chunk.writes_arguments(&mapped_params);
+        if lists_arguments {
+            mapped_params.clear();
+        }
         chunk.n_locals = locals;
         chunk.let_slots = core::mem::take(&mut self.let_slots);
         self.let_slots = outer_lets;
@@ -4274,7 +4382,9 @@ impl Compiler {
         chunk.script = self.source.as_ptr() as usize;
         chunk.allocate_registers(&mapped_params);
         chunk.fuse();
-        chunk.simple = !(function.is_generator || function.is_async || uses_arguments);
+        chunk.runs_through =
+            !(function.is_generator || function.is_async) && mapped_params.is_empty();
+        chunk.simple = chunk.runs_through && !uses_arguments;
         Ok(FunctionProto {
             chunk: Rc::new(chunk),
             source: self.source.clone(),
@@ -4286,6 +4396,7 @@ impl Compiler {
             is_derived: false,
             strict,
             uses_arguments,
+            lists_arguments,
             length: length.unwrap_or(function.params.len() as u16),
             rest,
             itself,

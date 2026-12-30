@@ -1016,6 +1016,8 @@ pub struct Heap {
     extras: BTreeMap<ObjId, PlainObject>,
     /// Sloppy mapped `arguments` objects: maps element index -> parameter slot in `ScopeEnv`.
     mapped_args: BTreeMap<ObjId, (Rc<ScopeEnv>, Vec<Option<u16>>)>,
+    /// The lowest and the highest of them.
+    mapped_ids: (ObjId, ObjId),
     /// What the host put behind an object, such as which node it stands for.
     /// Apart from the properties: page code cannot reach or forge it.
     pub(crate) handles: BTreeMap<ObjId, u64>,
@@ -1051,6 +1053,7 @@ impl Heap {
             objects: Vec::new(),
             extras: BTreeMap::new(),
             mapped_args: BTreeMap::new(),
+            mapped_ids: (ObjId::MAX, 0),
             handles: BTreeMap::new(),
             internals: BTreeMap::new(),
             intrinsics: Vec::new(),
@@ -1345,6 +1348,10 @@ impl Heap {
         }
         self.extras.retain(|id, _| marks[*id as usize]);
         self.mapped_args.retain(|id, _| marks[*id as usize]);
+        self.mapped_ids = match (self.mapped_args.keys().next(), self.mapped_args.keys().last()) {
+            (Some(&first), Some(&last)) => (first, last),
+            _ => (ObjId::MAX, 0),
+        };
         self.internals.retain(|id, _| marks[*id as usize]);
         self.root.prune();
         collected
@@ -2388,11 +2395,19 @@ impl Heap {
     /// The `arguments` of a call: the storage of an array, but not one.
     pub(crate) fn alloc_arguments(&mut self, values: Vec<Value>) -> ObjId {
         let id = self.alloc_array(values);
+        self.make_arguments(id);
+        id
+    }
+
+    /// Turns a plain list into an arguments object, if it is not one yet.
+    pub(crate) fn make_arguments(&mut self, id: ObjId) {
+        if self.is_arguments(id) {
+            return;
+        }
         self.set_prototype(id, Proto::Object.id());
         self.set_hidden_property(id, "$arguments", Value::Bool(true));
         let iterate = self.get_property(Proto::Array.id(), "values");
         self.set_hidden_property(id, "@@iterator", iterate);
-        id
     }
 
     pub(crate) fn set_arguments_map(
@@ -2403,7 +2418,14 @@ impl Heap {
     ) {
         if slots.iter().any(Option::is_some) {
             self.mapped_args.insert(id, (env, slots));
+            self.mapped_ids = (self.mapped_ids.0.min(id), self.mapped_ids.1.max(id));
         }
+    }
+
+    /// Whether elements of `id` may be parameters of a running function.
+    #[inline(always)]
+    pub(crate) fn is_mapped(&self, id: ObjId) -> bool {
+        id >= self.mapped_ids.0 && id <= self.mapped_ids.1 && self.mapped_args.contains_key(&id)
     }
 
     pub(crate) fn mapped_get(&self, id: ObjId, index: usize) -> Option<Value> {

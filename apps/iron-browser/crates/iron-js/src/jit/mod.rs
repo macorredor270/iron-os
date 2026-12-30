@@ -1067,6 +1067,17 @@ extern "C" fn helper_call(
         let Some(ready) = Ready::of(proto) else {
             return 0;
         };
+        let all = match takes_lists(proto) {
+            true if !engine.jit_can_alloc() || arg_slots.iter().any(|s| s.tag == TAG_OTHER) => {
+                return 0;
+            }
+            true => Some(
+                (arg_slots.iter())
+                    .map(|item| decode(&engine.jit_held, caller_chunk, item.bits, item.tag))
+                    .collect(),
+            ),
+            false => None,
+        };
         let mark = engine.jit_held.len();
         ctx.steps_left -= 8;
         let from_caller = |engine: &mut Engine, item: JitVal| match item.tag {
@@ -1078,11 +1089,8 @@ extern "C" fn helper_call(
             tag => (item.bits, tag),
         };
         let mut args = [(0, TAG_UNDEF); MAX_ARGS];
-        let taken = arg_slots
-            .len()
-            .min(MAX_ARGS)
-            .min(proto.chunk.n_params as usize);
-        if taken < arg_slots.len().min(proto.chunk.n_params as usize) {
+        let taken = arg_slots.len().min(params(proto));
+        if taken > MAX_ARGS {
             return 0;
         }
         for (arg, slot) in args.iter_mut().zip(&arg_slots[..taken]) {
@@ -1097,6 +1105,7 @@ extern "C" fn helper_call(
             (callee_id, proto, parent_env),
             this,
             &args[..taken],
+            all,
             (&mut ctx.steps_left, ctx.call_depth + 1),
             false,
         );
@@ -1240,6 +1249,19 @@ extern "C" fn helper_interpret(
         return 0;
     };
     let operands = unsafe { core::slice::from_raw_parts(slots, (shape & 0xff) as usize) };
+    if let (&Op::PassArgs(first), [list]) = (op, operands) {
+        let below = if first { 2 } else { 3 };
+        let under = unsafe { core::slice::from_raw_parts(slots.sub(below), 2) };
+        let value = |item: &JitVal| match item.tag {
+            TAG_OBJ => Value::Object(item.bits as u32),
+            _ => Value::Undefined,
+        };
+        engine.pass_arguments(first, [&value(&under[0]), &value(&under[1]), &value(list)]);
+        if list.tag != TAG_OTHER {
+            unsafe { *out_bits = list.bits };
+            return u32::from(list.tag);
+        }
+    }
     if let (Op::StrictEq | Op::StrictNe | Op::Eq | Op::Ne, [a, b]) = (op, operands) {
         let strict = matches!(op, Op::StrictEq | Op::StrictNe);
         let equal = plainly_equal(engine, chunk, strict, a, b).or_else(|| {
@@ -1383,9 +1405,14 @@ impl Ready {
         (id, proto, parent): (u32, &crate::bytecode::FunctionProto, *const ScopeEnv),
         this: (u64, u8),
         args: &[(u64, u8)],
+        all: Option<Vec<Value>>,
         (steps_left, call_depth): (&mut i64, u32),
         made: bool,
     ) -> Result<Done, Unwind> {
+        let [rest, list] = match all {
+            Some(all) => engine.jit_lists(id, proto, all)?,
+            None => [None, None],
+        };
         let compiled = &*self.0;
         let chunk = &proto.chunk;
         let n_locals = chunk.n_locals as usize;
@@ -1419,6 +1446,13 @@ impl Ready {
                 (regs[first + at], tags[first + at]) = (bits, tag);
             }
         }
+        let rest = proto.rest.map(|at| first + usize::from(at)).zip(rest);
+        let lists = [rest, list.map(|list| (1, list))];
+        for (slot, list) in lists.into_iter().flatten() {
+            if slot < n_locals {
+                (regs[slot], tags[slot]) = (u64::from(list), TAG_OBJ);
+            }
+        }
         if let Some(slot) = proto
             .itself
             .map(usize::from)
@@ -1446,6 +1480,11 @@ impl Ready {
                 let slot = (first + at) as u16;
                 if chunk.registers.binary_search(&slot).is_err() {
                     env.set(slot, decode(&engine.jit_held, chunk, bits, tag));
+                }
+            }
+            for (slot, list) in lists.into_iter().flatten() {
+                if chunk.registers.binary_search(&(slot as u16)).is_err() {
+                    env.set(slot as u16, Value::Object(list));
                 }
             }
             if let Some(slot) = proto.itself {
@@ -1719,6 +1758,20 @@ pub(crate) fn try_osr(
     done
 }
 
+/// Whether a call of `proto` makes a rest parameter or `arguments`.
+#[cfg(jit)]
+#[inline(always)]
+fn takes_lists(proto: &crate::bytecode::FunctionProto) -> bool {
+    proto.rest.is_some() || proto.uses_arguments
+}
+
+/// How many parameters of `proto` take one argument each.
+#[cfg(jit)]
+#[inline(always)]
+fn params(proto: &crate::bytecode::FunctionProto) -> usize {
+    usize::from(proto.rest.unwrap_or(proto.chunk.n_params))
+}
+
 /// Attempts to execute a hot simple function call directly in native x86-64
 /// without allocating a [`Frame`] or [`ScopeEnv`].
 #[cfg(jit)]
@@ -1741,8 +1794,8 @@ pub(crate) fn try_call_simple(
     if method && !proto.is_arrow && !proto.strict && !caller.jit_receiver_is_object_or_nullish(at) {
         return Ok(false);
     }
-    let taken = usize::from(count).min(proto.chunk.n_params as usize);
-    if taken > MAX_ARGS {
+    let taken = usize::from(count).min(params(proto));
+    if taken > MAX_ARGS || takes_lists(proto) && !engine.jit_can_alloc() {
         return Ok(false);
     }
     let Some(ready) = Ready::of(proto) else {
@@ -1763,12 +1816,14 @@ pub(crate) fn try_call_simple(
     } else {
         (0, TAG_UNDEF)
     };
+    let all = takes_lists(proto).then(|| caller.jit_call_args(at).to_vec());
     let mut steps_left = steps_before - 8;
     let result = ready.run(
         engine,
         (callee_id, proto, parent_env_ptr),
         this,
         &args[..taken],
+        all,
         (&mut steps_left, 0),
         false,
     );
@@ -1807,8 +1862,8 @@ pub(crate) fn try_call(
     {
         return None;
     }
-    let taken = args.len().min(proto.chunk.n_params as usize);
-    if taken > MAX_ARGS {
+    let taken = args.len().min(params(proto));
+    if taken > MAX_ARGS || takes_lists(proto) && !engine.jit_can_alloc() {
         return None;
     }
     let ready = Ready::of(proto)?;
@@ -1829,7 +1884,16 @@ pub(crate) fn try_call(
     let mut steps_left = steps_before - 8;
     let closure = (id, proto, parent);
     let steps = (&mut steps_left, 0);
-    let result = ready.run(engine, closure, receiver, &encoded[..taken], steps, made);
+    let all = takes_lists(proto).then(|| args.to_vec());
+    let result = ready.run(
+        engine,
+        closure,
+        receiver,
+        &encoded[..taken],
+        all,
+        steps,
+        made,
+    );
     engine.jit_sync_steps_left(steps_left);
     let result = result.map(|done| match done {
         Done::Encoded(bits, tag) => decode(&engine.jit_held, &proto.chunk, bits, tag),

@@ -178,6 +178,7 @@ fn effect(op: Op) -> Option<(usize, usize)> {
         | Op::InitFields
         | Op::DefineClass(false)
         | Op::HidePrivate
+        | Op::PassArgs(_)
         | Op::InitPrivate
         | Op::DestructureOpen => (1, 1),
         Op::MakeRegExp
@@ -262,7 +263,7 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
         }
     }
 
-    if !has_back_edge && !chunk.simple {
+    if !has_back_edge && !chunk.runs_through {
         return None;
     }
 
@@ -500,7 +501,7 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
                         d -= 1;
                         ip += 1;
                     }
-                    Op::GetProp => {
+                    Op::GetProp | Op::GetArg => {
                         if d < 2 {
                             return None;
                         }
@@ -2118,8 +2119,13 @@ impl<'a> Compiler<'a> {
                     self.slot_tag_known[d - 1] = 0;
                     ip += 1;
                 }
-                Op::GetProp => {
+                Op::GetProp | Op::GetArg => {
                     let [fail, resume] = self.slow_label(ip, ip + 1, d, 2);
+                    if op == Op::GetArg {
+                        self.asm
+                            .cmp8_mem_imm(Reg::Rbp, self.slot_tag(d - 1), TAG_NUM);
+                        self.asm.jcc(Cond::Ne, fail);
+                    }
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 2));
