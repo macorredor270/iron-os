@@ -53,7 +53,19 @@ def gated_modules():
     return present
 
 def platform_modules():
-    return {a: {p.stem for p in (ROOT / f"platforms/{a}/src").glob("*.rs")} for a in ARCHS}
+    """The modules each kernel is built from, wherever their files are."""
+    present = {}
+    for arch in ARCHS:
+        found, files = set(), [ROOT / f"platforms/{arch}/src/main.rs"]
+        while files:
+            path = files.pop()
+            text = path.read_text()
+            for where, name in re.findall(r'(?:#\[path = "([^"]+)"\]\s*)?^(?:pub )?mod (\w+);', text, re.M):
+                found.add(name)
+                if where:
+                    files.append((path.parent / where).resolve())
+        present[arch] = found
+    return present
 
 def tests():
     present = {a: set() for a in ARCHS}

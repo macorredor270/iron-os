@@ -9,6 +9,7 @@ syscall Chown aarch64 arm64 has only fchownat
 syscall Lchown aarch64 arm64 has only fchownat
 syscall Creat aarch64 arm64 has only openat
 syscall Open aarch64 arm64 has only openat
+syscall Link aarch64 arm64 has only linkat
 syscall Dup2 aarch64 arm64 has only dup3
 syscall EpollWait aarch64 arm64 has only epoll_pwait
 syscall Fork aarch64 arm64 has only clone

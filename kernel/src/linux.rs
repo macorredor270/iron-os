@@ -1114,12 +1114,12 @@ pub fn dispatch(
             Ok(target) => crate::mounts::unmount(&target).map_or_else(|error| -error, |()| 0),
             Err(error) => -error,
         },
-        Sys::Statfs => files::statfs(process, user, args[0], args[1]),
-        Sys::Fstatfs => files::fstatfs(process, user, args[0], args[1]),
+        Sys::Statfs => files::statfs(process, user, args[0], args[1], false),
+        Sys::Fstatfs => files::fstatfs(process, user, args[0], args[1], false),
         // i386 passes the size of its structure before the buffer.
         Sys::Statfs64 | Sys::Fstatfs64 if args[1] != 84 => -EINVAL,
-        Sys::Statfs64 => files::statfs(process, user, args[0], args[2]),
-        Sys::Fstatfs64 => files::fstatfs(process, user, args[0], args[2]),
+        Sys::Statfs64 => files::statfs(process, user, args[0], args[2], true),
+        Sys::Fstatfs64 => files::fstatfs(process, user, args[0], args[2], true),
         Sys::Utimensat | Sys::UtimensatTime64 => {
             let wide = sys == Sys::UtimensatTime64 || user.word() == 8;
             files::utimensat(process, user, args[0], args[1], args[2], args[3], wide)
@@ -1130,6 +1130,17 @@ pub fn dispatch(
             return Outcome::Exit(code);
         }
         Sys::Brk => brk(process, user, args[0]),
+        // i386's first `mmap` has its arguments in memory.
+        Sys::Mmap if user.word() == 4 => {
+            let mut raw = [0u8; 24];
+            if user.copy_from_user(args[0], &mut raw) {
+                let (words, _) = raw.as_chunks::<4>();
+                let args = core::array::from_fn(|at| u32::from_le_bytes(words[at]).into());
+                mmap(process, user, args, false)
+            } else {
+                -EFAULT
+            }
+        }
         Sys::Mmap => mmap(process, user, args, false),
         Sys::Mmap2 => mmap(process, user, args, true),
         Sys::Munmap => {
