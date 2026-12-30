@@ -23,6 +23,10 @@ use crate::motion::{MOTION_MS, Motions};
 use crate::tabs::{SharedPlaces, Shortcut, Tab};
 
 const WHEEL_STEP: i32 = 60;
+/// While the page glides after the wheel: a frame, and the time in which half
+/// of what is left is covered.
+const GLIDE_MS: u64 = 16;
+const GLIDE_HALF_MS: u64 = 35;
 /// Text size of the status bubble, in pixels.
 const STATUS_PX: i32 = 14;
 
@@ -127,6 +131,8 @@ pub struct Gui {
     /// The step of the loading mark, and what is left of a menu's way in.
     phase: u32,
     slide: i32,
+    /// What the wheel still has to scroll, and when it last moved.
+    glide: (i32, u64),
     find: Option<Find>,
     /// The suggestion chosen with the keyboard.
     chosen: Option<usize>,
@@ -223,6 +229,7 @@ impl Gui {
             menu: None,
             phase: 0,
             slide: 0,
+            glide: (0, 0),
             find: None,
             chosen: None,
             select_all: false,
@@ -326,6 +333,7 @@ impl Gui {
             .is_some_and(|(_, page, _)| *page != key.1);
         if turned {
             self.scroll = 0;
+            self.glide.0 = 0;
         }
         let dom = self.browser.presented_graphical();
         let view = self.page_size();
@@ -1323,6 +1331,17 @@ impl Gui {
                 }
             }
         }
+        if self.glide.0 != 0
+            && let Some(now) = loader.now_ms()
+        {
+            if now >= self.glide.1 + GLIDE_MS - 4 {
+                self.glide(now, loader);
+                tick.redrawn = true;
+            }
+            if self.glide.0 != 0 {
+                tick.next = sooner(tick.next, Some(GLIDE_MS - now % GLIDE_MS));
+            }
+        }
         if self.slide > 0 {
             if self.menu.is_none() || loader.now_ms().is_none() {
                 self.slide = 0;
@@ -1337,6 +1356,9 @@ impl Gui {
 
     /// Handles one event. Returns `false` when the user quits.
     pub fn handle(&mut self, event: Event, loader: &mut dyn Loader) -> bool {
+        if !matches!(event, Event::Wheel(_) | Event::Move(..) | Event::Release) {
+            self.glide.0 = 0;
+        }
         // Other users of the loader may have changed it.
         loader.scope(self.tabs[self.active].id);
         match event {
@@ -1364,7 +1386,21 @@ impl Gui {
                 } else {
                     let step = n * WHEEL_STEP * 100 / self.zoom;
                     if !self.wheel_box(0, step, loader) {
-                        self.scroll_by(step);
+                        match loader.now_ms() {
+                            Some(now) => {
+                                let (left, since) = self.glide;
+                                // Turning back stops the way there at once.
+                                let left = if left.signum() == -step.signum() {
+                                    0
+                                } else {
+                                    left
+                                };
+                                let room = (-self.scroll, self.max_scroll() - self.scroll);
+                                let since = if left == 0 { now } else { since };
+                                self.glide = ((left + step).clamp(room.0, room.1), since);
+                            }
+                            None => self.scroll_by(step),
+                        }
                     }
                 }
             }
@@ -1399,7 +1435,12 @@ impl Gui {
             self.open_tab(&url, true, loader);
         }
         self.relayout();
-        // The page hears where its window is, and may answer with changes.
+        self.tell_view(loader);
+        true
+    }
+
+    /// The page hears where its window is, and may answer with changes.
+    fn tell_view(&mut self, loader: &mut dyn Loader) {
         let (width, height) = self.page_size();
         let view = View {
             width,
@@ -1408,7 +1449,25 @@ impl Gui {
         };
         self.browser.set_view(view, loader);
         self.relayout();
-        true
+    }
+
+    /// Moves the page a frame further along what the wheel asked for.
+    fn glide(&mut self, now: u64, loader: &mut dyn Loader) {
+        let (left, since) = self.glide;
+        let spent = now.saturating_sub(since).clamp(1, 100) as i32;
+        // Close to a half every `GLIDE_HALF_MS`; at least a pixel, so it ends.
+        let step = left * spent / (spent + GLIDE_HALF_MS as i32);
+        let step = if step == 0 { left.signum() } else { step };
+        let before = self.scroll;
+        self.scroll_by(step);
+        // The end of the page, or of the way.
+        let left = if self.scroll == before {
+            0
+        } else {
+            left - step
+        };
+        self.glide = (left, now);
+        self.tell_view(loader);
     }
 
     /// Selects page text between two window points and returns it.
@@ -1807,6 +1866,36 @@ mod tests {
         fn fetch(&mut self, _: &str, _: Option<&crate::browser::Post>) -> Result<Fetched, String> {
             Err(String::from("sin red"))
         }
+    }
+
+    #[test]
+    fn the_wheel_glides_to_the_same_place() {
+        struct Clock(u64);
+        impl Loader for Clock {
+            fn load(&mut self, _: &str) -> Result<Vec<u8>, String> {
+                Ok("<p>x</p>".repeat(400).into_bytes())
+            }
+            fn now_ms(&mut self) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+        let mut clock = Clock(1000);
+        let mut gui = Gui::new(400, 300, "/www/long.html", &mut clock);
+        gui.mouse = (100, 200);
+        gui.handle(Event::Wheel(2), &mut clock);
+        let mut seen = alloc::vec![gui.scroll];
+        for _ in 0..80 {
+            clock.0 += GLIDE_MS;
+            gui.tick(&mut clock);
+            seen.push(gui.scroll);
+        }
+        assert_eq!(seen[0], 0);
+        assert!(
+            seen.is_sorted() && seen[2] > 0 && seen[2] < 2 * WHEEL_STEP,
+            "{seen:?}"
+        );
+        assert_eq!(gui.scroll, 2 * WHEEL_STEP);
+        assert_eq!(gui.glide.0, 0);
     }
 
     #[test]
