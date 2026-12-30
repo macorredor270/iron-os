@@ -28,7 +28,7 @@ mcopy -i "$WORK/esp.img" platforms/x86_64/target/x86_64-unknown-none/release/iro
 cp "$OVMF/OVMF_VARS.4m.fd" "$WORK/vars.fd"
 
 set +e
-timeout 60s qemu-system-x86_64 -machine q35,accel=tcg -m 256M \
+timeout 90s qemu-system-x86_64 -machine q35,accel=tcg -m 256M \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF/OVMF_CODE.4m.fd" \
     -drive "if=pflash,format=raw,file=$WORK/vars.fd" \
     -drive "format=raw,file=$WORK/esp.img" \

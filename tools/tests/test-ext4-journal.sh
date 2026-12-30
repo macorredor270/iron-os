@@ -13,6 +13,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck dumpe2fs; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-ext4-journal.img"
 SEED="$ROOT/build/ext4-journal-seed.txt"
@@ -99,7 +102,7 @@ qemu_common=(
 first="$ROOT/build/ext4-journal-first.log"
 set +e
 (sleep 8; printf 'ext2-live-test\r'; sleep 10) | timeout 26s \
-    qemu-system-x86_64 "${qemu_common[@]}" >"$first" 2>&1
+    "${QEMU[@]}" "${qemu_common[@]}" >"$first" 2>&1
 set -e
 grep -aqF 'EXT2-LIVE-WRITE-OK' "$first" || {
     echo "FAIL: the mount did not finish after replaying the journal" >&2
@@ -137,7 +140,7 @@ e2fsck -fn "$DISK" > "$ROOT/build/ext4-journal-e2fsck.log" 2>&1 || {
 second="$ROOT/build/ext4-journal-second.log"
 set +e
 (sleep 8; printf 'ext2-live-test\r'; sleep 8) | timeout 24s \
-    qemu-system-x86_64 "${qemu_common[@]}" >"$second" 2>&1
+    "${QEMU[@]}" "${qemu_common[@]}" >"$second" 2>&1
 set -e
 grep -aqF 'EXT2-LIVE-PERSIST-OK' "$second" || {
     echo "FAIL: the volume did not mount cleanly after the recovery" >&2

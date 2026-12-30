@@ -12,6 +12,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-ext2-stress.img"
 SEED="$ROOT/build/ext2-stress-seed.txt"
@@ -24,7 +27,7 @@ debugfs -w -R "write $SEED /hello.txt" "$DISK" >/dev/null 2>&1
 log="$ROOT/build/ext2-stress.log"
 set +e
 (sleep 8; printf 'ext2-stress-test\r'; sleep 12) | timeout 24s \
-    qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+    "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -drive "id=iron-data,if=none,file=$DISK,format=raw" \
     -device virtio-blk-pci,disable-modern=on,drive=iron-data,queue-size=256 \

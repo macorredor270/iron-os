@@ -19,6 +19,9 @@ case "$DEVICE" in
     nvme) ADAPTER=(-device nvme,serial=iron,drive=iron-data) ;;
     *) echo "IRON_DEVICE must be virtio, ahci or nvme" >&2; exit 1 ;;
 esac
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 
 for BLOCK_SIZE in 2048 4096; do
@@ -35,7 +38,7 @@ for BLOCK_SIZE in 2048 4096; do
         local log="$1"
         set +e
         (sleep 8; printf 'ext2-live-test\r'; sleep 7) | timeout 21s \
-            qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+            "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
             -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
             -drive "id=iron-data,if=none,file=$DISK,format=raw" \
             "${ADAPTER[@]}" \

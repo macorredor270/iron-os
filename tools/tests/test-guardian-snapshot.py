@@ -109,7 +109,7 @@ def main():
         machine = terminal(disk)
         try:
             run(machine, "snapshot restore 1", "Nothing written.")
-            if state(disk) == good or "partition at LBA 65536" not in machine.text():
+            if state(disk) == good or f"partition at LBA {DATA_LBA}" not in machine.text():
                 raise AssertionError("restore without confirm wrote, or did not list the partitions")
             run(machine, "snapshot restore 1 confirm", "snapshot restored")
             machine.send("boot\r")

@@ -4,10 +4,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// Boot message when `init` finds no disk.
-#[cfg(target_arch = "x86_64")]
 pub const NOT_FOUND: &str = "[INFO] No VirtIO, AHCI or NVMe block device found\n";
-#[cfg(not(target_arch = "x86_64"))]
-pub const NOT_FOUND: &str = "[INFO] No VirtIO block device found\n";
 
 const NONE: u8 = 0;
 const VIRTIO: u8 = 1;
@@ -74,13 +71,11 @@ pub fn init() -> Result<bool, &'static str> {
         GUARDIAN.store(detect_guardian(), Ordering::Release);
         return Ok(true);
     }
-    #[cfg(target_arch = "x86_64")]
     if crate::ahci::init()? {
         BACKEND.store(AHCI, Ordering::Release);
         GUARDIAN.store(detect_guardian(), Ordering::Release);
         return Ok(true);
     }
-    #[cfg(target_arch = "x86_64")]
     if crate::nvme::init()? {
         BACKEND.store(NVME, Ordering::Release);
         GUARDIAN.store(detect_guardian(), Ordering::Release);
@@ -157,9 +152,7 @@ pub fn name() -> &'static str {
 pub fn info() -> Option<(u64, bool, bool)> {
     match BACKEND.load(Ordering::Acquire) {
         VIRTIO => crate::virtio_blk::info(),
-        #[cfg(target_arch = "x86_64")]
         AHCI => crate::ahci::info(),
-        #[cfg(target_arch = "x86_64")]
         NVME => crate::nvme::info(),
         _ => None,
     }
@@ -174,9 +167,7 @@ pub fn read_bytes(offset: u64, output: &mut [u8]) -> Result<(), &'static str> {
     loop {
         let result = match BACKEND.load(Ordering::Acquire) {
             VIRTIO => crate::virtio_blk::read_bytes(offset, output),
-            #[cfg(target_arch = "x86_64")]
             AHCI => crate::ahci::read_bytes(offset, output),
-            #[cfg(target_arch = "x86_64")]
             NVME => crate::nvme::read_bytes(offset, output),
             _ => Err("no block device"),
         };
@@ -215,9 +206,7 @@ pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
     loop {
         let result = match BACKEND.load(Ordering::Acquire) {
             VIRTIO => crate::virtio_blk::write_bytes(offset, input),
-            #[cfg(target_arch = "x86_64")]
             AHCI => crate::ahci::write_bytes(offset, input),
-            #[cfg(target_arch = "x86_64")]
             NVME => crate::nvme::write_bytes(offset, input),
             _ => Err("no block device"),
         };
@@ -243,9 +232,7 @@ pub fn write_bytes(offset: u64, input: &[u8]) -> Result<(), &'static str> {
 pub fn flush() -> Result<(), &'static str> {
     let result = match BACKEND.load(Ordering::Acquire) {
         VIRTIO => crate::virtio_blk::flush(),
-        #[cfg(target_arch = "x86_64")]
         AHCI => crate::ahci::flush(),
-        #[cfg(target_arch = "x86_64")]
         NVME => crate::nvme::flush(),
         _ => Err("no block device"),
     };

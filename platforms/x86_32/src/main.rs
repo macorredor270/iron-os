@@ -8,13 +8,19 @@ use iron_core::MemoryInfo;
 
 #[path = "../../shared/disk.rs"]
 mod disk;
+#[path = "../../shared/ethernet.rs"]
+mod ethernet;
 #[path = "../../x86_64/src/fbcon.rs"]
 mod fbcon;
 mod interrupts;
 mod mm;
+#[path = "../../shared/serial.rs"]
+mod serial;
 mod threads;
 mod user;
-use disk::{block, block_cache, virtio_blk};
+#[path = "../../x86_64/src/xhci.rs"]
+mod xhci;
+use disk::{ahci, block, block_cache, nvme, pci, virtio_blk};
 
 global_asm!(
     r#"
@@ -463,16 +469,15 @@ extern "C" fn iron32_main(magic: u32, boot_info: u32) -> ! {
                 }
                 None => puts("[INFO] CMOS RTC date not valid: CLOCK_REALTIME unavailable\n"),
             }
-            iron_core::net::start_pci(
-                iron_core::virtio::DmaHal {
-                    allocate_frame: mm::allocate_frame,
-                    allocate_contiguous: mm::allocate_contiguous,
-                    phys_to_virt: mm::phys_to_virt,
-                },
-                interrupts::uptime_ms,
-                puts,
-            );
+            let hal = iron_core::virtio::DmaHal {
+                allocate_frame: mm::allocate_frame,
+                allocate_contiguous: mm::allocate_contiguous,
+                phys_to_virt: mm::phys_to_virt,
+            };
+            iron_core::net::start_pci(hal, interrupts::uptime_ms, puts);
+            ethernet::start(hal);
             start_graphics();
+            xhci::init();
             // fw_cfg is probed only on the QEMU/Bochs display (a VM).
             if iron_core::fb::info().is_some()
                 && iron_core::fb::x86::fw_cfg_has_file(iron_core::fb::DESKTOP_OPTION)

@@ -864,6 +864,39 @@ mod tests {
     }
 }
 
+/// The keyboard state of machines without a PS/2 controller.
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+static KEYBOARD: crate::sync::SpinLock<Keyboard> =
+    crate::sync::SpinLock::new(Keyboard::new(Layout::Spanish));
+
+/// Scancodes of a USB keyboard, from its thread; what they type goes to
+/// `deliver`. On a PC they share the state of the PS/2 one.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub use x86::{caps_lock, inject};
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+pub fn inject(codes: &[u8], deliver: impl FnOnce(&[u8])) {
+    let mut bytes = [0u8; 64];
+    let mut count = 0;
+    let mut keyboard = KEYBOARD.lock();
+    for &code in codes {
+        keyboard.feed(code);
+        while let Some(byte) = keyboard.pop() {
+            if count < bytes.len() {
+                bytes[count] = byte;
+                count += 1;
+            }
+        }
+    }
+    drop(keyboard);
+    deliver(&bytes[..count]);
+}
+
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+pub fn caps_lock() -> bool {
+    KEYBOARD.lock().caps_lock()
+}
+
 /// Port I/O side for x86 PCs, shared by both x86 kernels and the Guardian:
 /// COM1 (only if a UART answers), the VGA text screen with its hardware
 /// cursor, and the 8042 keyboard controller, all polled.

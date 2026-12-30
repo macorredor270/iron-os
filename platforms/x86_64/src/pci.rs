@@ -1,31 +1,112 @@
-//! Minimal PCI configuration-space access for the storage drivers.
+//! Minimal PCI configuration-space access for the storage and USB drivers:
+//! through ports on x86, through memory (ECAM) on AArch64.
 
-use iron_core::port::{inl, outl};
+#[cfg(target_arch = "aarch64")]
+pub use ecam::{read, write};
+#[cfg(not(target_arch = "aarch64"))]
+pub use ports::{read, write};
 
-const CONFIG_ADDRESS: u16 = 0x0cf8;
-const CONFIG_DATA: u16 = 0x0cfc;
+#[cfg(not(target_arch = "aarch64"))]
+mod ports {
+    use iron_core::port::{inl, outl};
 
-fn address(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
-    0x8000_0000
-        | ((bus as u32) << 16)
-        | ((slot as u32) << 11)
-        | ((function as u32) << 8)
-        | ((offset as u32) & 0xfc)
-}
+    const CONFIG_ADDRESS: u16 = 0x0cf8;
+    const CONFIG_DATA: u16 = 0x0cfc;
 
-pub fn read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
-    // SAFETY: 0xCF8/0xCFC are the standard PCI configuration ports, ring 0 only.
-    unsafe {
-        outl(CONFIG_ADDRESS, address(bus, slot, function, offset));
-        inl(CONFIG_DATA)
+    fn address(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+        0x8000_0000
+            | ((bus as u32) << 16)
+            | ((slot as u32) << 11)
+            | ((function as u32) << 8)
+            | ((offset as u32) & 0xfc)
+    }
+
+    pub fn read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+        // SAFETY: 0xCF8/0xCFC are the standard PCI configuration ports, ring 0 only.
+        unsafe {
+            outl(CONFIG_ADDRESS, address(bus, slot, function, offset));
+            inl(CONFIG_DATA)
+        }
+    }
+
+    pub fn write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
+        // SAFETY: same ports as `read`.
+        unsafe {
+            outl(CONFIG_ADDRESS, address(bus, slot, function, offset));
+            outl(CONFIG_DATA, value);
+        }
     }
 }
 
-pub fn write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
-    // SAFETY: same ports as `read`.
-    unsafe {
-        outl(CONFIG_ADDRESS, address(bus, slot, function, offset));
-        outl(CONFIG_DATA, value);
+/// The host bridge of the Device Tree (`pci-host-ecam-generic`).
+// shortcut: bus 0 only, where virtual machines have their devices.
+#[cfg(target_arch = "aarch64")]
+mod ecam {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const COMPATIBLE: &[&[u8]] = &[b"pci-host-ecam-generic"];
+    const NOT_THERE: u64 = 1;
+    /// Mapped configuration space of bus 0; 0 until it was looked for.
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    /// Free part of the window for 32-bit memory BARs.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static END: AtomicU64 = AtomicU64::new(0);
+
+    fn find() -> Option<u64> {
+        let tree = crate::mm::device_tree()?;
+        let mut space = None;
+        tree.find_compatible(COMPATIBLE, |base, _| space = space.or(Some(base)))
+            .ok()?;
+        if let Ok(Some(ranges)) = tree.node_property(COMPATIBLE, b"ranges") {
+            let cell = |at: &[u8]| u64::from(u32::from_be_bytes([at[0], at[1], at[2], at[3]]));
+            // Kind and address on the bus, address for the CPU, size.
+            for range in ranges.chunks_exact(28) {
+                let wide = |at: usize| cell(&range[at..]) << 32 | cell(&range[at + 4..]);
+                if cell(range) >> 24 & 3 == 2 {
+                    NEXT.store(wide(12), Ordering::Relaxed);
+                    END.store(wide(12) + wide(20), Ordering::Relaxed);
+                }
+            }
+        }
+        crate::mm::map_device(space?, 1 << 20)
+    }
+
+    fn register(bus: u8, slot: u8, function: u8, offset: u8) -> Option<*mut u32> {
+        let mut base = BASE.load(Ordering::Acquire);
+        if base == 0 {
+            base = find().unwrap_or(NOT_THERE);
+            BASE.store(base, Ordering::Release);
+        }
+        if base == NOT_THERE || bus != 0 {
+            return None;
+        }
+        let at = u64::from(slot) << 15 | u64::from(function) << 12 | u64::from(offset & 0xfc);
+        Some((base + at) as *mut u32)
+    }
+
+    pub fn read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+        // SAFETY: inside the mapped configuration space of bus 0.
+        register(bus, slot, function, offset)
+            .map_or(u32::MAX, |at| unsafe { core::ptr::read_volatile(at) })
+    }
+
+    pub fn write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
+        if let Some(at) = register(bus, slot, function, offset) {
+            // SAFETY: as in `read`.
+            unsafe { core::ptr::write_volatile(at, value) };
+        }
+    }
+
+    /// Room for a BAR no firmware gave a place to.
+    pub fn place(size: u64) -> Option<u64> {
+        let base = NEXT
+            .load(Ordering::Relaxed)
+            .next_multiple_of(size.max(4096));
+        if base == 0 || base + size > END.load(Ordering::Relaxed) {
+            return None;
+        }
+        NEXT.store(base + size, Ordering::Relaxed);
+        Some(base)
     }
 }
 
@@ -106,6 +187,14 @@ pub fn memory_bar(bus: u8, slot: u8, function: u8, index: u8) -> Option<(u64, u6
     let mut base = (original & !0xf) as u64;
     if let Some(upper) = original_upper {
         base |= (upper as u64) << 32;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if base == 0 {
+        base = ecam::place(size)?;
+        write(bus, slot, function, offset, base as u32 | original & 0xf);
+        if original_upper.is_some() {
+            write(bus, slot, function, upper_offset, (base >> 32) as u32);
+        }
     }
     Some((base, size))
 }

@@ -12,6 +12,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-ext2-nvme.img"
 SEED="$ROOT/build/ext2-nvme-seed.txt"
@@ -24,7 +27,7 @@ debugfs -w -R "write $SEED /hello.txt" "$DISK" >/dev/null 2>&1
 first="$ROOT/build/ext2-nvme-first.log"
 set +e
 (sleep 8; printf 'ext2-live-test\r'; sleep 6) | timeout 21s \
-    qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+    "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -device nvme,serial=iron,drive=iron-data \
     -drive "id=iron-data,if=none,file=$DISK,format=raw" \
@@ -51,7 +54,7 @@ grep -aqF 'EXT2-LIVE-WRITE-OK' "$first" || {
 second="$ROOT/build/ext2-nvme-second.log"
 set +e
 (sleep 8; printf 'ext2-live-test\r'; sleep 6) | timeout 21s \
-    qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+    "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -device nvme,serial=iron,drive=iron-data \
     -drive "id=iron-data,if=none,file=$DISK,format=raw" \

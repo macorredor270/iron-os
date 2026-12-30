@@ -7,19 +7,18 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use iron_core::MemoryInfo;
 
-mod ahci;
 #[path = "../../shared/disk.rs"]
 mod disk;
+#[path = "../../shared/ethernet.rs"]
+mod ethernet;
 mod fbcon;
 mod interrupts;
 mod mm;
-mod nvme;
-mod pci;
 mod serial;
 mod threads;
 mod user;
 mod xhci;
-use disk::{block, block_cache, virtio_blk};
+use disk::{ahci, block, block_cache, nvme, pci, virtio_blk};
 
 const MULTIBOOT2_MAGIC: u32 = 0x36D7_6289;
 const IRON_BOOT_MAGIC: u32 = 0x4952_4F4E;
@@ -346,41 +345,7 @@ fn start_network() {
         phys_to_virt: mm::phys_to_virt,
     };
     iron_core::net::start_pci(hal, interrupts::uptime_ms, serial::write_str);
-    if !iron_core::net::is_present() {
-        start_intel_network(hal);
-    }
-}
-
-/// Real PCs: an Intel gigabit card when there is no VirtIO one.
-fn start_intel_network(hal: iron_core::virtio::DmaHal) {
-    use iron_core::e1000::{DEVICE_IDS, E1000, WINDOW};
-    let Some((bus, slot, function)) = pci::find_device(0x8086, &DEVICE_IDS) else {
-        return;
-    };
-    pci::enable(bus, slot, function);
-    let device = (pci::read(bus, slot, function, 0) >> 16) as u16;
-    let card = pci::memory_bar(bus, slot, function, 0)
-        .filter(|&(_, size)| size >= WINDOW)
-        .and_then(|(physical, _)| mm::map_device(physical, WINDOW))
-        .ok_or("no usable register BAR")
-        // SAFETY: BAR 0 of the controller, which nothing else drives.
-        .and_then(|base| unsafe { E1000::new(base as usize, device, hal, interrupts::uptime_ms) });
-    match card {
-        Ok(card) => {
-            serial::write_str("[OK] Intel gigabit Ethernet (e1000): DHCP started\n");
-            iron_core::net::register(
-                card.mac(),
-                alloc::boxed::Box::new(card),
-                interrupts::uptime_ms,
-                serial::write_str,
-            );
-        }
-        Err(message) => {
-            serial::write_str("[FAIL] e1000: ");
-            serial::write_str(message);
-            serial::write_str("\n");
-        }
-    }
+    ethernet::start(hal);
 }
 
 /// H10: date from the CMOS real-time clock for CLOCK_REALTIME.

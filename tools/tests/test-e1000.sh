@@ -14,6 +14,9 @@ for tool in qemu-system-x86_64 python3; do
     command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
 done
 
+. "$ROOT/tools/tests/disk-lib.sh"
+iron_each_arch x86_64 x86_32 aarch64
+
 WORK="$(mktemp -d)"
 SERVER=
 trap '[ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -36,7 +39,6 @@ done
 FAIL=0
 for model in "${MODELS[@]}"; do
     log="$WORK/$model.log"
-    cp "$ROOT/build/iron.img" "$WORK/$model.img"
     (
         for _ in $(seq 120); do
             grep -aq "Network: IPv4" "$log" 2>/dev/null && break
@@ -49,8 +51,8 @@ for model in "${MODELS[@]}"; do
             sleep 1
         done
         kill "$(cat "$WORK/$model.pid" 2>/dev/null)" 2>/dev/null || true
-    ) | timeout 300s qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
-        -drive "file=$WORK/$model.img,format=raw,if=ide" -boot c \
+    ) | timeout 300s "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
+        -drive "file=$ROOT/build/iron.img,format=raw,if=ide,snapshot=on" -boot c \
         -netdev user,id=n0 -device "$model,netdev=n0" \
         -device virtio-rng-pci,disable-modern=on \
         -display none -monitor none -serial stdio -no-reboot \

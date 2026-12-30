@@ -953,7 +953,7 @@ impl Controller {
     fn type_keys(&mut self, codes: &[u8]) {
         if !codes.is_empty() {
             iron_core::sched::without_interrupts(|| {
-                iron_core::pc::x86::inject(codes, iron_core::tty::input);
+                iron_core::pc::inject(codes, iron_core::tty::input);
             });
         }
     }
@@ -1030,7 +1030,7 @@ impl Controller {
             let mut codes = Vec::new();
             self.devices[index].keyboard.tick(now, |b| codes.push(b));
             self.type_keys(&codes);
-            let caps = u8::from(iron_core::pc::x86::caps_lock()) << 1;
+            let caps = u8::from(iron_core::pc::caps_lock()) << 1;
             let leds = self.devices[index].keyboard.leds | caps;
             if leds != self.devices[index].leds_sent {
                 let mut device = self.devices.remove(index);

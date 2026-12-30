@@ -14,6 +14,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 TAG="ext4-sparse"
 DISK="$ROOT/build/iron-$TAG.img"
@@ -53,7 +56,7 @@ run_boot() {
     local log="$1" input="$2" wait="$3"
     set +e
     (sleep 8; printf "$input"; sleep "$wait") | timeout 34s \
-        qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+        "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
         -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
         -drive "id=iron-data,if=none,file=$DISK,format=raw" \
         -device virtio-blk-pci,disable-modern=on,drive=iron-data,queue-size=256 \

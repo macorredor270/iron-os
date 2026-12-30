@@ -2,15 +2,22 @@
 //! cache and ext2/ext4. Each platform declares this file as `mod disk`, calls
 //! `init` once memory and the scheduler are up and forwards unknown terminal
 //! commands to `command`. The modules name each other through `crate::`, so the
-//! platform also does `use disk::{block, block_cache, virtio_blk};` and
-//! provides `crate::mm` (`translate`, `map_device`).
+//! platform also does `use disk::{ahci, block, block_cache, nvme, pci, virtio_blk};` and
+//! provides `crate::mm` (`translate`, `map_device`, `allocate_frame`,
+//! `phys_to_virt`) and `crate::serial`.
 
+#[path = "../x86_64/src/ahci.rs"]
+pub mod ahci;
 #[path = "../x86_64/src/block.rs"]
 pub mod block;
 #[path = "../x86_64/src/block_cache.rs"]
 pub mod block_cache;
 #[path = "../x86_64/src/ext2.rs"]
 pub mod ext2;
+#[path = "../x86_64/src/nvme.rs"]
+pub mod nvme;
+#[path = "../x86_64/src/pci.rs"]
+pub mod pci;
 #[path = "../x86_64/src/virtio_blk.rs"]
 pub mod virtio_blk;
 

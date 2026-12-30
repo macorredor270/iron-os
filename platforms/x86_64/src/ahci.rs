@@ -98,7 +98,9 @@ fn stop_port(base: u64, port_index: usize) {
     }
 }
 
-fn start_port(base: u64, port_index: usize, command_list: u64, fis: u64) {
+/// Lets the port receive, which is how it learns what is connected: without
+/// firmware nobody has asked yet.
+fn receive(base: u64, port_index: usize, command_list: u64, fis: u64) {
     write_register(base, port(port_index, PX_CLB), command_list as u32);
     write_register(base, port(port_index, PX_CLBU), (command_list >> 32) as u32);
     write_register(base, port(port_index, PX_FB), fis as u32);
@@ -106,7 +108,22 @@ fn start_port(base: u64, port_index: usize, command_list: u64, fis: u64) {
     write_register(base, port(port_index, PX_SERR), 0xffff_ffff);
     write_register(base, port(port_index, PX_IS), 0xffff_ffff);
     let command = read_register(base, port(port_index, PX_CMD));
-    write_register(base, port(port_index, PX_CMD), command | (1 << 4) | 1);
+    // Powered, spun up and receiving.
+    let on = (1 << 4) | (1 << 2) | (1 << 1);
+    write_register(base, port(port_index, PX_CMD), command | on);
+    for _ in 0..10_000_000u32 {
+        let busy = read_register(base, port(port_index, PX_TFD)) & 0x88 != 0;
+        if !busy && read_register(base, port(port_index, PX_SIG)) != u32::MAX {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Lets it take commands.
+fn start_port(base: u64, port_index: usize) {
+    let command = read_register(base, port(port_index, PX_CMD));
+    write_register(base, port(port_index, PX_CMD), command | 1);
 }
 
 /// Issues one ATA command. `buffer` is the physical address and byte length of
@@ -240,20 +257,25 @@ pub fn init() -> Result<bool, &'static str> {
         if detection & 0xf != 3 {
             continue;
         }
-        if read_register(base, port(index, PX_SIG)) != 0x0000_0101 {
-            crate::serial::write_str("[INFO] AHCI port ");
-            crate::serial::write_dec(index as u64);
-            crate::serial::write_str(" is not an ATA disk (signature 0x");
-            crate::serial::write_hex64(read_register(base, port(index, PX_SIG)) as u64);
-            crate::serial::write_str(")\n");
-            continue;
-        }
         let (command_list, _) = frame()?;
         let (fis, _) = frame()?;
         let (table, _) = frame()?;
         let (bounce, _) = frame()?;
         stop_port(base, index);
-        start_port(base, index, command_list, fis);
+        receive(base, index, command_list, fis);
+        if read_register(base, port(index, PX_SIG)) != 0x0000_0101 {
+            crate::serial::write_str("[INFO] AHCI port ");
+            crate::serial::write_dec(index as u64);
+            crate::serial::write_str(" is not an ATA disk (signature ");
+            crate::serial::write_hex64(read_register(base, port(index, PX_SIG)) as u64);
+            crate::serial::write_str(")\n");
+            stop_port(base, index);
+            for physical in [command_list, fis, table, bounce] {
+                crate::mm::free_frame(physical);
+            }
+            continue;
+        }
+        start_port(base, index);
         let controller = Controller {
             base,
             port: index,

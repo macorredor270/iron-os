@@ -23,6 +23,7 @@ while (($#)); do
                 args+=("$1")
             fi
             ;;
+        virtio-rng-pci*) args+=(virtio-rng-device) ;;
         virtio-blk-pci,*) args+=("virtio-blk-device,drive=iron-data") ;;
         *) args+=("$1") ;;
     esac

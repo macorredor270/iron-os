@@ -11,10 +11,16 @@ use iron_core::MemoryInfo;
 mod disk;
 mod interrupts;
 mod mm;
+#[path = "../../shared/serial.rs"]
+mod serial;
 mod threads;
 mod user;
+#[path = "../../x86_64/src/xhci.rs"]
+mod xhci;
 use core::ptr::{read_volatile, write_volatile};
-use disk::{block, block_cache, virtio_blk};
+#[path = "../../shared/ethernet.rs"]
+mod ethernet;
+use disk::{ahci, block, block_cache, nvme, pci, virtio_blk};
 
 global_asm!(
     r#"
@@ -496,6 +502,7 @@ extern "C" fn iron_aarch64_main(dtb_register: u64) -> ! {
 
     if INTERRUPTS_READY.load(Ordering::Acquire) {
         start_network();
+        xhci::init();
         if DESKTOP_REQUESTED.load(Ordering::Acquire) {
             iron_core::fb::run_desktop(puts);
         }
@@ -617,16 +624,8 @@ fn start_network() {
                 .and_then(|tree| tree.interrupts_at(b"virtio,mmio", physical).ok())
                 .flatten()
         });
-    iron_core::net::start_mmio(
-        &slots,
-        iron_core::virtio::DmaHal {
-            allocate_frame: mm::allocate_frame,
-            allocate_contiguous: mm::allocate_contiguous,
-            phys_to_virt: mm::phys_to_virt,
-        },
-        interrupts::uptime_ms,
-        puts,
-    );
+    iron_core::net::start_mmio(&slots, hal, interrupts::uptime_ms, puts);
+    ethernet::start(hal);
     // Route the interrupt only once the driver owns the device: the SPI may
     // already be pending, and the handler must be able to acknowledge it.
     match net_irq.map(interrupts::enable_network_irq) {

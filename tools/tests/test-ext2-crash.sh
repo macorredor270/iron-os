@@ -13,6 +13,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-ext2-crash.img"
 SEED="$ROOT/build/ext2-crash-seed.txt"
@@ -33,7 +36,7 @@ qemu_common=(
 first="$ROOT/build/ext2-crash-first.log"
 set +e
 (sleep 8; printf 'ext2-crash-write\r'; sleep 40) | timeout -s KILL 17s \
-    qemu-system-x86_64 "${qemu_common[@]}" >"$first" 2>&1
+    "${QEMU[@]}" "${qemu_common[@]}" >"$first" 2>&1
 crash_status=$?
 set -e
 if [[ $crash_status -ne 137 && $crash_status -ne 124 ]]; then
@@ -49,7 +52,7 @@ grep -aqF 'EXT2-CRASH-WROTE' "$first" && {
 second="$ROOT/build/ext2-crash-second.log"
 set +e
 (sleep 8; printf 'ext2-crash-check\r'; sleep 7) | timeout 21s \
-    qemu-system-x86_64 "${qemu_common[@]}" >"$second" 2>&1
+    "${QEMU[@]}" "${qemu_common[@]}" >"$second" 2>&1
 set -e
 grep -aqF 'EXT2-CRASH-OK gen=' "$second" || {
     echo "FAIL: the journal did not recover the file after the crash" >&2

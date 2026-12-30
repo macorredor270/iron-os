@@ -14,6 +14,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck dumpe2fs; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-ext4-default-test.img"
 SEED="$ROOT/build/ext4-default-seed.txt"
@@ -46,7 +49,7 @@ first="$ROOT/build/ext4-default-first.log"
 set +e
 (sleep 8; printf 'ext2-live-test\r'; sleep 12; printf 'disk-stats\r'; sleep 2;
     printf 'disk-error-test\r'; sleep 3) |
-    timeout 36s qemu-system-x86_64 "${qemu_common[@]}" >"$first" 2>&1
+    timeout 36s "${QEMU[@]}" "${qemu_common[@]}" >"$first" 2>&1
 set -e
 grep -aqF 'EXT2-LIVE-WRITE-OK' "$first" || {
     echo "FAIL: the default ext4 volume was not written" >&2
@@ -76,7 +79,7 @@ grep -aqF 'DISK-ERROR-RECOVERY-OK' "$first" || {
 second="$ROOT/build/ext4-default-second.log"
 set +e
 (sleep 8; printf 'ext2-live-test\r'; sleep 8) | timeout 24s \
-    qemu-system-x86_64 "${qemu_common[@]}" >"$second" 2>&1
+    "${QEMU[@]}" "${qemu_common[@]}" >"$second" 2>&1
 set -e
 grep -aqF 'EXT2-LIVE-PERSIST-OK' "$second" || {
     echo "FAIL: the default ext4 volume did not survive the reboot" >&2

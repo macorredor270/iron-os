@@ -12,6 +12,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck dumpe2fs; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-ext2-groups.img"
 SEED="$ROOT/build/ext2-groups-seed.txt"
@@ -26,7 +29,7 @@ FREE_BEFORE=$(dumpe2fs -h "$DISK" 2>/dev/null | awk '/Free blocks:/{print $3}')
 log="$ROOT/build/ext2-groups.log"
 set +e
 (sleep 8; printf 'ext2-multigroup-test\r'; sleep 14) | timeout 26s \
-    qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+    "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -drive "id=iron-data,if=none,file=$DISK,format=raw" \
     -device virtio-blk-pci,disable-modern=on,drive=iron-data,queue-size=256 \

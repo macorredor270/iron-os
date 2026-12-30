@@ -13,6 +13,9 @@ for tool in qemu-system-x86_64 mke2fs debugfs e2fsck; do
     }
 done
 
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 DISK="$ROOT/build/iron-ext4-index.img"
 SEED="$ROOT/build/ext4-index-seed.txt"
@@ -52,7 +55,7 @@ run_test_boot() {
     local log="$1"
     set +e
     (sleep 8; printf 'ext4-index-test\r'; sleep 14) | timeout 30s \
-        qemu-system-x86_64 "${qemu_common[@]}" >"$log" 2>&1
+        "${QEMU[@]}" "${qemu_common[@]}" >"$log" 2>&1
     set -e
 }
 

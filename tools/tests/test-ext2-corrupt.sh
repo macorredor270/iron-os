@@ -8,6 +8,9 @@ export PATH="$HOME/.cargo/bin:$PATH"
 for tool in qemu-system-x86_64 mke2fs debugfs e2fsck python3; do
     command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
 done
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
+
 ./tools/build.sh >/dev/null
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -24,7 +27,7 @@ fresh_disk() { # fresh_disk <ext2|ext4> [mke2fs options...]
 boot() { # boot <shell command>...
     set +e
     (sleep 7; for line in "$@"; do printf '%s\r' "$line"; sleep 3; done) | timeout 30s \
-        qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+        "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
         -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
         -drive "id=iron-data,if=none,file=$DISK,format=raw" \
         -device virtio-blk-pci,disable-modern=on,drive=iron-data,queue-size=256 \

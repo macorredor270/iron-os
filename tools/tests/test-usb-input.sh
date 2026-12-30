@@ -6,6 +6,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v qemu-system-x86_64 >/dev/null || { echo "Missing tool: qemu-system-x86_64" >&2; exit 1; }
+. tools/tests/disk-lib.sh
+iron_each_arch x86_64 x86_32 aarch64
 ./tools/build.sh >/dev/null
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -34,7 +36,7 @@ set +e
     keys e c h o spc a g a i n ret
     sleep 3
     echo quit
-) | timeout 60s qemu-system-x86_64 -machine pc,accel=tcg -m 256M \
+) | timeout 60s "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -device qemu-xhci,id=xhci -device usb-kbd,id=kbd,bus=xhci.0 \
     -device usb-mouse,bus=xhci.0 \
@@ -48,4 +50,4 @@ grep -q "USB HID mouse" "$LOG" || fail "mouse not enumerated"
 tr -d '\r' <"$LOG" | grep -qx "usbok" || fail "typed command did not run"
 tr -d '\r' <"$LOG" | grep -qx "again" || fail "replugged keyboard does not type"
 ! grep -qi "panic" "$LOG" || fail "kernel panic"
-echo "PASS: USB keyboard and mouse"
+echo "PASS ($IRON_ARCH): USB keyboard and mouse"
