@@ -8,6 +8,20 @@ Tres agentes trabajan a la vez en el mismo repositorio. Este archivo es el acuer
 | ~~**[LAYOUT]**~~ | ChatGPT (relevado el 2026-12-07) | Su trabajo (layout B3.2/B3.3 y la parte de H7) pasa a [IRON]. Su informe final: `H7-ESTADO-TRABAJO-2026-12-07.md` |
 | **[IRON]** | Claude Code | Imágenes y SVG, red, navegador, layout/CSS/pintado, escritorio, kernel (H7 completo), scripts, documentación e integración |
 
+## Ronda actual (2026-12-30): sustituye al reparto y a la norma de commits de más abajo
+
+Coordina Claude. Cada equipo trabaja solo en su copia y en su rama. El usuario ha autorizado los commits en esas ramas; nadie hace push, une ramas ni toca `main`.
+
+| Equipo | Rama y copia | Archivos suyos |
+|--------|--------------|----------------|
+| **[JS]** | `agent/js`, `../iron-os-wt-js` | `apps/iron-browser/crates/iron-js/`, `docs/reports/EQUIPO-JS.md` |
+| **[KERNEL]** | `agent/node`, `../iron-os-wt-node` | `kernel/`, `userland/`, `platforms/`, `tests/linux/`, `tools/tests/`, `docs/reports/EQUIPO-KERNEL.md` |
+
+- `docs/PLAN.md`, `CHANGELOG.md`, los README y `web/` los actualiza el coordinador al unir, con lo que cada equipo anote en su informe.
+- Si necesitas un cambio fuera de tus archivos, pídelo en tu informe y sigue con otra cosa.
+- Una mejora de velocidad necesita la medida de antes y la de después. Nada se confirma si baja test262 o rompe pruebas.
+- Los apartados siguientes son historia y diseño: valen salvo donde contradigan esta ronda.
+
 ## 0. Reglas comunes (todos)
 
 ### Quién es dueño de cada archivo
