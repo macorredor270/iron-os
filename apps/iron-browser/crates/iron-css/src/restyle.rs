@@ -471,13 +471,15 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
         return Some((dirty, deep));
     }
     for node in new.descendants(Document::ROOT) {
-        // Shadow trees move elements around and bring rules of their own.
-        if new.hosted(node) != 0 || old.len() > node.0 && old.hosted(node) != 0 {
-            return None;
-        }
         let element = new.element(node);
         if element.is_none() && node != Document::ROOT {
             continue;
+        }
+        // Each shadow tree has rules of its own.
+        if node.0 < old.len()
+            && (old.tree(node), old.hosted(node)) != (new.tree(node), new.hosted(node))
+        {
+            deep[node.0] = true;
         }
         // New to the document, or somewhere else in it.
         if node.0 >= old.len() || old.parent(node) != new.parent(node) {
@@ -498,7 +500,9 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
             dirty[node.0] = true;
             let names = changed(was, is);
             // The parts of a table read its attributes.
+            // Those of a shadow tree read its host, and it styles the parts.
             deep[node.0] |= !names.is_disjoint(&deps.above)
+                || new.hosted(node) != 0
                 || matches!(is.tag.as_str(), "table" | "colgroup" | "col" | "tr");
             let (was, is) = (own_names(was), own_names(is));
             let hit = |h: &Has| {

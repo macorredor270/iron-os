@@ -748,7 +748,22 @@ pub fn cascade_after(
     cache: &mut RuleCache,
 ) -> StyleMap {
     let all = doc.descendants(Document::ROOT);
-    cascade_nodes(doc, user_agent, author, env, sizes, &all, previous, cache)
+    let styles = cascade_nodes(doc, user_agent, author, env, sizes, &all, previous, cache);
+    // For builds that check the browser against pages of the web.
+    if option_env!("IRON_CHECK_LAYOUT").is_some() && previous.is_some() {
+        let fresh = cascade_nodes(doc, user_agent, author, env, sizes, &all, None, cache);
+        if let Some(&n) = all.iter().find(|&&n| !styles.same_style(&fresh, n)) {
+            let mut path = Vec::new();
+            let mut at = Some(n);
+            while let Some(e) = at.and_then(|n| doc.element(n)) {
+                let class = e.attr("class").unwrap_or("");
+                path.push(format!("{}.{class}", e.tag));
+                at = at.and_then(|n| doc.parent(n));
+            }
+            panic!("kept style is stale: {n:?} {path:?}");
+        }
+    }
+    styles
 }
 
 /// [`cascade_cached`] of one element and those above it only.

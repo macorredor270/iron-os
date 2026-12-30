@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::JsError;
-use crate::value::{Attr, Heap, ObjId, Object, Value};
+use crate::value::{Attr, Heap, ObjId, Object, Proto, Value};
 use crate::vm::{Engine, NativeFn, Unwind, type_error};
 
 /// Longest chain of proxies of proxies, so forwarding cannot exhaust the stack.
@@ -21,6 +21,40 @@ pub(crate) struct Desc {
     pub(crate) writable: Option<bool>,
     pub(crate) enumerable: Option<bool>,
     pub(crate) configurable: Option<bool>,
+}
+
+/// The descriptor that an object literal without getters describes: what nearly
+/// every definition is given.
+fn plain_desc(heap: &Heap, object: ObjId) -> Option<Desc> {
+    let mut desc = Desc::default();
+    for (name, value, _) in heap.literal(object)? {
+        if matches!(value, Value::Tdz) {
+            return None;
+        }
+        let value = value.clone();
+        match &**name {
+            "value" => desc.value = Some(value),
+            "get" => desc.get = Some(value),
+            "set" => desc.set = Some(value),
+            "writable" => desc.writable = Some(value.truthy()),
+            "enumerable" => desc.enumerable = Some(value.truthy()),
+            "configurable" => desc.configurable = Some(value.truthy()),
+            _ => {}
+        }
+    }
+    // The rest may come from a prototype.
+    let all = desc.get.is_some() || desc.set.is_some();
+    let all = all != (desc.value.is_some() || desc.writable.is_some());
+    let inherited = |name: &str| heap.own(Proto::Object.id(), name).is_some();
+    let names = [
+        "value",
+        "get",
+        "set",
+        "writable",
+        "enumerable",
+        "configurable",
+    ];
+    (all && !names.into_iter().any(inherited)).then_some(desc)
 }
 
 fn broken(trap: &str) -> Unwind {
@@ -154,6 +188,9 @@ impl Engine {
     }
 
     fn read_desc(&mut self, object: ObjId) -> Res<Desc> {
+        if let Some(desc) = plain_desc(self.heap(), object) {
+            return Ok(desc);
+        }
         let value = Value::Object(object);
         let field = |engine: &mut Engine, name: &str| -> Res<Option<Value>> {
             if engine.has(object, name)? {

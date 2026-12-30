@@ -2068,6 +2068,19 @@ impl Heap {
         }
     }
 
+    /// The properties of a plain object whose prototype is `Object.prototype`.
+    pub(crate) fn literal(
+        &self,
+        id: ObjId,
+    ) -> Option<impl Iterator<Item = (&Rc<str>, &Value, Attr)>> {
+        match self.get(id)? {
+            Object::Plain(fields) if fields.prototype == Some(Proto::Object.id()) => {
+                Some(fields.props.iter())
+            }
+            _ => None,
+        }
+    }
+
     /// Whether an array has anything besides its elements, accessors included.
     pub(crate) fn has_extras(&self, id: ObjId) -> bool {
         self.extras.contains_key(&id)
