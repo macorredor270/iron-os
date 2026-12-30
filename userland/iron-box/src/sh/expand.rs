@@ -6,6 +6,7 @@ use super::parser::{self, is_name};
 use super::{
     DOTGLOB, FAILGLOB, GLOBSTAR, Key, NOCASEGLOB, NOCASEMATCH, NULLGLOB, Shell, Value, shopt,
 };
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -56,6 +57,10 @@ impl Out {
 
     fn literal(&mut self, ch: char) {
         self.text.push(ch);
+        if self.mode == Mode::Single {
+            self.started = true;
+            return;
+        }
         if matches!(ch, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|')
             || (self.mode == Mode::Regex && matches!(ch, '.' | '^' | '$' | '+' | '{' | '}'))
         {
@@ -97,6 +102,12 @@ impl Out {
 
     /// Adds the result of an expansion. It is data: never parsed again.
     fn value(&mut self, value: &str, quoted: bool, ifs: &str) {
+        // One string has no fields and no patterns.
+        if self.mode == Mode::Single {
+            self.text.push_str(value);
+            self.started |= !value.is_empty();
+            return;
+        }
         for ch in value.chars() {
             if quoted {
                 self.literal(ch);
@@ -648,6 +659,14 @@ fn replace(value: &str, pattern: &str, with: &str, all: bool, anchor: char) -> S
     out
 }
 
+/// A word that expands to itself.
+fn is_plain(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./:,+%=@]".contains(&b))
+}
+
 /// The home directory of a user of `/etc/passwd`.
 fn home_of(user: &str) -> Option<String> {
     super::read_script("/etc/passwd")
@@ -659,8 +678,11 @@ fn home_of(user: &str) -> Option<String> {
 }
 
 impl Shell {
-    fn ifs(&self) -> String {
-        self.get("IFS").unwrap_or_else(|| " \t\n".to_string())
+    fn ifs(&self) -> Cow<'static, str> {
+        match self.get("IFS") {
+            Some(ifs) => Cow::Owned(ifs),
+            None => Cow::Borrowed(" \t\n"),
+        }
     }
 
     /// Expands the words of a command into its arguments.
@@ -668,6 +690,10 @@ impl Shell {
         let mut out = Out::new(Mode::Fields);
         out.globs = !self.options.noglob;
         for word in words {
+            if is_plain(word) {
+                out.fields.push(word.clone());
+                continue;
+            }
             let mut alternatives = Vec::new();
             braces(word, &mut alternatives);
             for alternative in alternatives {
@@ -682,6 +708,9 @@ impl Shell {
     }
 
     pub fn single(&mut self, word: &str) -> Result<String> {
+        if is_plain(word) {
+            return Ok(word.to_string());
+        }
         let mut out = Out::new(Mode::Single);
         self.walk_word(word, &mut out)?;
         Ok(out.text)
@@ -1160,6 +1189,7 @@ impl Shell {
             at: 0,
             depth: 0,
             live: true,
+            seen: (usize::MAX, ""),
         };
         if parser.peek().is_none() {
             return Ok(0);
@@ -1221,6 +1251,8 @@ struct Arithmetic {
     depth: usize,
     /// False in the branch `&&`, `||` or `?:` does not take.
     live: bool,
+    /// The last symbol looked up and where.
+    seen: (usize, &'static str),
 }
 
 impl Arithmetic {
@@ -1232,7 +1264,20 @@ impl Arithmetic {
     }
 
     fn symbol(&mut self) -> &'static str {
-        self.peek();
+        // Every level of precedence asks for the same symbol.
+        let next = self.peek();
+        if self.seen.0 == self.at {
+            return self.seen.1;
+        }
+        let symbol = match next {
+            Some(c) if !c.is_ascii_alphanumeric() && c != '_' => self.find_symbol(),
+            _ => "",
+        };
+        self.seen = (self.at, symbol);
+        symbol
+    }
+
+    fn find_symbol(&self) -> &'static str {
         SYMBOLS
             .into_iter()
             .find(|s| {
