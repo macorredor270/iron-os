@@ -425,14 +425,65 @@ const MONTHS: [&str; 12] = [
     "noviembre",
     "diciembre",
 ];
-const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
+const DAYS: [&str; 7] = [
+    "lunes",
+    "martes",
+    "miércoles",
+    "jueves",
+    "viernes",
+    "sábado",
+    "domingo",
+];
+const MONTHS_C: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const DAYS_C: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
 
-/// `strftime` subset, always UTC.
+/// Spanish is the system's language; the `C` and `en` locales get GNU's.
+pub fn english() -> bool {
+    let env = environment();
+    ["LC_ALL", "LC_TIME", "LANG"]
+        .iter()
+        .find_map(|name| lookup_env(&env, name).filter(|v| !v.is_empty()))
+        .is_some_and(|v| v == "C" || v == "POSIX" || v.starts_with("C.") || v.starts_with("en"))
+}
+
+pub fn month_name(month: u32) -> &'static str {
+    let names = if english() { &MONTHS_C } else { &MONTHS };
+    names[(month as usize + 11) % 12]
+}
+
+/// `strftime`, always UTC: there are no time zones yet.
 pub fn format_date(seconds: i64, format: &str) -> String {
     let days = seconds.div_euclid(86400);
     let rest = seconds.rem_euclid(86400);
     let (year, month, day) = civil(days);
     let weekday = (days + 3).rem_euclid(7) as usize;
+    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
+    let day_name = || {
+        let names = if english() { &DAYS_C } else { &DAYS };
+        names[weekday]
+    };
+    let short = |name: &str| name.chars().take(3).collect::<String>();
     let mut out = String::new();
     let mut chars = format.chars();
     while let Some(c) = chars.next() {
@@ -440,47 +491,137 @@ pub fn format_date(seconds: i64, format: &str) -> String {
             out.push(c);
             continue;
         }
-        let piece = match chars.next() {
+        let mut spec = chars.next();
+        // `%-d` and friends: no padding.
+        let bare = spec == Some('-');
+        if bare {
+            spec = chars.next();
+        }
+        let mut piece = match spec {
             Some('Y') => format!("{year}"),
+            Some('C') => format!("{:02}", year / 100),
+            Some('y') => format!("{:02}", year % 100),
             Some('m') => format!("{month:02}"),
             Some('d') => format!("{day:02}"),
             Some('e') => format!("{day:>2}"),
-            Some('H') => format!("{:02}", rest / 3600),
-            Some('M') => format!("{:02}", rest / 60 % 60),
-            Some('S') => format!("{:02}", rest % 60),
+            Some('H') => format!("{hour:02}"),
+            Some('k') => format!("{hour:>2}"),
+            Some('I') => format!("{:02}", (hour + 11) % 12 + 1),
+            Some('l') => format!("{:>2}", (hour + 11) % 12 + 1),
+            Some('p') => String::from(if hour < 12 { "AM" } else { "PM" }),
+            Some('M') => format!("{minute:02}"),
+            Some('S') => format!("{second:02}"),
+            Some('N') => String::from("000000000"),
             Some('s') => format!("{seconds}"),
             Some('F') => format!("{year}-{month:02}-{day:02}"),
-            Some('T') => format!("{:02}:{:02}:{:02}", rest / 3600, rest / 60 % 60, rest % 60),
+            Some('D') => format!("{month:02}/{day:02}/{:02}", year % 100),
+            Some('T') => format!("{hour:02}:{minute:02}:{second:02}"),
+            Some('R') => format!("{hour:02}:{minute:02}"),
             Some('j') => format!("{:03}", days - days_from_civil(year, 1, 1) + 1),
-            Some('a') => String::from(DAYS[weekday]),
-            Some('b') => MONTHS[month as usize - 1].chars().take(3).collect(),
-            Some('B') => String::from(MONTHS[month as usize - 1]),
+            Some('u') => format!("{}", weekday + 1),
+            Some('w') => format!("{}", (weekday + 1) % 7),
+            Some('A') => String::from(day_name()),
+            Some('a') => short(day_name()),
+            Some('B') => String::from(month_name(month)),
+            Some('b' | 'h') => short(month_name(month)),
+            Some('Z') => String::from("UTC"),
+            Some('z') => String::from("+0000"),
             Some('%') => String::from("%"),
             Some('n') => String::from("\n"),
+            Some('t') => String::from("\t"),
             Some(other) => format!("%{other}"),
             None => String::from("%"),
         };
+        if bare {
+            let trimmed = piece.trim_start_matches([' ', '0']);
+            piece = String::from(if trimmed.is_empty() { "0" } else { trimmed });
+        }
         out.push_str(&piece);
     }
     out
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     sys::clock_gettime(0).map_or(0, |t| t.sec as i64)
 }
 
+/// `@seconds`, `now`, or `[YYYY-MM-DD] [HH:MM[:SS]]`, in UTC.
+pub fn parse_date(text: &str) -> Option<i64> {
+    let text = text.trim().trim_end_matches(" UTC").trim_end_matches('Z');
+    if let Some(seconds) = text.strip_prefix('@') {
+        return seconds.parse().ok();
+    }
+    match text {
+        "now" | "today" => return Some(now()),
+        "yesterday" => return Some(now() - 86400),
+        "tomorrow" => return Some(now() + 86400),
+        _ => {}
+    }
+    let number =
+        |s: &str, low: i64, high: i64| s.parse::<i64>().ok().filter(|n| (low..=high).contains(n));
+    let (mut days, mut clock) = (now().div_euclid(86400), 0);
+    for (i, word) in text.split([' ', 'T']).filter(|w| !w.is_empty()).enumerate() {
+        if i == 0 && word.contains('-') {
+            let mut parts = word.split('-');
+            let year = number(parts.next()?, 1, 9999)?;
+            let month = number(parts.next()?, 1, 12)? as u32;
+            let day = number(parts.next()?, 1, 31)? as u32;
+            days = days_from_civil(year, month, day);
+        } else if word.contains(':') {
+            let mut parts = word.split(':');
+            clock = number(parts.next()?, 0, 23)? * 3600 + number(parts.next()?, 0, 59)? * 60;
+            if let Some(s) = parts.next() {
+                clock += number(s.split('.').next()?, 0, 60)?;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(days * 86400 + clock)
+}
+
 pub fn date(a: &[&str]) -> i32 {
-    let o = opts!(a, "u");
+    let long = [
+        ("utc", 'u'),
+        ("universal", 'u'),
+        ("date", 'd'),
+        ("reference", 'r'),
+        ("rfc-email", 'R'),
+    ];
+    let o = match Opts::parse_long(a, "ud:r:RI", &long) {
+        Ok(o) => o,
+        Err(code) => return code,
+    };
     let format = match o.args.as_slice() {
-        [] => "%a %e %b %Y %T UTC",
+        [] if o.has(b'R') => "%a, %d %b %Y %T %z",
+        [] if o.has(b'I') => "%F",
+        [] if english() => "%a %b %e %T %Z %Y",
+        [] => "%a %e %b %Y %T %Z",
         [f] if f.starts_with('+') => &f[1..],
         _ => {
-            warn(a[0], "solo muestra la fecha: date [-u] [+formato]");
-            return 2;
+            warn(
+                a[0],
+                "no se puede cambiar la hora: date [-u] [-d fecha | -r archivo] [+formato]",
+            );
+            return 1;
         }
     };
+    let when = if let Some(text) = o.get(b'd') {
+        let Some(when) = parse_date(text) else {
+            warn(a[0], &format!("fecha no válida '{text}'"));
+            return 1;
+        };
+        when
+    } else if let Some(path) = o.get(b'r') {
+        match files::stat(path) {
+            Ok(st) => st.mtime_sec as i64,
+            Err(e) => return fail(a[0], path, e),
+        }
+    } else {
+        now()
+    };
     let mut out = Out::new();
-    out.line(format_date(now(), format).as_bytes());
+    out.line(format_date(when, format).as_bytes());
     out.finish(a[0], 0)
 }
 
@@ -504,10 +645,16 @@ pub fn cal(a: &[&str]) -> i32 {
         1,
     );
     let mut out = Out::new();
-    let title = format!("{} {year}", MONTHS[month as usize - 1]);
+    let title = format!("{} {year}", month_name(month));
     out.line(format!("{title:^20}").trim_end().as_bytes());
-    out.line("lu ma mi ju vi sá do".as_bytes());
-    let mut column = (first + 3).rem_euclid(7);
+    // The C locale starts the week on Sunday.
+    let (names, shift) = if english() {
+        ("Su Mo Tu We Th Fr Sa", 4)
+    } else {
+        ("lu ma mi ju vi sá do", 3)
+    };
+    out.line(names.as_bytes());
+    let mut column = (first + shift).rem_euclid(7);
     let mut row = "   ".repeat(column as usize);
     for day in 1..=next - first {
         row += &format!("{day:>2} ");
@@ -692,7 +839,7 @@ pub fn env(a: &[&str]) -> i32 {
 }
 
 /// Name for `id` in `/etc/passwd` or `/etc/group`, else the number.
-fn name_of(database: &str, id: u32) -> String {
+pub fn name_of(database: &str, id: u32) -> String {
     let data = read_all(database).map(|d| text(&d)).unwrap_or_default();
     data.lines()
         .find_map(|line| {

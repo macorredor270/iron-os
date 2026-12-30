@@ -3,10 +3,11 @@
 //! All commands operate purely through [`SysEnv`] so they compile for bare-metal
 //! Linux targets (`iron-rt`) and can be exhaustively unit tested on the host PC.
 
+use crate::cmd::ls::mode_string;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use iron_rt::sys::{self, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
+use iron_rt::sys::{self, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, Stat};
 
 pub const APPLETS: &[&str] = &[
     "ls", "cat", "echo", "pwd", "mkdir", "rmdir", "rm", "mv", "ln", "touch", "stat", "uname",
@@ -94,9 +95,11 @@ pub fn dispatch(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
         }
         return dispatch(env, &args[1..]);
     }
+    // Tools that live in `cmd`, when asked for as `ironbox NAME`.
+    if let Some(&(_, _, Some(tool), help)) = crate::cmd::lookup(name) {
+        return crate::cmd::run(tool, help, args);
+    }
     match name {
-        "ls" => cmd_ls(env, &args[1..]),
-        "cat" => cmd_cat(env, &args[1..]),
         "echo" => cmd_echo(env, &args[1..]),
         "pwd" => cmd_pwd(env),
         "mkdir" => cmd_mkdir(env, &args[1..]),
@@ -140,285 +143,6 @@ fn list_applets(env: &mut dyn SysEnv) -> i32 {
     }
     out(env, "\n");
     0
-}
-
-// --- ls ---
-
-fn char_width(ch: char) -> usize {
-    let cp = ch as u32;
-    if matches!(
-        cp,
-        0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f
-    ) {
-        0
-    } else if matches!(
-        cp,
-        0x1100..=0x115f
-            | 0x2e80..=0x303e
-            | 0x3040..=0xa4cf
-            | 0xac00..=0xd7a3
-            | 0xf900..=0xfaff
-            | 0xfe10..=0xfe19
-            | 0xfe30..=0xfe6f
-            | 0xff00..=0xff60
-            | 0xffe0..=0xffe6
-            | 0x1f300..=0x1faff
-            | 0x20000..=0x2fffd
-            | 0x30000..=0x3fffd
-    ) {
-        2
-    } else {
-        1
-    }
-}
-
-fn display_width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
-}
-
-fn mode_string(mode: u32) -> String {
-    let mut s = String::with_capacity(10);
-    s.push(match mode & S_IFMT {
-        S_IFDIR => 'd',
-        S_IFLNK => 'l',
-        S_IFCHR => 'c',
-        _ => '-',
-    });
-    for shift in [6, 3, 0] {
-        let bits = (mode >> shift) & 7;
-        s.push(if bits & 4 != 0 { 'r' } else { '-' });
-        s.push(if bits & 2 != 0 { 'w' } else { '-' });
-        s.push(if bits & 1 != 0 { 'x' } else { '-' });
-    }
-    if mode & 0o1000 != 0 {
-        s.pop();
-        s.push('t');
-    }
-    s
-}
-
-fn mode_colour(mode: u32, tty: bool) -> &'static str {
-    if !tty {
-        return "";
-    }
-    match mode & S_IFMT {
-        S_IFDIR => "\x1b[1;94m",
-        S_IFLNK => "\x1b[1;96m",
-        S_IFCHR => "\x1b[1;93m",
-        S_IFREG if mode & 0o111 != 0 => "\x1b[1;92m",
-        _ => "",
-    }
-}
-
-struct LsItem {
-    display_name: String,
-    full_path: String,
-    stat: Stat,
-}
-
-fn cmd_ls(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    let mut all = false;
-    let mut long = false;
-    let mut one = false;
-    let mut paths: Vec<&str> = Vec::new();
-    let mut opts_done = false;
-    for &arg in args {
-        if !opts_done && arg == "--" {
-            opts_done = true;
-            continue;
-        }
-        if !opts_done && arg.starts_with('-') && arg.len() > 1 {
-            for ch in arg[1..].chars() {
-                match ch {
-                    'a' => all = true,
-                    'l' => long = true,
-                    '1' => one = true,
-                    _ => {
-                        err_msg(env, &format!("ls: invalid option -- '{ch}'\n"));
-                        return 1;
-                    }
-                }
-            }
-        } else {
-            paths.push(arg);
-        }
-    }
-    if paths.is_empty() {
-        paths.push(".");
-    }
-
-    let mut status = 0;
-    let many = paths.len() > 1;
-    let tty = env.is_tty();
-
-    for (idx, &path) in paths.iter().enumerate() {
-        // Without `-l`, follow symlinks to check if target is a directory;
-        // with `-l`, lstat first so symlinks without trailing `/` list themselves.
-        let follow = !long || path.ends_with('/');
-        let st = match env.stat(path, follow) {
-            Ok(st) => st,
-            Err(code) => {
-                err(env, "ls", path, code);
-                status = 1;
-                continue;
-            }
-        };
-
-        let mut items = Vec::new();
-        if (st.mode & S_IFMT) == S_IFDIR {
-            let entries = match env.readdir(path) {
-                Ok(entries) => entries,
-                Err(code) => {
-                    err(env, "ls", path, code);
-                    status = 1;
-                    continue;
-                }
-            };
-            for entry in entries {
-                if !all && entry.name.starts_with('.') {
-                    continue;
-                }
-                let full_path = join_path(path, &entry.name);
-                if let Ok(entry_stat) = env.stat(&full_path, false) {
-                    items.push(LsItem {
-                        display_name: entry.name,
-                        full_path,
-                        stat: entry_stat,
-                    });
-                }
-            }
-            items.sort_by(|a, b| {
-                let rank = |n: &str| match n {
-                    "." => 0u8,
-                    ".." => 1,
-                    _ => 2,
-                };
-                rank(&a.display_name)
-                    .cmp(&rank(&b.display_name))
-                    .then_with(|| a.display_name.cmp(&b.display_name))
-            });
-        } else {
-            items.push(LsItem {
-                display_name: String::from(path),
-                full_path: String::from(path),
-                stat: st,
-            });
-        }
-
-        if many && (st.mode & S_IFMT) == S_IFDIR {
-            if idx > 0 {
-                out(env, "\n");
-            }
-            out(env, &format!("{path}:\n"));
-        }
-
-        if long {
-            for item in &items {
-                let st = item.stat;
-                let size_col = if (st.mode & S_IFMT) == S_IFCHR {
-                    format!("{:>4},{:>4}", st.rdev >> 8, st.rdev & 0xff)
-                } else {
-                    format!("{:>9}", st.size)
-                };
-                let col = mode_colour(st.mode, tty);
-                let reset = if col.is_empty() { "" } else { "\x1b[0m" };
-                out(
-                    env,
-                    &format!(
-                        "{} {:>2} root root {} {}{}{}",
-                        mode_string(st.mode),
-                        st.links,
-                        size_col,
-                        col,
-                        item.display_name,
-                        reset
-                    ),
-                );
-                if (st.mode & S_IFMT) == S_IFLNK
-                    && let Ok(target) = env.readlink(&item.full_path)
-                {
-                    out(env, &format!(" -> {target}"));
-                }
-                out(env, "\n");
-            }
-        } else if one {
-            for item in &items {
-                let col = mode_colour(item.stat.mode, tty);
-                let reset = if col.is_empty() { "" } else { "\x1b[0m" };
-                out(env, &format!("{col}{}{reset}\n", item.display_name));
-            }
-        } else if !items.is_empty() {
-            let widths: Vec<usize> = items
-                .iter()
-                .map(|i| display_width(&i.display_name))
-                .collect();
-            let cell = widths.iter().max().copied().unwrap_or(1) + 2;
-            let per_row = (80 / cell).max(1);
-            let rows = items.len().div_ceil(per_row);
-            for row in 0..rows {
-                let mut col_idx = 0;
-                while let Some(index) = Some(row + col_idx * rows).filter(|&i| i < items.len()) {
-                    let item = &items[index];
-                    let col = mode_colour(item.stat.mode, tty);
-                    let reset = if col.is_empty() { "" } else { "\x1b[0m" };
-                    out(env, col);
-                    out(env, &item.display_name);
-                    out(env, reset);
-                    col_idx += 1;
-                    let last = col_idx == per_row || row + col_idx * rows >= items.len();
-                    if last {
-                        break;
-                    }
-                    for _ in widths[index]..cell {
-                        out(env, " ");
-                    }
-                }
-                out(env, "\n");
-            }
-        }
-    }
-    status
-}
-
-// --- cat ---
-
-fn cmd_cat(env: &mut dyn SysEnv, args: &[&str]) -> i32 {
-    if args.is_empty() {
-        let mut buf = [0u8; 1024];
-        loop {
-            match env.read_stdin(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => env.write_stdout(&buf[..n]),
-            }
-        }
-        return 0;
-    }
-    let mut status = 0;
-    for &path in args {
-        if path == "-" {
-            let mut buf = [0u8; 1024];
-            loop {
-                match env.read_stdin(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => env.write_stdout(&buf[..n]),
-                }
-            }
-            continue;
-        }
-        match env.read_file(path) {
-            Ok(data) => {
-                env.write_stdout(&data);
-                if data.last().is_some_and(|&b| b != b'\n') {
-                    out(env, "\n");
-                }
-            }
-            Err(code) => {
-                err(env, "cat", path, code);
-                status = 1;
-            }
-        }
-    }
-    status
 }
 
 // --- echo ---
@@ -905,10 +629,6 @@ mod tests {
             core::str::from_utf8(&self.stdout).unwrap()
         }
 
-        fn err_str(&self) -> &str {
-            core::str::from_utf8(&self.stderr).unwrap()
-        }
-
         fn run(&mut self, args: &[&str]) -> i32 {
             self.stdout.clear();
             self.stderr.clear();
@@ -1049,30 +769,9 @@ mod tests {
         assert_eq!(env.run(&["echo", "-n", "sin salto"]), 0);
         assert_eq!(env.out_str(), "sin salto");
 
-        assert_eq!(env.run(&["ironbox", "ls", "-l", "/etc"]), 0);
-        assert!(
-            env.out_str()
-                .contains("-rw-r--r--  1 root root        22 motd\n")
-        );
-        assert!(
-            env.out_str()
-                .contains("lrwxrwxrwx  1 root root        24 README -> ../usr/share/iron/README\n")
-        );
-
-        assert_eq!(env.run(&["ls", "-a", "/etc"]), 0);
-        assert!(env.out_str().contains(".       ..      README  motd"));
-
-        env.stdin = b"desde stdin\n".to_vec();
-        assert_eq!(env.run(&["cat"]), 0);
-        assert_eq!(env.out_str(), "desde stdin\n");
-
+        // `ls` and `cat` use real system calls: `cmd::compare` tests them.
         assert_eq!(env.run(&["ironbox", "--list"]), 0);
         assert!(env.out_str().contains("ls cat echo"));
-
-        assert_eq!(env.run(&["busybox", "cat", "/etc/motd"]), 0);
-        assert_eq!(env.out_str(), "Bienvenido a IRON OS.\n");
-        assert_eq!(env.run(&["cat", "/nada"]), 1);
-        assert_eq!(env.err_str(), "cat: /nada: No such file or directory\n");
     }
 
     #[test]

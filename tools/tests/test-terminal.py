@@ -5,6 +5,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -12,6 +13,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 QEMU_X86 = "qemu-system-x86_64"
 X86_MACHINE = ["-machine", "pc,accel=tcg", "-m", "512M"]
+# `--shell` runs only the shell cases.
+SHELL_ONLY = "--shell" in sys.argv
+
+# A line typed at the shell prompt, and texts its output must contain.
+SHELL_CASES = [
+    ("cd /tmp && printf 'b\\na\\nc\\n' >f && mkdir d && touch d/.h && echo ready$((1+1))", ["ready2"]),
+    ("ls -1", ["d\r\nf\r\n"]),
+    ("ls | wc -l", ["\r\n2\r\n"]),
+    ("ls -lh f", ["-rw-r--r-- 1 root root 6 ", " f\r\n"]),
+    ("ls -aF d", ["./", "../", ".h"]),
+    ("ls /nope; echo st$?", ["/nope", "st2"]),
+    ("cat -n f", ["     1\tb\r\n", "     3\tc\r\n"]),
+    ("printf x >n; cat -E f n; echo .", ["a$\r\n", "x.\r\n"]),
+    ("sort -r f | head -n -1; sort -c f; echo st$?", ["c\r\nb\r\n", "st1"]),
+    ("seq 12 | tail -n 2 | wc -lc", ["2", "6"]),
+    ("LC_ALL=C date -d @0 +%A-%Y", ["Thursday-1970"]),
+]
 
 
 def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=None, memory=True):
@@ -66,6 +84,22 @@ def run_case(name, qemu_args, qemu=QEMU_X86, machine=X86_MACHINE, architecture=N
             # and a wide ideograph with backspace, plus a malformed byte.
             utf8_input = "echo hola ñandú € 日本 😀X\x7f\x7f😀\r".encode() + b"echo ok\xff!\r" \
                 + "unicode ñ😀\r".encode()
+            if SHELL_ONLY or memory:
+                # The user-space shell and its commands, one line at a time.
+                serial.sendall(b"sh\r")
+                for number, (line, expected) in enumerate(SHELL_CASES):
+                    marker = f"<{number}>".encode()
+                    # The typed line never contains the marker itself.
+                    serial.sendall(f"{line}; echo '<'{number}'>'\r".encode())
+                    seen = receive_until(marker + b"\r\n", timeout=20)
+                    for text in expected:
+                        if text.encode() not in seen:
+                            raise AssertionError(f"{name}: {line!r}: missing {text!r} in {seen!r}")
+                print(f"PASS: {name} shell: {len(SHELL_CASES)} command lines")
+                if SHELL_ONLY:
+                    return
+                serial.sendall(b"exit\r")
+                receive_until("iron ❯ ".encode())
             serial.sendall(utf8_input + b"mem\rversion\rcrypto-test\rssh-info\rutf-test\rhalt\r")
             commands = receive_until(b"CPU halted. Reset the machine to continue.", timeout=5)
             markers = [b"IRON OS 0.1.0", b"[PASS] SHA-256 known-answer tests",

@@ -1,0 +1,432 @@
+ls
+ls -a
+ls -A
+ls -1 d
+ls -l f
+ls -l link
+ls -la d | tail -n +4 | awk '{print $1, $2, $5, $NF}'
+ls -lh nums
+ls -F
+ls -R d
+ls -d d
+ls -r
+ls -S | head -n 3
+ls -s f
+ls -ld d | cut -c1-10
+ls /nope
+ls --color=never
+ls --color=auto
+ls -t f words csv n
+ls -l --time-style=+%Y f
+ls -G
+ls --group-directories-first
+ls -X
+ls -v
+ls -m
+ls -p
+ls f nope
+ls -- -l
+ls -l f words | awk '{print $5, $6, $7, $8, $9}'
+cat f
+cat -n f
+cat -A nonl
+cat -b f
+cat -s f
+cat -E f
+cat -T f
+cat nope f
+head -n 2 f
+head -2 f
+head -c 5 f
+head -n -1 f
+head f n
+tail -n 2 f
+tail -2 f
+tail -c 3 f
+tail -n +3 f
+tail f n
+tail -q f n
+wc f
+wc -l f
+wc -l < f
+wc -c f n
+wc -w words
+wc -m f
+wc -L words
+sort f
+sort -r f
+sort -u f
+sort -n n
+sort -k2 -t: csv
+sort -t: -k3,3r csv
+sort -nr n
+sort -h n
+sort -V n
+sort -f d/g
+sort -c f
+sort -o out f; cat out
+sort --unique f
+sort -s -k1,1 words
+sort -M f
+uniq f
+sort f | uniq -c
+sort f | uniq -d
+sort f | uniq -u
+sort f | uniq -i
+uniq -f1 words
+uniq -s2 words
+cut -d: -f2 csv
+cut -d: -f2- csv
+cut -d: -f1,3 csv
+cut -c1-3 f
+cut -b2 f
+cut -d: -f2 --output-delimiter=, csv
+cut -d: -f1,2 --complement csv
+cut -s -d: -f2 f
+tr a-z A-Z < f
+tr -d a < f
+tr -s p < f
+tr '[:lower:]' '[:upper:]' < f
+tr -c 'a\n' x < f
+tr -cd 'a-z\n' < words
+tr '\n' ' ' < f
+grep apple f
+grep -n apple f
+grep -c apple f
+grep -v apple f
+grep -i hello d/g
+grep -r needle d
+grep -rn needle d
+grep -rn needle .
+grep -l apple f n
+grep -L apple f n
+grep -w foo d/g
+grep -x foobar d/g
+grep -o 'o+' d/g
+grep -oE 'o+' d/g
+grep -F foo.bar d/g
+grep -q apple f
+grep nope f
+grep apple nope
+grep -s apple nope
+grep -A1 banana f
+grep -B1 cherry f
+grep -C1 banana f
+grep -m1 apple f
+grep -h apple f n
+grep -H apple f
+grep -e apple -e banana f
+grep '^a.*e$' f
+grep '\(app\)le' f
+grep -E '(ban|cher)' f
+grep '[[:digit:]]\+' n
+grep -E 'a{1,2}' f
+grep '\bfoo\b' d/g
+grep -P a f
+grep -r --include=g o d
+grep -r --exclude-dir=sub needle d
+grep --color=never apple f
+grep -I bin binf
+grep bin binf
+grep -b apple f
+grep -f f f
+grep
+find
+find . -name '*'
+find d -type f
+find d -type d
+find . -name g
+find . -iname G
+find d -maxdepth 1
+find d -mindepth 2
+find . -type l
+find . -empty
+find . -newer f -name nums
+find . -size +0 -type f -name n
+find . -type f -exec echo {} \;
+find . -type f -exec echo {} +
+find . -name f -o -name n
+find . \( -name f -o -name n \) -print
+find . ! -name f -name '?'
+find . -not -name f -name '?'
+find d -name sub -prune -o -type f -print
+find . -perm 755 -type f
+find . -user root
+find . -mtime +1 -name f
+find . -mmin -5 -name nums
+find d -name '*.x'
+find . -name f -delete; ls
+find d -print0 | tr '\0' '\n'
+find . -regex '.*/h'
+find . -path './d/*' -name h
+find . -name f -printf '%p %s\n'
+find /nope
+find . -samefile f
+find . -name f -ls | awk '{print $NF}'
+du -s d | cut -f2
+du d | awk '{print $2}'
+du -sh nums | cut -f2
+du -a d | awk '{print $2}'
+du -c d | tail -n 1 | cut -f2
+du -b f
+tar -cf a.tar d && tar -tf a.tar
+tar cf a.tar d && tar tf a.tar
+tar -czf a.tgz d f && tar -tzf a.tgz
+tar -cf a.tar d && mkdir x && tar -xf a.tar -C x && cat x/d/g
+tar -czvf a.tgz d/sub
+tar -cf a.tar f && tar -xOf a.tar
+tar -cf - d | tar -tf -
+tar -cf a.tar --exclude=sub d && tar -tf a.tar
+tar -cf a.tar -C d sub && tar -tf a.tar
+tar -cf a.tar f && tar -rf a.tar n && tar -tf a.tar
+tar -cf a.tar f && tar -tvf a.tar | awk '{print $1, $3, $6}'
+tar -cf a.tar d && mkdir x && tar -xf a.tar -C x --strip-components=1 && ls x
+tar -cjf a.tbz f
+tar -xf nope.tar
+gzip -c f | gunzip
+gzip -k f && ls f f.gz
+gzip f && zcat f.gz
+gzip -1 -c f | zcat
+gzip -d -c nope.gz
+sed s/a/A/ f
+sed s/a/A/g f
+sed -n 2p f
+sed -n '$p' f
+sed 1d f
+sed '/apple/d' f
+sed -e s/a/1/ -e s/p/2/ f
+sed -E 's/(an)+/X/' f
+sed 's/\(an\)/<\1>/g' f
+sed -n '/ban/,/cher/p' f
+sed '2a\new' f
+sed '2i new' f
+sed '2c new' f
+sed 'y/abc/xyz/' f
+sed -i s/a/A/ f; cat f
+sed -i.bak s/a/A/ f; cat f.bak
+sed -n 's/apple/&s/p' f
+sed '1,2s/.*/[&]/' f
+sed '=' f
+sed -n '/apple/=' f
+sed '2q' f
+sed 's/a/\n/' f
+sed ':a;N;$!ba;s/\n/ /g' f
+sed -r 's/a+/Z/' f
+sed 's|a|/|2' f
+sed 's/A/x/I' f
+sed '$!s/$/,/' f
+sed '/^$/d;G' f
+sed -n 'h;n;G;p' f
+sed 's/[[:space:]]\+/_/g' words
+sed -f nope f
+awk '{print $2}' words
+awk -F: '{print $1}' csv
+awk '{s+=$1} END {print s}' n
+awk 'NR==2' f
+awk '/apple/{c++} END{print c}' f
+awk '{printf "%-6s|%3d\n", $1, NR}' f
+awk -v x=5 'BEGIN{print x*2}'
+awk '{print toupper($1), length($0)}' f
+awk '{a[$1]++} END{for(k in a) print k, a[k]}' f | sort
+awk 'BEGIN{FS=":"; OFS="-"} {$1=$1; print}' csv
+awk 'BEGIN{printf "%.3f\n", 1/3}'
+awk '{print NF, $NF}' words
+awk 'END{print NR}' f
+awk 'BEGIN{n=split("a b c",p); print n, p[2]}'
+awk '{sub(/a/,"A"); gsub(/p/,"P"); print}' f
+awk 'BEGIN{"echo hi" | getline x; print x}'
+awk '{print > "o"}' f; cat o
+awk -f nope
+seq 3
+seq 2 5
+seq 1 2 9
+seq -w 8 11
+seq -s , 1 4
+seq -f '%03g' 1 3
+seq 5 -1 1
+seq 0.5 0.5 2
+echo a b c | xargs
+echo a b c | xargs -n1
+printf 'a\nb\n' | xargs -I{} echo x{}y
+printf 'a b\0c\0' | xargs -0 -n1 echo
+find d -type f -print0 | xargs -0 ls
+echo | xargs -r echo no
+printf 'a\nb c\n' | xargs -d '\n' -n1 echo
+seq 5 | xargs -L2 echo
+echo 1 2 3 4 | xargs -n2 -P2 echo | sort
+echo f | xargs -t cat
+tee o < f; cat o
+echo x | tee -a f
+nl f
+nl -ba f
+nl -w2 -s. f
+rev f
+tac f
+paste f n
+paste -d, f n
+paste -s f
+paste -s -d+ n
+comm <(sort f) <(sort d/g)
+comm -12 f f
+cmp f n
+cmp f f
+cmp -s f n
+diff f f
+diff f n
+diff -u f words | tail -n +3
+diff -q f n
+diff -r d d
+diff -y f n
+diff -i f n
+diff nope f
+join csv csv
+join -t: csv csv
+fold -w5 words
+fold -s -w10 words
+expand d/g
+od -c nonl
+od -An -tx1 nonl
+od -x nonl
+od -b nonl
+od nonl
+hexdump nonl
+hexdump -C nonl
+strings binf
+base64 f
+base64 f | base64 -d
+base64 -w 0 f
+sha256sum f
+sha256sum f n > s && sha256sum -c s
+md5sum f
+md5sum < f
+cp f g && cat g
+cp d x
+cp -r d x && ls -R x
+cp -a d x && ls -A x
+cp f n empty && ls empty
+cp -v f g
+cp -n n f; cat f
+cp -i n f < /dev/null; cat f
+cp -p f g && ls -l --time-style=+%Y g | awk '{print $6}'
+cp -u n f; cat f
+cp nope x
+cp f f
+cp -r d/. x && ls -A x
+mv f g && ls
+mv -v f g
+mv f empty/ && ls empty
+mv -n n f; cat f
+mv nope x
+rm f && ls
+rm nope
+rm -f nope
+rm d
+rm -r d && ls
+rm -rf d nope && ls
+rm -v f
+rm -d empty && ls
+rmdir empty && ls
+rmdir d
+mkdir x && ls -d x
+mkdir d
+mkdir -p d
+mkdir -p a/b/c && find a
+mkdir -v x
+mkdir -m 700 x && ls -ld x | cut -c1-10
+ln -s f s && readlink s
+ln f h && ls -l h | awk '{print $2}'
+ln -sf n link && readlink link
+ln -sfn d l2 && readlink l2
+ln f f
+touch x && ls x
+touch -c nox; ls nox
+touch -t 202001010000 x && ls -l --time-style=+%Y x | awk '{print $6}'
+touch -r f x && ls -l --time-style=+%Y x | awk '{print $6}'
+touch -m x && ls x
+stat -c %s f
+stat -c '%n %a %U %F' f words d
+stat f | head -n 2
+stat nope
+readlink link
+readlink f
+readlink -f link | sed 's|.*/||'
+realpath link | sed 's|.*/||'
+realpath -m nope/x | sed 's|.*/w/||'
+basename /a/b.txt
+basename /a/b.txt .txt
+basename -a a/b c/d
+basename -s .txt a.txt b.txt
+dirname /a/b c/d e
+chmod +x f && ls -l f | cut -c1-10
+chmod u=rwx,go= f && stat -c %a f
+chmod -R 700 d && stat -c %a d d/g
+chmod -v 600 f
+chmod 888 f
+chmod a-r,u+r f && stat -c %a f
+chmod +X d f && stat -c %a f
+chown root nope
+mktemp -d -p . | wc -l
+mktemp x.XXXX -u | wc -c
+install -m 600 f x && stat -c %a x
+install -d a/b && find a
+split -l2 f p_ && ls p_* && cat p_aa
+split -b 5 f && ls x*
+truncate -s 3 f && cat f
+truncate -s +3 f && wc -c f
+dd if=f of=o bs=2 count=3 2>/dev/null; cat o
+dd if=f bs=1 skip=2 count=4 status=none
+file f d link binf nonl
+file -b f
+tree d
+tree -a d
+tree -L 1
+which cat | sed 's|.*/||'
+which nope
+test -f f && echo y
+[ -d d -a ! -e nope ] && echo y
+env -i A=1 printenv A
+env | grep '^HOME=' | sed 's|=.*||'
+printenv NOPE
+printenv HOME LC_ALL | wc -l
+id -u
+id -un
+id -g
+whoami
+nproc
+uname
+uname -s -m
+uname -a | awk '{print $1}'
+date +%Y-%m
+date -u +%H | wc -c
+date -d '2020-01-02 03:04:05' +%s
+date -d @0
+date -r f +%Y
+date +%A' '%B' '%j' '%e
+sleep 0.1
+sleep nope
+timeout 1 sleep 3
+timeout 0.2 sleep 3
+timeout 1 true
+cal 2 2024
+cal 1 2000 | head -n 3
+expr 1 + 2
+expr 6 '*' 7
+expr 7 / 0
+expr length abc
+expr abcdef : 'abc\(.\)'
+expr 1 = 2
+expr substr hello 2 3
+echo -e 'a\tb'
+echo -n x
+yes | head -n 2
+yes ab | head -c 7
+printf '%5.2f|%-4s|%x\n' 3.14159 ab 255
+free | head -n 1 | awk '{print $1}'
+uptime | wc -l
+df . | wc -l
+df -h . | head -n 1 | awk '{print $1}'
+hostname | wc -l
+tty
+less f
+less -N f
+watch --help >/dev/null
