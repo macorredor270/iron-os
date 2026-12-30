@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod awk;
 pub mod dump;
+pub mod edit;
 pub mod fetch;
 pub mod fileops;
 pub mod files;
