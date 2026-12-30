@@ -1724,7 +1724,11 @@ fn load_executable(path: &str, cwd: Ino, who: &Arc<Cred>) -> Result<(String, Vec
                         alloc::format!("{base}/{path}")
                     }
                 };
-                Ok((abs, data.clone()))
+                // A program can be hundreds of MiB: fail the exec, do not panic.
+                let mut image = Vec::new();
+                image.try_reserve_exact(data.len()).map_err(|_| ENOMEM)?;
+                image.extend_from_slice(data);
+                Ok((abs, image))
             }
             _ => Err(EACCES),
         }

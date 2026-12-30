@@ -30,13 +30,13 @@ llvm-objcopy -O binary "$ELF" "$OUT/iron-x86-32.bin"
 
 # Native BIOS disk image with IRON OS's own boot sector (shared with x86-64).
 # The loader copies the image to 0x100000 (1 MiB); the whole kernel, BSS and
-# stack stay inside the 0..4 MiB supervisor window below USER_START (0x400000).
+# stack stay inside the 0..2 MiB supervisor window below USER_START (0x200000).
 BYTES="$(stat -c '%s' "$OUT/iron-x86-32.bin")"
 SECTORS=$(( (BYTES + 511) / 512 ))
 IMAGE_END="$(llvm-nm "$ELF" | awk '$3 == "__stack_top" { print $1 }')"
 [[ -n "$IMAGE_END" ]] || { echo "Cannot find __stack_top in $ELF." >&2; exit 1; }
-if (( SECTORS < 1 || 16#$IMAGE_END > 0x400000 )); then
-    echo "x86_32 image ends at 0x$IMAGE_END ($SECTORS sectors); kernel window limit is 0x400000." >&2
+if (( SECTORS < 1 || 16#$IMAGE_END > 0x200000 )); then
+    echo "x86_32 image ends at 0x$IMAGE_END ($SECTORS sectors); kernel window limit is 0x200000." >&2
     exit 1
 fi
 CRC="$(python3 -I -c 'import sys,zlib; print(zlib.crc32(open(sys.argv[1],"rb").read()))' "$OUT/iron-x86-32.bin")"

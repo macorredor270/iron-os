@@ -131,6 +131,8 @@ pub enum Sys {
     Unlink,
     Rmdir,
     Unlinkat,
+    Link,
+    Linkat,
     Rename,
     Renameat,
     Renameat2,
@@ -1040,6 +1042,10 @@ pub fn dispatch(
         Sys::Unlink => files::unlinkat(process, user, CWD, args[0], 0),
         Sys::Rmdir => files::unlinkat(process, user, CWD, args[0], 0x200),
         Sys::Unlinkat => files::unlinkat(process, user, args[0], args[1], args[2]),
+        Sys::Link => files::linkat(process, user, CWD, args[0], CWD, args[1], 0),
+        Sys::Linkat => files::linkat(
+            process, user, args[0], args[1], args[2], args[3], args[4],
+        ),
         Sys::Rename => files::renameat(process, user, CWD, args[0], CWD, args[1]),
         Sys::Renameat => files::renameat(process, user, args[0], args[1], args[2], args[3]),
         Sys::Renameat2 => {

@@ -286,6 +286,8 @@ fn map_number(number: u32) -> Sys {
         221 => Sys::Fcntl,
         295 => Sys::Openat,
         296 => Sys::Mkdirat,
+        9 => Sys::Link,
+        303 => Sys::Linkat,
         301 => Sys::Unlinkat,
         302 => Sys::Renameat,
         88 => Sys::Reboot,

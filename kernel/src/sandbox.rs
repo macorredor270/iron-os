@@ -234,6 +234,9 @@ impl Sandbox {
             Sys::Fchmodat => &[(1, true)],
             Sys::Symlink => &[(1, true)],
             Sys::Symlinkat => &[(2, true)],
+            // A second name gives the same content: both sides need write.
+            Sys::Link => &[(0, true), (1, true)],
+            Sys::Linkat => &[(1, true), (3, true)],
             Sys::Utimensat | Sys::UtimensatTime64 => &[(1, true)],
             Sys::Rename => &[(0, true), (1, true)],
             Sys::Renameat | Sys::Renameat2 => &[(1, true), (3, true)],

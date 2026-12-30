@@ -25,8 +25,11 @@ use iron_core::heap::{KernelHeap, Pages};
 use iron_core::memory::{MemoryKind, MemoryMapBuilder, MemoryRegion};
 use iron_core::sync::SpinLock;
 
-pub const USER_START: u64 = 0x0040_0000;
+/// Same start as x86-64: build.sh checks that the kernel ends below it.
+pub const USER_START: u64 = 0x0020_0000;
 pub const USER_END: u64 = 0x8000_0000;
+/// Pages of each process's first page table that map the kernel window.
+const KERNEL_WINDOW_PAGES: usize = (USER_START >> 12) as usize;
 const DIRECT_BASE: u32 = 0x8000_0000;
 /// Physical RAM reachable through the direct map.
 pub const DIRECT_LIMIT: u64 = 0x7000_0000;
@@ -388,11 +391,22 @@ pub fn translate(virtual_address: u64) -> Option<u64> {
 /// New process directory: empty user half plus the shared kernel mappings.
 pub fn create_address_space() -> Option<u64> {
     let directory = new_table().ok()?;
+    // The first 4 MiB hold both: the kernel below USER_START, user space above.
+    let Ok(low) = new_table() else {
+        free_frame(directory as u64);
+        return None;
+    };
     let entries = directory_entries(directory);
     let kernel = directory_entries(PAGE_DIRECTORY.load(Ordering::Relaxed));
-    // SAFETY: fresh directory; the kernel directory is valid.
+    let low_pages = phys_to_virt(low as u64).cast::<u32>();
+    // SAFETY: fresh directory and table; the kernel directory is valid.
     unsafe {
-        entries.write(kernel.read());
+        for page in 0..KERNEL_WINDOW_PAGES {
+            low_pages
+                .add(page)
+                .write((page as u32) << 12 | PRESENT | WRITABLE);
+        }
+        entries.write(low | USER | WRITABLE | PRESENT);
         for slot in KERNEL_SLOT..1024 {
             entries.add(slot).write(kernel.add(slot).read());
         }
@@ -404,14 +418,16 @@ pub fn create_address_space() -> Option<u64> {
 /// kernel mappings). The space must not be active.
 pub fn destroy_address_space(directory: u64) {
     let entries = directory_entries(directory as u32);
-    for slot in 1..KERNEL_SLOT {
+    for slot in 0..KERNEL_SLOT {
         // SAFETY: walking a directory owned by the address space.
         let entry = unsafe { entries.add(slot).read() };
         if entry & PRESENT == 0 {
             continue;
         }
         let table = phys_to_virt((entry & ADDRESS_MASK) as u64).cast::<u32>();
-        for index in 0..1024 {
+        // The kernel window's frames are not this process's to free.
+        let first = if slot == 0 { KERNEL_WINDOW_PAGES } else { 0 };
+        for index in first..1024 {
             // SAFETY: valid page table of the address space.
             let page = unsafe { table.add(index).read() };
             // PROT_NONE pages are not present but still own their frame.
@@ -535,7 +551,7 @@ pub fn user_translate(directory: u64, virtual_address: u64, write: bool) -> Opti
 pub fn clone_address_space(directory: u64) -> Option<u64> {
     let dst = create_address_space()?;
     let entries = directory_entries(directory as u32);
-    for slot in 1..KERNEL_SLOT {
+    for slot in 0..KERNEL_SLOT {
         // SAFETY: walking valid page directory owned by `directory`.
         let entry = unsafe { entries.add(slot).read() };
         if entry & PRESENT == 0 || entry & USER == 0 || entry & LARGE != 0 {
@@ -713,7 +729,7 @@ pub fn map_device(physical: u64, size: u64) -> Option<u64> {
 /// resident accounting. `flags` are `iron_core::process::PAGE_*`.
 pub fn user_pages(root: u64, start: u64, end: u64, visit: &mut dyn FnMut(u64, u8)) {
     use iron_core::process::{PAGE_EXEC, PAGE_READ, PAGE_RESIDENT, PAGE_WRITE};
-    for slot in 1..KERNEL_SLOT {
+    for slot in 0..KERNEL_SLOT {
         let base = (slot as u64) << 22;
         if base >= end || base + LARGE_PAGE <= start {
             continue;

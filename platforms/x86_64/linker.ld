@@ -35,6 +35,8 @@ SECTIONS
         *(.bss .bss.*)
         __bss_end = .;
     } :data
+    /* Processes own everything from here up (USER_START). */
+    ASSERT(__bss_end <= 0x200000, "the kernel must end below USER_START (0x200000)")
 
     /* Read once at boot through the direct map, then its memory is freed:
        it may lie above the 4 MiB supervisor window. */

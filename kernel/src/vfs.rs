@@ -12,7 +12,7 @@
 
 extern crate alloc;
 
-use crate::cred::{Cred, KEEP, W, X};
+use crate::cred::{Cred, KEEP, R, W, X};
 use crate::errno::*;
 use crate::inotify::{
     self, IN_ATTRIB, IN_CREATE, IN_DELETE, IN_ISDIR, IN_MODIFY, IN_MOVE_SELF, IN_MOVED_FROM,
@@ -31,7 +31,7 @@ pub const NAME_MAX: usize = 255;
 pub const PATH_MAX: usize = 4096;
 const SYMLINK_LIMIT: u32 = 40;
 /// Largest regular file kept in memory.
-pub const FILE_MAX: usize = 256 << 20;
+pub const FILE_MAX: usize = 1 << 30;
 
 /// File type bits of `st_mode`.
 pub const S_IFMT: u32 = 0o170_000;
@@ -460,6 +460,41 @@ impl FileSystem {
         }
     }
 
+    /// `link`: another name for `ino`, which is not a directory. As Linux's
+    /// `protected_hardlinks`, only the owner (or root) may name a file that is
+    /// not a plain one they can read and write, or that is set-id.
+    pub fn link(&mut self, ino: Ino, start: Ino, path: &str) -> Result<()> {
+        writable()?;
+        let inode = self.inode(ino)?;
+        if matches!(inode.node, Node::Directory(_)) {
+            return Err(EPERM);
+        }
+        let foreign = self
+            .actor
+            .as_ref()
+            .is_some_and(|cred| cred.fsuid != 0 && cred.fsuid != inode.uid);
+        let permissions = inode.permissions;
+        if foreign
+            && (!matches!(inode.node, Node::File(_))
+                || permissions & 0o4000 != 0
+                || permissions & 0o2010 == 0o2010
+                || self.access(ino, R | W).is_err())
+        {
+            return Err(EPERM);
+        }
+        let (parent, name) = self.lookup_parent(start, path)?;
+        if name == "." || name == ".." || self.children(parent)?.contains_key(name) {
+            return Err(EEXIST);
+        }
+        self.access(parent, W | X)?;
+        let now = (self.clock)();
+        self.inode_mut(ino)?.links += 1;
+        self.inode_mut(parent)?.modified = now;
+        self.children_mut(parent)?.insert(name.to_string(), ino);
+        inotify::entry_changed(parent, name, IN_CREATE, 0);
+        Ok(())
+    }
+
     /// Removes a non-directory name (`unlink`).
     pub fn unlink(&mut self, start: Ino, path: &str) -> Result<()> {
         writable()?;
@@ -603,7 +638,7 @@ impl FileSystem {
     pub fn read(&self, ino: Ino, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         match &self.inode(ino)?.node {
             Node::File(data) => {
-                let start = (offset as usize).min(data.len());
+                let start = usize::try_from(offset).map_or(data.len(), |at| at.min(data.len()));
                 let count = buffer.len().min(data.len() - start);
                 buffer[..count].copy_from_slice(&data[start..start + count]);
                 Ok(count)
@@ -625,8 +660,10 @@ impl FileSystem {
         }
         match &mut inode.node {
             Node::File(data) => {
-                let end = (offset as usize)
-                    .checked_add(bytes.len())
+                // Not `as`: on 32-bit targets that would wrap the offset.
+                let end = usize::try_from(offset)
+                    .ok()
+                    .and_then(|at| at.checked_add(bytes.len()))
                     .filter(|&end| end <= FILE_MAX)
                     .ok_or(EFBIG)?;
                 if data.len() < end {
@@ -645,14 +682,17 @@ impl FileSystem {
 
     pub fn truncate(&mut self, ino: Ino, length: u64) -> Result<()> {
         writable()?;
-        if length as usize > FILE_MAX {
+        if length > FILE_MAX as u64 {
             return Err(EFBIG);
         }
+        let length = length as usize;
         let now = (self.clock)();
         let inode = self.inode_mut(ino)?;
         match &mut inode.node {
             Node::File(data) => {
-                data.resize(length as usize, 0);
+                data.try_reserve(length.saturating_sub(data.len()))
+                    .map_err(|_| ENOSPC)?;
+                data.resize(length, 0);
                 inode.modified = now;
                 inotify::inode_changed(self, ino, IN_MODIFY);
                 Ok(())
@@ -941,6 +981,44 @@ mod tests {
         fs.symlink(ROOT, "/nowhere", "/dangling").unwrap();
         assert_eq!(fs.lookup(ROOT, "/dangling", true), Err(ENOENT));
         assert!(fs.lookup(ROOT, "/dangling", false).is_ok());
+    }
+
+    #[test]
+    fn hard_links_share_the_file_and_are_protected() {
+        let mut fs = FileSystem::new(clock);
+        fs.mkdir(ROOT, "/tmp", 0o1777).unwrap();
+        let ino = fs.write_file("/tmp/a", b"data", 0o644).unwrap();
+        fs.link(ino, ROOT, "/tmp/b").unwrap();
+        assert_eq!(fs.lookup(ROOT, "/tmp/b", false), Ok(ino));
+        assert_eq!(fs.stat(ino).unwrap().links, 2);
+        assert_eq!(fs.link(ino, ROOT, "/tmp/b"), Err(EEXIST));
+        let tmp = fs.lookup(ROOT, "/tmp", true).unwrap();
+        assert_eq!(fs.link(tmp, ROOT, "/tmp/c"), Err(EPERM));
+        // Another user cannot name a file they could not write.
+        fs.actor = Some(alloc::sync::Arc::new(Cred {
+            fsuid: 1000,
+            fsgid: 1000,
+            ..Cred::default()
+        }));
+        assert_eq!(fs.link(ino, ROOT, "/tmp/mine"), Err(EPERM));
+        fs.actor = None;
+        fs.unlink(ROOT, "/tmp/a").unwrap();
+        let mut data = [0u8; 4];
+        assert_eq!(fs.read(ino, 0, &mut data), Ok(4));
+        assert_eq!(fs.stat(ino).unwrap().links, 1);
+        fs.unlink(ROOT, "/tmp/b").unwrap();
+        assert!(fs.stat(ino).is_err());
+    }
+
+    #[test]
+    fn sizes_past_the_file_limit_are_refused() {
+        let mut fs = FileSystem::new(clock);
+        let ino = fs.write_file("/big", b"data", 0o644).unwrap();
+        assert_eq!(fs.truncate(ino, FILE_MAX as u64 + 1), Err(EFBIG));
+        assert_eq!(fs.truncate(ino, (1 << 32) + 5), Err(EFBIG));
+        assert_eq!(fs.write(ino, u64::MAX, b"x"), Err(EFBIG));
+        assert_eq!(fs.read(ino, u64::MAX, &mut [0]), Ok(0));
+        assert_eq!(fs.stat(ino).unwrap().size, 4);
     }
 
     #[test]

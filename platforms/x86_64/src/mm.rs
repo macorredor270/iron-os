@@ -55,8 +55,9 @@ pub fn multiboot2_info() -> u64 {
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// User mappings live in [USER_START, USER_END): above the kernel's low
-/// 4 MiB window and inside the canonical lower half.
-pub const USER_START: u64 = 0x40_0000;
+/// 2 MiB window and inside the canonical lower half. `lld` links static x86-64
+/// programs at 0x200000; build.sh checks that the kernel ends below it.
+pub const USER_START: u64 = 0x20_0000;
 pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 static mut BUILDER: MemoryMapBuilder<MAX_REGIONS> = MemoryMapBuilder::new();
 
@@ -284,11 +285,10 @@ pub fn create_address_space() -> Option<u64> {
         phys_to_virt(pdpt)
             .cast::<u64>()
             .write(pd | PRESENT | WRITABLE | USER);
-        let pd_entries = phys_to_virt(pd).cast::<u64>();
-        pd_entries.write(PRESENT | WRITABLE | HUGE);
-        pd_entries
-            .add(1)
-            .write((2 << 20) | PRESENT | WRITABLE | HUGE);
+        // Only the first 2 MiB stay the kernel's; user space starts after.
+        phys_to_virt(pd)
+            .cast::<u64>()
+            .write(PRESENT | WRITABLE | HUGE);
     }
     Some(root)
 }

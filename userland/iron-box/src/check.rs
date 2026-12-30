@@ -455,6 +455,32 @@ fn check_deep_stack() {
     }
 }
 
+/// `lld` links static x86-64 programs at 0x200000, so that page must be usable
+/// by a process and private across fork.
+fn check_low_addresses() {
+    const LOW: usize = 0x20_0000;
+    if sys::mmap_fixed(LOW, 4096, sys::PROT_READ | sys::PROT_WRITE) != Ok(LOW) {
+        fail("mmap at 0x200000");
+    }
+    let low = LOW as *mut u32;
+    // SAFETY: the page was just mapped readable and writable, and only here.
+    unsafe { low.write_volatile(1) };
+    let child = sys::fork().unwrap_or_else(|_| fail("low page fork failed"));
+    if child == 0 {
+        // SAFETY: the child has its own copy of the page.
+        let copied = unsafe { low.read_volatile() } == 1;
+        // SAFETY: as above.
+        unsafe { low.write_volatile(2) };
+        sys::exit_group(if copied { 0 } else { 1 });
+    }
+    let (_, status) = sys::waitpid(child, 0).unwrap_or_else(|_| fail("low page waitpid"));
+    // SAFETY: still mapped in the parent.
+    if status != 0 || unsafe { low.read_volatile() } != 1 || sys::munmap(LOW, 4096).is_err() {
+        fail("low page across fork");
+    }
+    let _ = sys::write_all(1, b"LOW-ADDRESS-OK\n");
+}
+
 fn check_vfork() {
     // The child writes into the parent's address space, then execs. The
     // parent must not resume until the execve switch has completed.
@@ -1427,6 +1453,34 @@ fn check_local_ipc_and_accounting(ends: &[i32; 2]) {
     let _ = sys::write_all(1, b"LOCAL-IPC-OK\n");
 }
 
+/// Hard links: a second name for the same file, which outlives the first.
+fn check_links() {
+    let (first, second) = ("/tmp/iron-link-a", "/tmp/iron-link-b");
+    let fd = sys::openat(AT_FDCWD, first, O_CREAT | O_TRUNC | O_WRONLY, 0o644)
+        .unwrap_or_else(|_| fail("create for link failed"));
+    let _ = sys::write_all(fd, b"linked");
+    let _ = sys::close(fd);
+    if sys::linkat(AT_FDCWD, first, AT_FDCWD, second).is_err()
+        || sys::linkat(AT_FDCWD, first, AT_FDCWD, second).is_ok()
+        || sys::unlinkat(AT_FDCWD, first, false).is_err()
+    {
+        fail("linkat");
+    }
+    let fd = sys::openat(AT_FDCWD, second, 0, 0).unwrap_or_else(|_| fail("open link failed"));
+    if read_all(fd) != b"linked" {
+        fail("the second name lost the content");
+    }
+    let _ = sys::close(fd);
+    // A length above 4 GiB must be refused, not cut to its low 32 bits.
+    let fd = sys::openat(AT_FDCWD, second, O_WRONLY, 0).unwrap_or_else(|_| fail("open link"));
+    if sys::ftruncate(fd, (1 << 32) + 1).is_ok() {
+        fail("a huge length was accepted");
+    }
+    let _ = sys::close(fd);
+    let _ = sys::unlinkat(AT_FDCWD, second, false);
+    let _ = sys::write_all(1, b"HARD-LINK-OK\n");
+}
+
 fn main() -> i32 {
     let _ = sys::write_all(1, b"[check] clock_getres\n");
     check_clock_getres();
@@ -1492,6 +1546,8 @@ fn main() -> i32 {
     check_scm_rights(&ends);
     check_proc();
     check_inotify();
+    check_links();
+    check_low_addresses();
     check_local_ipc_and_accounting(&ends);
     let _ = sys::write_all(1, b"iron-check h7 ok\n");
     0

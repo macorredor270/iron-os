@@ -51,6 +51,8 @@ FILES_MARKERS=(
     "TTY-ISIG-FOREGROUND-OK"
     "VFORK-EXEC-OK"
     "THREAD-SHARED-STATE-OK"
+    "HARD-LINK-OK"
+    "LOW-ADDRESS-OK"
     "iron-check h7 ok"
 )
 

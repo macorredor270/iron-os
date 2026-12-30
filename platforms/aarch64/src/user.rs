@@ -175,6 +175,7 @@ fn map_number(number: u64) -> Sys {
         25 => Sys::Fcntl,
         34 => Sys::Mkdirat,
         35 => Sys::Unlinkat,
+        37 => Sys::Linkat,
         36 => Sys::Symlinkat,
         38 => Sys::Renameat,
         45 => Sys::Truncate,

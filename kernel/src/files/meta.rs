@@ -425,6 +425,33 @@ pub fn renameat(
     })())
 }
 
+pub fn linkat(
+    process: &mut Process,
+    user: &mut dyn UserSpace,
+    old_dirfd: u64,
+    old: u64,
+    new_dirfd: u64,
+    new: u64,
+    flags: u64,
+) -> i64 {
+    const AT_SYMLINK_FOLLOW: u64 = 0x400;
+    result((|| {
+        // AT_EMPTY_PATH (naming an open descriptor) is not offered.
+        if flags & !AT_SYMLINK_FOLLOW != 0 {
+            return Err(EINVAL);
+        }
+        let old = read_path(user, old)?;
+        let new = read_path(user, new)?;
+        let old_start = base(process, old_dirfd, &old)?;
+        let new_start = base(process, new_dirfd, &new)?;
+        with_fs(&process.cred, |fs| {
+            let ino = fs.lookup(old_start, &old, flags & AT_SYMLINK_FOLLOW != 0)?;
+            fs.link(ino, new_start, &new)
+        })
+        .map(|_| 0)
+    })())
+}
+
 pub(super) fn absolute(fs: &vfs::FileSystem, start: Ino, path: &str) -> Result<String, i64> {
     if path.starts_with('/') {
         return Ok(String::from(path));
