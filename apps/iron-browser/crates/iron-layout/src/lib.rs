@@ -2642,6 +2642,7 @@ pub fn layout_fonts(
         })
     });
     if let Some(root) = root.as_mut() {
+        return_fixed(&ctx, root);
         number(root, ctx.tree_order());
     }
     Layout {

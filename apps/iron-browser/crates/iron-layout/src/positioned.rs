@@ -97,6 +97,49 @@ pub(super) fn place_out_of_flow(
     }
 }
 
+/// Gives the fixed boxes, laid out against the viewport, back to the box that
+/// stacks them: a menu inside a bar is painted with the bar.
+// shortcut: not to one that clips, which would clip them too.
+pub(super) fn return_fixed(ctx: &Ctx<'_>, root: &mut LayoutBox) {
+    fn find(b: &mut LayoutBox, node: NodeId) -> Option<&mut LayoutBox> {
+        if b.node == Some(node) {
+            return Some(b);
+        }
+        b.children.iter_mut().find_map(|c| find(c, node))
+    }
+    let stacks = |n: NodeId| {
+        let s = ctx.styles.get(n)?;
+        let context = matches!(s.position, Position::Fixed | Position::Sticky)
+            || s.position != Position::Static && s.z_index.is_some();
+        (context && !s.clips && !s.clips_x).then_some(n)
+    };
+    let mut i = 0;
+    while i < root.children.len() {
+        let child = &root.children[i];
+        let mut owner = None;
+        if child.style.position == Position::Fixed {
+            let mut at = child.node.and_then(|n| ctx.doc.parent(n));
+            for _ in 0..MAX_BLOCK_DEPTH {
+                let Some(n) = at else { break };
+                owner = stacks(n);
+                if owner.is_some() {
+                    break;
+                }
+                at = ctx.doc.parent(n);
+            }
+        }
+        match owner.filter(|&n| root.node != Some(n) && find(root, n).is_some()) {
+            Some(n) => {
+                let child = root.children.remove(i);
+                if let Some(owner) = find(root, n) {
+                    owner.children.push(child);
+                }
+            }
+            None => i += 1,
+        }
+    }
+}
+
 /// Lays out the waiting boxes whose containing block is the positioned
 /// inline `anchor`, which covers `cb`.
 pub(super) fn place_inside_inline(
