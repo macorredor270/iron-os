@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+pub mod av1;
+pub mod avif;
 pub mod canvas;
 pub mod gif;
 pub use iron_font::inflate;
@@ -126,6 +128,9 @@ pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
     }
     if webp::is_webp(data) {
         return webp::decode(data);
+    }
+    if avif::is_avif(data) {
+        return avif::decode(data);
     }
     if svg::is_svg(data) {
         return svg::sharp(data);

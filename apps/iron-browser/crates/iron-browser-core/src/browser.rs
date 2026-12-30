@@ -503,12 +503,13 @@ fn folder_page(path: &str, mut entries: Vec<DirEntry>) -> String {
 /// Whether a local file is an image: by extension, or by the signature of a
 /// binary format (a text file that mentions `<svg` stays text).
 fn looks_like_image(lower_path: &str, data: &[u8]) -> bool {
-    let ext = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"];
+    let ext = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg"];
     ext.iter().any(|e| lower_path.ends_with(e))
         || iron_image::png::is_png(data)
         || iron_image::jpeg::is_jpeg(data)
         || iron_image::gif::is_gif(data)
         || iron_image::webp::is_webp(data)
+        || iron_image::avif::is_avif(data)
 }
 
 fn inside_svg(dom: &Document, id: NodeId) -> bool {
@@ -699,6 +700,7 @@ pub(crate) fn image_source(dom: &Document, id: NodeId, view: View) -> Option<Str
                 "image/jpeg",
                 "image/gif",
                 "image/webp",
+                "image/avif",
                 "image/svg+xml",
             ];
             known.contains(&kind) && media.matches(view.width, view.height)

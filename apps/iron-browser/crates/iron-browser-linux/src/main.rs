@@ -59,9 +59,13 @@ fn set_time_zone() {
     let link = || {
         let path = std::fs::read_link("/etc/localtime").ok()?;
         let path = path.to_str()?;
-        path.split_once("zoneinfo/").map(|(_, name)| name.to_string())
+        path.split_once("zoneinfo/")
+            .map(|(_, name)| name.to_string())
     };
-    let name = std::env::var("TZ").ok().filter(|v| !v.is_empty()).or_else(link);
+    let name = std::env::var("TZ")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(link);
     if let Some(name) = name {
         core::zone::set_local(name.trim_start_matches(':'));
     }
@@ -157,13 +161,36 @@ fn main() -> ExitCode {
         }
         let loader = &mut *loader;
         let start = std::time::Instant::now();
-        // Then, optionally, WIDTHxHEIGHT and letters pressed with Ctrl.
+        // Then, optionally, WIDTHxHEIGHT, notches of the wheel and letters
+        // pressed with Ctrl.
         let size = args.get(i + 3).and_then(|s| s.split_once('x'));
         let (w, h) = size.map_or((1024, 720), |(w, h)| {
             (w.parse().unwrap_or(1024), h.parse().unwrap_or(720))
         });
         let mut gui = core::gui::Gui::new(w, h, &address_of(address), loader);
         for key in args.iter().skip(i + 4).filter(|k| !k.starts_with('-')) {
+            // `down=N` turns the wheel N notches, at the pace of a hand.
+            if let Some(n) = key.strip_prefix("down=").and_then(|n| n.parse().ok()) {
+                let from = std::time::Instant::now();
+                let mut worst = std::time::Duration::ZERO;
+                for _ in 0..n {
+                    let step = std::time::Instant::now();
+                    gui.handle(core::gui::Event::Wheel(1), loader);
+                    gui.tick(loader);
+                    gui.frame();
+                    worst = worst.max(step.elapsed());
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(16).saturating_sub(step.elapsed()),
+                    );
+                }
+                let settled = from.elapsed();
+                while from.elapsed() < settled + std::time::Duration::from_secs(1) {
+                    gui.tick(loader);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                println!("{n} notches, slowest {worst:?}");
+                continue;
+            }
             let command = key
                 .chars()
                 .next()

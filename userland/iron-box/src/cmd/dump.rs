@@ -775,7 +775,10 @@ pub fn describe(head: &[u8], whole: bool) -> String {
         return format!("RIFF (little-endian) data, {what}");
     }
     if head.get(4..8) == Some(b"ftyp") {
-        return "ISO Media".into();
+        return match head.get(8..12) {
+            Some(b"avif") => "ISO Media, AVIF Image".into(),
+            _ => "ISO Media".into(),
+        };
     }
     if head.get(257..262) == Some(b"ustar") {
         return "POSIX tar archive".into();

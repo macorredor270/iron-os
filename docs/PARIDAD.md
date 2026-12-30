@@ -65,7 +65,7 @@ Este orden desbloquea webs reales mucho antes que intentar «Google entero» de 
 Para no confundir lo pendiente con lo hecho:
 
 - HTML, CSS externo, layout de bloque/en línea, tablas, flexbox, floats, posicionamiento, `inline-block`, esquinas redondeadas, `object-fit`, `box-shadow`, grid básico y `@media` por viewport.
-- Tipografía proporcional propia (IRON Sans), PNG, JPEG, GIF, SVG y WebP.
+- Tipografía proporcional propia (IRON Sans), PNG, JPEG, GIF, SVG, WebP y AVIF.
 - TLS 1.3, HTTP y DNS.
 - Motor JavaScript `iron-js`: DOM, eventos, timers, promesas, `Error`, `fetch`/XHR con GET, POST, PUT, PATCH y DELETE (cuerpo, `content-type` y cabeceras propias), cabeceras de respuesta, CORS simple, cookies con `HttpOnly`, y EME Clear Key.
 - Módulos ES: side-effect, con enlaces, namespace, default, combinado, multilínea, `export` de variables/funciones/async/class/default/listas, destructuring, re-exports, `export *`, `import()` literal y top-level `await` en la entrada.

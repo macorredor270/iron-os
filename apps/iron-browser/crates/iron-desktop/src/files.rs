@@ -40,7 +40,7 @@ pub struct Files {
 
 fn picture(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
-        ["png", "jpg", "jpeg", "gif", "webp", "svg"]
+        ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg"]
             .iter()
             .any(|e| ext.eq_ignore_ascii_case(e))
     })
