@@ -11,6 +11,7 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -24,8 +25,8 @@ pub mod forms;
 pub mod gui;
 mod media;
 mod motion;
-mod repaint;
 mod page_dom;
+mod repaint;
 pub mod scripts;
 pub mod scrollers;
 mod settings;
@@ -137,6 +138,43 @@ pub fn render_browser(browser: &browser::Browser, options: &Options) -> Result<P
     compose(browser.presented_graphical(), Some(browser), options)
 }
 
+/// The page as it was laid out last.
+pub(crate) struct Before<'a> {
+    pub dom: &'a iron_dom::Document,
+    pub styles: &'a iron_css::StyleMap,
+    /// With the same style sheets, viewport and container sizes.
+    pub same_rules: bool,
+}
+
+/// [`iron_layout::layout_kept`], checked against a layout from nothing in the
+/// tests and when built with `IRON_CHECK_LAYOUT`.
+pub(crate) fn lay_out_kept(
+    dom: &iron_dom::Document,
+    styles: &iron_css::StyleMap,
+    size: (i32, i32),
+    images: iron_layout::ImageSizes<'_>,
+    fonts: &Rc<iron_font::FontBook>,
+    kept: &mut iron_layout::Kept,
+) -> Layout {
+    let face = iron_layout::Face::Sans;
+    let layout = iron_layout::layout_kept(dom, styles, size, images, (face, fonts), kept);
+    if cfg!(test) || option_env!("IRON_CHECK_LAYOUT").is_some() {
+        let fresh = iron_layout::layout_fonts(dom, styles, size, images, face, fonts);
+        let (a, b) = (layout.dump(), fresh.dump());
+        if a != b {
+            // Names with their classes are only for the dump.
+            fn unnamed(line: &str) -> &str {
+                line.split_once("> ").map_or(line, |(_, rest)| rest)
+            }
+            let mut lines = a.lines().zip(b.lines());
+            if let Some(two) = lines.find(|(a, b)| unnamed(a) != unnamed(b)) {
+                panic!("kept boxes are stale: {two:?}");
+            }
+        }
+    }
+    layout
+}
+
 /// Styles and layout of `dom`. Where `@container` asks for the size of a box
 /// both are made again with the sizes found, until they agree; `known` starts
 /// with those of the last time and `first` with the styles they gave, if made.
@@ -147,7 +185,8 @@ pub(crate) fn lay_out(
     author: &[iron_css::Stylesheet],
     (width, height): (i32, i32),
     images: iron_layout::ImageSizes<'_>,
-    fonts: &iron_font::FontBook,
+    fonts: &Rc<iron_font::FontBook>,
+    (before, kept): (Option<Before<'_>>, &mut iron_layout::Kept),
     known: &mut BTreeMap<usize, (i32, i32)>,
     mut first: Option<iron_css::StyleMap>,
 ) -> (iron_css::StyleMap, Layout) {
@@ -169,12 +208,22 @@ pub(crate) fn lay_out(
     let mut last = None;
     loop {
         // Later passes restyle only under containers that changed size.
+        let old = match (&last, &before) {
+            (Some(styles), _) => Some((dom, styles)),
+            (None, Some(before)) => Some((before.dom, before.styles)),
+            _ => None,
+        };
+        let given = first.is_some();
         let styles = first.take().unwrap_or_else(|| {
-            let previous = last.as_ref().map(|styles| (dom, styles));
+            let same = last.is_some() || before.as_ref().is_some_and(|b| b.same_rules);
+            let previous = old.filter(|_| same);
             iron_css::cascade_after(dom, ua, author, &env, known, previous, &mut cache)
         });
-        let face = iron_layout::Face::Sans;
-        let layout = iron_layout::layout_fonts(dom, &styles, (width, height), images, face, fonts);
+        // Styles that are given have been followed already.
+        if !given {
+            kept.follow(old, dom, &styles);
+        }
+        let layout = lay_out_kept(dom, &styles, (width, height), images, fonts, kept);
         let mut found = BTreeMap::new();
         if styles.uses_containers()
             && let Some(root) = &layout.root
@@ -213,6 +262,7 @@ fn compose(
         (w, h),
         &sizes,
         &fonts,
+        (None, &mut iron_layout::Kept::default()),
         &mut BTreeMap::new(),
         None,
     );

@@ -51,6 +51,8 @@ pub(crate) struct Host {
     geometry: Option<Geometry>,
     /// The document of the geometry before.
     spare: Option<Document>,
+    /// What the last layout leaves for the next.
+    kept: iron_layout::Kept,
     /// The styles of the one element last asked for, and of those above it.
     single: Option<((u64, i32, i32), StyleMap)>,
     /// The layout tree behind [`text_rects`], kept apart from the boxes.
@@ -129,6 +131,7 @@ pub(crate) fn set_fonts(engine: &mut Engine, fonts: Rc<iron_font::FontBook>) {
     if let Some(host) = engine.host_mut::<Host>() {
         host.fonts = fonts;
         host.geometry = None;
+        host.kept = Default::default();
     }
 }
 
@@ -1816,7 +1819,8 @@ fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
     let (dom, styles) = make_styles(host, None)?;
     // The boxes stay if nothing they come from changed.
     let laid = host.geometry.take().and_then(|g| {
-        let same = (g.of.1, g.of.2) == (of.1, of.2) && same_boxes(&g, &dom, &styles);
+        let unchanged = host.kept.follow(Some((&g.dom, &g.styles)), &dom, &styles);
+        let same = (g.of.1, g.of.2) == (of.1, of.2) && unchanged;
         // The next copy is made over this one.
         host.spare = Some(g.dom);
         g.laid.filter(|_| same)
@@ -1842,36 +1846,6 @@ fn styled(engine: &mut Engine) -> Option<&mut Geometry> {
         lay_out(host);
     }
     host.geometry.as_mut()
-}
-
-/// Whether `dom` with `styles` lays out as what `old` holds.
-fn same_boxes(old: &Geometry, dom: &Document, styles: &StyleMap) -> bool {
-    // Selectors read these and layout does not: the styles say what came of it.
-    let unread = |name: &str| {
-        matches!(name, "class" | "style" | "id" | "role")
-            || name.starts_with("data-")
-            || name.starts_with("aria-")
-    };
-    let same_kind = |a: &NodeKind, b: &NodeKind| match (a, b) {
-        (NodeKind::Element(a), NodeKind::Element(b)) => {
-            fn read<'a>(
-                e: &'a iron_dom::ElementData,
-                unread: &'a dyn Fn(&str) -> bool,
-            ) -> impl Iterator<Item = (&'a String, &'a String)> {
-                let all = e.attributes.iter().filter(|a| !unread(&a.name));
-                all.map(|a| (&a.name, &a.value))
-            }
-            a.tag == b.tag && a.namespace == b.namespace && read(a, &unread).eq(read(b, &unread))
-        }
-        (a, b) => a == b,
-    };
-    old.dom.quirks == dom.quirks
-        && dom.descendants(Document::ROOT).into_iter().all(|n| {
-            n.0 < old.dom.len()
-                && old.dom.children(n) == dom.children(n)
-                && same_kind(&old.dom.node(n).kind, &dom.node(n).kind)
-                && old.styles.same_layout(styles, n)
-        })
 }
 
 /// The document as it is shown, with the styles of all or of one element.
@@ -1930,15 +1904,16 @@ fn lay_out(host: &mut Host) -> Option<()> {
             (width, height),
             images,
             &host.fonts,
+            (None, &mut host.kept),
             &mut host.containers,
             Some(made),
         );
         geometry.styles = styles;
         layout
     } else {
-        let face = iron_layout::Face::Sans;
         let size = (width, height);
-        iron_layout::layout_fonts(dom, &geometry.styles, size, images, face, &host.fonts)
+        let (styles, fonts) = (&geometry.styles, &host.fonts);
+        crate::lay_out_kept(dom, styles, size, images, fonts, &mut host.kept)
     };
     fn measure(b: &LayoutBox, out: &mut BTreeMap<usize, Scrolled>) {
         if let Some(node) = b.node.filter(|_| b.style.clips) {

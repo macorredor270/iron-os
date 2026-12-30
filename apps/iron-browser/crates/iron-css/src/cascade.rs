@@ -154,6 +154,19 @@ impl StyleMap {
             })
     }
 
+    /// Whether `node` and its pseudo-elements look as with `other`.
+    pub fn same_style(&self, other: &StyleMap, node: NodeId) -> bool {
+        let both = |a: Option<&Style>, b: Option<&Style>| match (a, b) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a == b,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        both(self.get(node), other.get(node))
+            && [false, true].into_iter().all(|after| {
+                let (a, b) = (self.pseudo(node, after), other.pseudo(node, after));
+                a.map(|p| p.1) == b.map(|p| p.1) && both(a.map(|p| p.0), b.map(|p| p.0))
+            })
+    }
+
     pub fn get(&self, node: NodeId) -> Option<&Style> {
         self.styles.get(node.0).and_then(Option::as_ref)
     }

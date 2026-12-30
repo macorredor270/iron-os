@@ -5,10 +5,10 @@
 //! Front ends only translate their events into [`Event`]s and copy the
 //! [`Canvas`] returned by [`Gui::frame`] to the screen.
 
-use alloc::rc::Rc;
 use crate::scrollers;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -166,6 +166,8 @@ pub struct Gui {
     sheets: Option<(iron_css::Stylesheet, iron_css::PageSheets)>,
     /// CSS animations and transitions of `layout`.
     motions: Motions,
+    /// Measurements that the next layout can use.
+    kept: iron_layout::Kept,
     /// When what moves may lay the page out again: see [`Gui::resize`].
     resize_at: u64,
     /// Selected page text: start and end points in document coordinates.
@@ -256,6 +258,7 @@ impl Gui {
             containers: BTreeMap::new(),
             sheets: None,
             motions: Motions::default(),
+            kept: Default::default(),
             resize_at: 0,
             selection: None,
             items: Rc::default(),
@@ -350,7 +353,7 @@ impl Gui {
             (iron_css::parse_stylesheet(&ua), Default::default())
         });
         let css = iron_css::collect_author_css(&dom);
-        author.update_from(&css, self.browser.script_sheets());
+        let new_rules = author.update_from(&css, self.browser.script_sheets());
         let browser = &self.browser;
         let sizes = |id| {
             browser
@@ -358,6 +361,13 @@ impl Gui {
                 .map(|i| i.natural())
                 .map(|(w, h)| (w as i32, h as i32))
         };
+        let same_rules =
+            !new_rules && !turned && self.layout.as_ref().is_some_and(|l| l.viewport == view);
+        let before = self.styles.as_ref().map(|styles| crate::Before {
+            dom: &self.dom,
+            styles,
+            same_rules,
+        });
         let (styles, layout) = crate::lay_out(
             &dom,
             ua,
@@ -365,6 +375,7 @@ impl Gui {
             view,
             &sizes,
             &browser.fonts(),
+            (before, &mut self.kept),
             &mut self.containers,
             None,
         );
@@ -535,6 +546,7 @@ impl Gui {
                 });
             }
         }
+        self.items = Rc::new(items);
     }
 
     /// Moves the innermost box under the pointer that can still go that way;
@@ -2433,6 +2445,7 @@ mod tests {
             (400, 300),
             &|_| None,
             &Default::default(),
+            (None, &mut iron_layout::Kept::default()),
             &mut BTreeMap::new(),
             None,
         );
@@ -2454,6 +2467,7 @@ mod tests {
             (400, 300),
             &|_| None,
             &fonts,
+            (None, &mut iron_layout::Kept::default()),
             &mut known,
             None,
         );

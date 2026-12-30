@@ -41,7 +41,9 @@ use iron_dom::{Document, NodeId, NodeKind};
 pub use iron_font::{FontBook, FontSet};
 
 mod areas;
+mod kept;
 pub use areas::transformed;
+pub use kept::{Kept, same_kind};
 mod flex;
 mod grid;
 mod inline;
@@ -507,7 +509,9 @@ fn natural_size(ctx: &Ctx<'_>, node: NodeId) -> Option<(i32, i32)> {
         .element(node)
         .filter(|e| matches!(e.tag.as_str(), "img" | "svg" | "canvas" | "video"))?;
     // A video without a picture yet still takes its place.
-    let (w, h) = (ctx.images)(node).or((e.tag == "video").then_some((300, 150)))?;
+    let (w, h) = ctx
+        .image(node)
+        .or((e.tag == "video").then_some((300, 150)))?;
     let fluid = e.tag == "svg"
         && e.attr("viewBox").is_some()
         && e.attr("width").is_none()
@@ -626,7 +630,7 @@ fn collect_inline(
             let Some(style) = styles.get(node) else {
                 return;
             };
-            let drawn = e.tag != "svg" || (ctx.images)(node).is_some();
+            let drawn = e.tag != "svg" || ctx.image(node).is_some();
             if style.display == Display::None || !drawn {
                 return;
             }
@@ -955,6 +959,8 @@ struct Ctx<'a> {
     doc: &'a Document,
     styles: &'a StyleMap,
     images: ImageSizes<'a>,
+    /// The answers of `images`.
+    sizes: RefCell<BTreeMap<usize, Option<(i32, i32)>>>,
     viewport: (i32, i32),
     /// Out-of-flow boxes waiting for their containing block to be laid out.
     pending: RefCell<Vec<Pending>>,
@@ -976,6 +982,8 @@ struct Ctx<'a> {
     /// Margin boxes of the floats of the current block formatting context,
     /// and whether each is a right float.
     floats: RefCell<Vec<(Rect, bool)>>,
+    /// Blocks to remember like flex containers, by node.
+    grains: Vec<bool>,
     face: Face,
     fonts: Fonts<'a>,
 }
@@ -1613,6 +1621,8 @@ struct Cached {
     at: (i32, i32),
     laid: LayoutBox,
     pending: Vec<Pending>,
+    /// Its place in its list, if it is an item of one.
+    number: i32,
 }
 
 /// Whether a box keeps its floats to itself and ignores those outside.
@@ -1658,6 +1668,13 @@ fn layout_block(
     laid
 }
 
+/// Whether the floats laid out so far end above a block that starts at `y`.
+fn clear_of_floats(ctx: &Ctx<'_>, style: &ComputedStyle, y: i32) -> bool {
+    let up = matches!(style.margin[0], Length::Px(px) if px >= 0);
+    let floats = ctx.floats.borrow();
+    floats.is_empty() || up && floats.iter().all(|(r, _)| r.y + r.h <= y)
+}
+
 /// [`layout_fresh`], remembering flex and grid containers: their parents lay
 /// them out more than once, which doubles the work at every nesting level.
 fn layout_cached(
@@ -1672,16 +1689,23 @@ fn layout_cached(
 ) -> LayoutBox {
     let key = match content {
         BlockContent::Element(n)
-            if node == Some(n) && (style.flex_container || style.grid_container) =>
+            if node == Some(n)
+                && (style.flex_container
+                    || style.grid_container
+                    || ctx.grains.get(n.0) == Some(&true) && clear_of_floats(ctx, &style, y)) =>
         {
             n.0
         }
         _ => return layout_fresh(ctx, node, style, content, x, y, cb, depth),
     };
     let measuring = ctx.measuring.get() > 0;
+    let number = match style.display {
+        Display::ListItem => ordinal(ctx, NodeId(key)),
+        _ => 0,
+    };
     if let Some(hit) = ctx.boxes.borrow().0.get(&key).and_then(|held| {
         held.iter()
-            .find(|c| c.cb == cb && c.measuring == measuring && c.style == style)
+            .find(|c| (c.cb, c.measuring, c.number) == (cb, measuring, number) && c.style == style)
     }) {
         let (dx, dy) = (x - hit.at.0, y - hit.at.1);
         let mut laid = hit.laid.clone();
@@ -1696,7 +1720,12 @@ fn layout_cached(
         return laid;
     }
     let mark = ctx.pending.borrow().len();
+    let floats = ctx.floats.borrow().len();
     let laid = layout_fresh(ctx, node, style.clone(), content, x, y, cb, depth);
+    // Floats that leave the box are not among what is kept.
+    if ctx.floats.borrow().len() != floats {
+        return laid;
+    }
     let (map, count) = &mut *ctx.boxes.borrow_mut();
     // Full: start again. Refusing new ones would leave every later nest
     // uncached, and its work exponential in its depth.
@@ -1716,6 +1745,7 @@ fn layout_cached(
         at: (x, y),
         laid: laid.clone(),
         pending: ctx.pending.borrow().get(mark..).unwrap_or(&[]).to_vec(),
+        number,
     });
     *count += 1;
     laid
@@ -2609,6 +2639,20 @@ pub fn layout_with(
     layout_fonts(doc, styles, (width, height), images, face, &book)
 }
 
+/// Like [`layout_fonts`], going on from what the last layout of the page left
+/// in `kept`, which must have followed the changes since ([`Kept::follow`]).
+pub fn layout_kept(
+    doc: &Document,
+    styles: &StyleMap,
+    size: (i32, i32),
+    images: ImageSizes<'_>,
+    (face, book): (Face, &Rc<FontBook>),
+    kept: &mut Kept,
+) -> Layout {
+    kept.start(doc, images, size, (face, book));
+    lay_out(doc, styles, size, images, (face, book), kept)
+}
+
 /// Like [`layout_with`], with the fonts that the page brings.
 pub fn layout_fonts(
     doc: &Document,
@@ -2618,6 +2662,25 @@ pub fn layout_fonts(
     face: Face,
     book: &FontBook,
 ) -> Layout {
+    let size = (width, height);
+    lay_out(
+        doc,
+        styles,
+        size,
+        images,
+        (face, book),
+        &mut Kept::default(),
+    )
+}
+
+fn lay_out(
+    doc: &Document,
+    styles: &StyleMap,
+    (width, height): (i32, i32),
+    images: ImageSizes<'_>,
+    (face, book): (Face, &FontBook),
+    kept: &mut Kept,
+) -> Layout {
     let width = width.max(1);
     let ctx = Ctx {
         order: Default::default(),
@@ -2626,15 +2689,17 @@ pub fn layout_fonts(
         images,
         viewport: (width, height.max(1)),
         pending: RefCell::new(Vec::new()),
-        fills: RefCell::new(Vec::new()),
+        fills: RefCell::new(core::mem::take(&mut kept.fills)),
+        sizes: RefCell::new(core::mem::take(&mut kept.images)),
         measuring: Cell::new(0),
-        widths: RefCell::new(BTreeMap::new()),
-        cell_widths: RefCell::new(BTreeMap::new()),
+        widths: RefCell::new(core::mem::take(&mut kept.widths)),
+        cell_widths: RefCell::new(core::mem::take(&mut kept.cell_widths)),
         ordinals: RefCell::new(BTreeMap::new()),
         links: RefCell::new(BTreeMap::new()),
         holders: RefCell::new(BTreeMap::new()),
-        boxes: RefCell::new((BTreeMap::new(), 0)),
+        boxes: RefCell::new(core::mem::take(&mut kept.boxes)),
         floats: RefCell::new(Vec::new()),
+        grains: core::mem::take(&mut kept.grains),
         face,
         fonts: Fonts { face, book },
     };
@@ -2685,9 +2750,14 @@ pub fn layout_fonts(
         return_fixed(&ctx, root);
         number(root, ctx.tree_order());
     }
+    kept.images = ctx.sizes.take();
+    kept.widths = ctx.widths.take();
+    kept.cell_widths = ctx.cell_widths.take();
+    kept.boxes = ctx.boxes.take();
+    kept.fills = ctx.fills.take();
     Layout {
         viewport: (width, height),
-        fills: ctx.fills.take(),
+        fills: kept.fills.clone(),
         height: doc_height.clamp(height, MAX_HEIGHT),
         root,
     }
@@ -2791,6 +2861,12 @@ fn number(b: &mut LayoutBox, order: &BTreeMap<NodeId, (u32, u32)>) {
 }
 
 impl Ctx<'_> {
+    fn image(&self, node: NodeId) -> Option<(i32, i32)> {
+        let size = (self.images)(node);
+        self.sizes.borrow_mut().insert(node.0, size);
+        size
+    }
+
     /// Where each node starts and ends in the tree, counted only when a box
     /// asks; the gaps are for pseudo-elements.
     fn tree_order(&self) -> &BTreeMap<NodeId, (u32, u32)> {
