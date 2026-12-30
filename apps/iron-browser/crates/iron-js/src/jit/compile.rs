@@ -41,9 +41,81 @@ pub struct CompiledChunk {
     pub promoted_globals: Vec<(u32, bool)>,
     /// Some of its variables are in an environment that a call has to make.
     pub needs_env: bool,
+    /// By instruction, what is open there: an index into `states`. Empty when
+    /// nothing ever is.
+    state_at: Vec<u16>,
+    states: Vec<State>,
+}
+
+/// Something open around an instruction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Guard {
+    /// A handler: where it goes, whether it is a `finally`, and the depth of the
+    /// stack and of the loop environments where it was set.
+    Handler {
+        target: u32,
+        finally: bool,
+        depth: u16,
+        loops: u16,
+    },
+    /// A `finally` block that was reached without an abrupt completion.
+    Finally,
+}
+
+/// The handlers open at an instruction, outermost first, and how many loop
+/// environments are entered.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct State {
+    pub guards: Vec<Guard>,
+    pub loops: u16,
+}
+
+impl State {
+    /// The state after `op`, found at stack depth `d`. `None` if it does not
+    /// match what is open.
+    fn after(&self, op: Op, d: usize) -> Option<State> {
+        let mut next = self.clone();
+        let handler = |target, finally| Guard::Handler {
+            target,
+            finally,
+            depth: d as u16,
+            loops: self.loops,
+        };
+        match op {
+            Op::PushHandler(target) => next.guards.push(handler(target, false)),
+            Op::PushFinally(target) => next.guards.push(handler(target, true)),
+            Op::PopHandler | Op::PopHandlers(_) | Op::FinallyBegin => {
+                let count = match op {
+                    Op::PopHandlers(count) => count,
+                    _ => 1,
+                };
+                for _ in 0..count {
+                    let last = |g: &Guard| matches!(g, Guard::Handler { .. });
+                    let at = next.guards.iter().rposition(last)?;
+                    next.guards.remove(at);
+                }
+                if op == Op::FinallyBegin {
+                    next.guards.push(Guard::Finally);
+                }
+            }
+            Op::FinallyComplete => {
+                let at = next.guards.iter().rposition(|g| *g == Guard::Finally)?;
+                next.guards.remove(at);
+            }
+            Op::LoopEnter(_) => next.loops += 1,
+            Op::LoopExit => next.loops = next.loops.checked_sub(1)?,
+            _ => {}
+        }
+        Some(next)
+    }
 }
 
 impl CompiledChunk {
+    /// What is open at the instruction `ip`; `None` for nothing.
+    pub fn state(&self, ip: usize) -> Option<&State> {
+        self.states.get(usize::from(*self.state_at.get(ip)?))
+    }
+
     #[inline(always)]
     pub fn osr_offset(&self, ip: usize) -> Option<usize> {
         self.osr_entries
@@ -59,6 +131,8 @@ struct Cfg {
     is_target: Vec<bool>,
     is_loop_header: Vec<bool>,
     max_stack: usize,
+    state_at: Vec<u16>,
+    states: Vec<State>,
 }
 
 fn jump_target(next_ip: usize, offset: i32) -> Option<usize> {
@@ -96,12 +170,15 @@ pub fn operators_at(chunk: &Chunk, ip: usize) -> Vec<u32> {
 /// and leaves on it, if the interpreter can run it by itself.
 fn effect(op: Op) -> Option<(usize, usize)> {
     Some(match op {
-        Op::SuperCtor => (0, 1),
+        Op::SuperCtor | Op::NewPrivate(_) => (0, 1),
         Op::Typeof
         | Op::ToText
         | Op::IterNew
         | Op::ForInKeys
         | Op::InitFields
+        | Op::DefineClass(false)
+        | Op::HidePrivate
+        | Op::InitPrivate
         | Op::DestructureOpen => (1, 1),
         Op::MakeRegExp
         | Op::ObjectAssign
@@ -109,6 +186,8 @@ fn effect(op: Op) -> Option<(usize, usize)> {
         | Op::CallSpread
         | Op::NewSpread
         | Op::SuperGet
+        | Op::DefineClass(true)
+        | Op::TagStrings
         | Op::SuperCall => (2, 1),
         Op::DefineMethod(_)
         | Op::DefineGetter(_)
@@ -139,6 +218,7 @@ fn uses_env(op: &Op) -> bool {
             | Op::SuperSet(_)
             | Op::SuperCall
             | Op::InitFields
+            | Op::InitPrivate
     )
 }
 
@@ -187,14 +267,16 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
     }
 
     let mut depths: Vec<Option<usize>> = vec![None; n];
-    let mut worklist: Vec<(usize, usize)> = Vec::with_capacity(32);
-    worklist.push((0, 0));
+    let mut worklist: Vec<(usize, usize, u16)> = Vec::with_capacity(32);
+    worklist.push((0, 0, 0));
+    let mut states = vec![State::default()];
+    let mut state_at = vec![0u16; n];
     let mut max_stack = 0usize;
 
-    let mut run_worklist = |worklist: &mut Vec<(usize, usize)>,
+    let mut run_worklist = |worklist: &mut Vec<(usize, usize, u16)>,
                             depths: &mut [Option<usize>]|
      -> Option<()> {
-        while let Some((mut ip, mut d)) = worklist.pop() {
+        while let Some((mut ip, mut d, mut state)) = worklist.pop() {
             loop {
                 if ip >= n {
                     break;
@@ -203,12 +285,13 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
                     return None;
                 }
                 if let Some(prev) = depths[ip] {
-                    if prev != d {
+                    if prev != d || state_at[ip] != state {
                         return None;
                     }
                     break;
                 }
                 depths[ip] = Some(d);
+                state_at[ip] = state;
                 if d > max_stack {
                     max_stack = d;
                 }
@@ -292,10 +375,29 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
                     Op::DeclareGlobal(_, _)
                     | Op::GlobalTdz(_)
                     | Op::TdzCheck(_)
-                    | Op::LoopEnter(_)
                     | Op::LoopNext(_)
-                    | Op::LoopExit
                     | Op::IterClose(_, _) => {
+                        ip += 1;
+                    }
+                    Op::LoopEnter(_)
+                    | Op::LoopExit
+                    | Op::PushHandler(_)
+                    | Op::PushFinally(_)
+                    | Op::PopHandler
+                    | Op::PopHandlers(_)
+                    | Op::FinallyBegin
+                    | Op::FinallyComplete => {
+                        let next = states[usize::from(state)].after(op, d)?;
+                        let known = states.iter().position(|s| *s == next);
+                        state = known.unwrap_or_else(|| {
+                            states.push(next);
+                            states.len() - 1
+                        }) as u16;
+                        ip += 1;
+                    }
+                    // The strings of the template, if it ran before.
+                    Op::TagCached(off) => {
+                        worklist.push((jump_target(ip + 1, off)?, d + 1, state));
                         ip += 1;
                     }
                     Op::CheckResolved(_) => {
@@ -500,7 +602,7 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
                             return None;
                         }
                         let t = jump_target(ip + 1, off)?;
-                        worklist.push((t, d));
+                        worklist.push((t, d, state));
                         ip += 1;
                     }
                     Op::Return | Op::TailReturn => {
@@ -514,7 +616,7 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
                         ip += 1;
                     }
                     Op::IterNext(_, off) | Op::ForInNext(_, off) => {
-                        worklist.push((jump_target(ip + 1, off)?, d));
+                        worklist.push((jump_target(ip + 1, off)?, d, state));
                         d += 1;
                         ip += 1;
                     }
@@ -536,7 +638,7 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
     // class/destructuring setup in top-level scripts).
     for (h, &is_hdr) in is_loop_header.iter().enumerate() {
         if is_hdr && depths[h].is_none() {
-            let mut probe = vec![(h, 0usize)];
+            let mut probe = vec![(h, 0usize, 0u16)];
             let mut snapshot = depths.clone();
             if run_worklist(&mut probe, &mut snapshot).is_some() {
                 depths = snapshot;
@@ -550,6 +652,8 @@ fn analyze_cfg(chunk: &Chunk, wide: &[u32]) -> Option<Cfg> {
         is_target,
         is_loop_header,
         max_stack,
+        state_at: if states.len() > 1 { state_at } else { Vec::new() },
+        states,
     })
 }
 
@@ -651,6 +755,8 @@ pub fn compile_chunk(chunk: &Chunk, wide: &[u32]) -> Option<CompiledChunk> {
         osr_entries,
         promoted_globals,
         needs_env: chunk.code.iter().any(uses_env),
+        state_at: cfg.state_at,
+        states: cfg.states,
     })
 }
 
@@ -2488,6 +2594,21 @@ impl<'a> Compiler<'a> {
                 Op::TdzCheck(_) => ip += 1,
                 Op::Uninit => {
                     self.store_const_tag_slot(d, 0, TAG_OTHER);
+                    ip += 1;
+                }
+                // What is open where is known beforehand.
+                Op::PushHandler(_)
+                | Op::PushFinally(_)
+                | Op::PopHandler
+                | Op::PopHandlers(_)
+                | Op::FinallyBegin
+                | Op::FinallyComplete => ip += 1,
+                Op::TagCached(off) => {
+                    let target_ip = jump_target(ip + 1, off)?;
+                    let first = self.asm.label();
+                    self.emit_interpret((ip, ip + 1), d, 0, Some(first));
+                    self.asm.jmp(self.op_labels[target_ip]);
+                    self.asm.bind(first);
                     ip += 1;
                 }
                 Op::LoopEnter(_) | Op::LoopNext(_) | Op::LoopExit => {

@@ -276,7 +276,6 @@ impl Frame {
     #[cfg(jit)]
     pub(crate) fn jit_can_osr(&self) -> bool {
         self.stack.is_empty()
-            && self.handlers.is_empty()
             && (self.regs.len() == self.chunk.n_locals as usize
                 || (self.regs.is_empty() && self.chunk.registers.is_empty()))
     }
@@ -284,6 +283,53 @@ impl Frame {
     #[cfg(jit)]
     pub(crate) fn jit_this_encoded(&self, held: &mut Vec<Value>) -> (u64, u8) {
         crate::jit::encode(held, &self.env.get(0))
+    }
+
+    /// Whether the handlers open here are those that compiled code knows of.
+    #[cfg(jit)]
+    pub(crate) fn jit_guards_are(&self, state: Option<&crate::jit::State>) -> bool {
+        use crate::jit::Guard;
+        let expected = state.map_or(&[][..], |state| &state.guards);
+        self.completions.is_empty()
+            && self.pending.is_none()
+            && self.handlers.len() == expected.len()
+            && (self.handlers.iter().zip(expected)).all(|(open, guard)| {
+                matches!(guard, Guard::Handler { target, .. } if *target as usize == open.target)
+            })
+    }
+
+    /// Opens the handlers of the place where compiled code stopped.
+    #[cfg(jit)]
+    pub(crate) fn jit_open_guards(&mut self, state: Option<&crate::jit::State>) {
+        use crate::jit::Guard;
+        self.handlers.clear();
+        self.completions.clear();
+        let Some(state) = state else { return };
+        for guard in &state.guards {
+            match *guard {
+                Guard::Handler {
+                    target,
+                    finally,
+                    depth,
+                    loops,
+                } => {
+                    let mut env = self.env.clone();
+                    for _ in loops..state.loops {
+                        if let Some(parent) = env.parent.clone() {
+                            env = parent;
+                        }
+                    }
+                    self.handlers.push(Handler {
+                        target: target as usize,
+                        stack_len: depth as usize,
+                        is_finally: finally,
+                        env,
+                        completions: self.completions.len(),
+                    });
+                }
+                Guard::Finally => self.completions.push(None),
+            }
+        }
     }
 
     #[cfg(jit)]
@@ -3577,6 +3623,14 @@ impl Engine {
         this: Value,
         args: Vec<Value>,
     ) -> Result<Value, Unwind> {
+        // The first function of a task is interpreted: it may collect.
+        if !self.safe
+            && let Value::Object(id) = callee
+            && let Some(result) = crate::jit::try_call(self, id, &this, &args, false)
+        {
+            self.recycle(args);
+            return result;
+        }
         match self.begin(callee, this, args)? {
             Called::Done(value) => Ok(value),
             Called::Frame(frame) => self.complete(frame),
@@ -3986,7 +4040,32 @@ impl Engine {
             || proto.is_async
             || proto.is_generator
             || proto.rest.is_some()
-            || proto.itself.is_some()
+            || proto.lazy.is_some()
+        {
+            return None;
+        }
+        Some((
+            Rc::as_ptr(proto),
+            env.as_deref().map_or(core::ptr::null(), |e| e),
+        ))
+    }
+
+    /// The same for `new`: a function or a class that extends nothing.
+    #[cfg(jit)]
+    pub(crate) fn jit_constructor_raw(
+        &self,
+        id: ObjId,
+    ) -> Option<(*const crate::bytecode::FunctionProto, *const ScopeEnv)> {
+        let Some(Object::Function { proto, env, .. }) = self.heap.get(id) else {
+            return None;
+        };
+        if !proto.chunk.simple
+            || proto.is_derived
+            || proto.is_arrow
+            || proto.is_async
+            || proto.is_generator
+            || proto.rest.is_some()
+            || proto.lazy.is_some()
         {
             return None;
         }
@@ -4130,8 +4209,9 @@ impl Engine {
         id: ObjId,
         (env, this): (Option<Rc<ScopeEnv>>, Value),
         registers: Vec<Value>,
-        ip: usize,
+        (ip, state): (usize, Option<&crate::jit::State>),
         stack: Vec<Value>,
+        thrown: Option<Unwind>,
     ) -> Result<Value, Unwind> {
         let Some(Object::Function { proto, .. }) = self.heap.get(id) else {
             return Err(broken("a function went away while it ran"));
@@ -4166,6 +4246,18 @@ impl Engine {
         }
         frame.ip = ip;
         frame.stack = stack;
+        frame.jit_open_guards(state);
+        if let Some(unwind) = thrown {
+            if is_fatal_limit(&unwind) {
+                return Err(unwind);
+            }
+            let value = self.thrown(unwind);
+            self.last_caught = Some(value.clone());
+            if let Some(uncaught) = frame.catch(value) {
+                self.last_caught = None;
+                return Err(Unwind::Throw(uncaught));
+            }
+        }
         let prev = core::mem::replace(&mut self.collectable, false);
         let run = self.run(&mut frame);
         self.collectable = prev;
@@ -4514,6 +4606,12 @@ impl Engine {
             self.heap.set_prototype(object, prototype);
             let this = Value::Object(object);
             let Some(Object::Native { function, .. }) = self.heap.get(id) else {
+                if target == id
+                    && let Some(result) = crate::jit::try_call(self, id, &this, &args, true)
+                {
+                    self.recycle(args);
+                    return result.map(Called::Done);
+                }
                 let mut frame = self.activate(id, this, args, Some(target))?;
                 frame.construct = Some(frame.env.clone());
                 return Ok(Called::Frame(frame));
