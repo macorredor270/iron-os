@@ -801,3 +801,26 @@ fn page_sheets_match_a_parse_from_scratch() {
         );
     }
 }
+
+#[test]
+fn grid_template_gives_each_row_its_own_size() {
+    let of = |value: &str| {
+        let mut style = ComputedStyle::default();
+        let parent = style.clone();
+        crate::apply::apply(&mut style, &parent, "grid-template", value);
+        let grid = style.grid();
+        let rows: Vec<_> = grid.rows[..usize::from(grid.row_count)]
+            .iter()
+            .map(|t| (t.fr, t.length))
+            .collect();
+        (rows, grid.column_count)
+    };
+    let fr = GridTrack::AUTO.fr;
+    let (rows, columns) = of(r#""a a""b b""c d"1fr"e e"/auto 1fr"#);
+    assert_eq!((rows.len(), columns), (4, 2));
+    assert_eq!([rows[0].0, rows[1].0, rows[3].0], [fr; 3]);
+    assert!(rows[2].0 > 0);
+    let (rows, _) = of(r#""a" 10px "b" 20px"#);
+    assert_eq!([rows[0].1, rows[1].1], [Length::Px(10), Length::Px(20)]);
+    assert_eq!(of("30px 40px / 1fr").0[1].1, Length::Px(40));
+}

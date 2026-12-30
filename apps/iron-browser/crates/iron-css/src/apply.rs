@@ -562,11 +562,45 @@ fn set_template(style: &mut ComputedStyle, value: &str, em: i32) {
         Some(i) => (&value[..i], &value[i + 1..]),
         None => (value, ""),
     };
-    let (areas, sizes): (Vec<&str>, Vec<&str>) = words(rows)
-        .into_iter()
-        .partition(|w| w.starts_with(['"', '\'']));
-    set_areas(style, &areas.join(" "));
-    set_rows(style, &sizes.join(" "), em);
+    // Each string is a row; what follows it is its size.
+    let (mut areas, mut sizes) = (String::new(), String::new());
+    let (mut quote, mut start, mut waiting) = (None, 0, false);
+    let size = |text: &str, waiting: &mut bool, sizes: &mut String| {
+        let text = text.trim();
+        // Only names of lines leave the row without a size.
+        if *waiting && !text.is_empty() && !text.starts_with('[') {
+            *waiting = false;
+        }
+        if !text.is_empty() {
+            sizes.push_str(text);
+            sizes.push(' ');
+        }
+    };
+    for (i, c) in rows.char_indices() {
+        match quote {
+            Some(open) if c == open => {
+                areas.push_str(&rows[start..=i]);
+                areas.push(' ');
+                (quote, start, waiting) = (None, i + 1, true);
+            }
+            None if matches!(c, '"' | '\'') => {
+                size(&rows[start..i], &mut waiting, &mut sizes);
+                if waiting {
+                    sizes.push_str("auto ");
+                }
+                (quote, start) = (Some(c), i);
+            }
+            _ => {}
+        }
+    }
+    if quote.is_none() {
+        size(&rows[start..], &mut waiting, &mut sizes);
+    }
+    if waiting {
+        sizes.push_str("auto ");
+    }
+    set_areas(style, &areas);
+    set_rows(style, sizes.trim(), em);
     set_columns(style, columns, em);
 }
 
