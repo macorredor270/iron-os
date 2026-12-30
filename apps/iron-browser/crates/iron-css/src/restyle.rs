@@ -544,8 +544,7 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
                 for (i, c) in elements(new, node).enumerate() {
                     let ahead = appended && i < same && !all;
                     if ahead
-                        && (new.element(c))
-                            .is_none_or(|e| own_names(e).is_disjoint(&deps.forward))
+                        && (new.element(c)).is_none_or(|e| own_names(e).is_disjoint(&deps.forward))
                     {
                         continue;
                     }

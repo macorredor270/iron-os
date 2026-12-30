@@ -860,6 +860,22 @@ fn offline_page(what: &str) -> String {
     )
 }
 
+/// A frameset page as a list of links to what its frames show.
+fn frame_links(dom: &Document) -> Option<String> {
+    let links: String = dom
+        .descendants(Document::ROOT)
+        .into_iter()
+        .filter_map(|id| dom.element(id))
+        .filter(|e| e.tag == "frame")
+        .filter_map(|e| e.attr("src"))
+        .map(|src| {
+            let src = escape_html(src);
+            format!("<li><a href=\"{src}\">{src}</a></li>")
+        })
+        .collect();
+    (!links.is_empty()).then(|| format!("<p>Esta página usa marcos:</p><ul>{links}</ul>"))
+}
+
 fn error_page(what: &str, error: &str) -> String {
     problem_page("Error", "No se puede abrir", what, error)
 }
@@ -1493,6 +1509,10 @@ impl Browser {
             Ok(dom) => dom,
             Err(e) => iron_html::parse(&error_page(&url, &format!("{e:?}"))).unwrap_or_default(),
         };
+        // shortcut: frames are listed as links, lay them out when a real site needs it.
+        if let Some(page) = frame_links(&dom) {
+            dom = iron_html::parse(&page).unwrap_or_default();
+        }
         // Scripts run once parsed and styled, before the pictures.
         self.loads += 1;
         self.view.scroll = 0;
@@ -3921,5 +3941,13 @@ mod tests {
         f.0.insert(String::from("/www/i.html"), page.into_bytes());
         let b = Browser::with_images(60, 10, "/www/i.html", &mut f, true);
         assert!(b.dom.dump().contains("ok1"), "{}", b.dom.dump());
+    }
+
+    #[test]
+    fn a_frameset_lists_its_frames() {
+        let dom = iron_html::parse("<frameset><frame src='a\"b.html'></frameset>").unwrap();
+        let page = frame_links(&dom).unwrap();
+        assert!(page.contains("href=\"a&quot;b.html\""), "{page}");
+        assert!(frame_links(&iron_html::parse("<p>x").unwrap()).is_none());
     }
 }

@@ -41,6 +41,18 @@ fn table_of(doc: &Document, mut node: NodeId) -> Option<&ElementData> {
     None
 }
 
+/// The `<body>` an element is in.
+fn body_of(doc: &Document, mut node: NodeId) -> Option<&ElementData> {
+    loop {
+        node = doc.parent(node)?;
+        if let Some(e) = doc.element(node)
+            && e.tag == "body"
+        {
+            return Some(e);
+        }
+    }
+}
+
 /// Declarations equivalent to an element's presentational attributes.
 pub(crate) fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declaration> {
     let mut out = Vec::new();
@@ -98,6 +110,22 @@ pub(crate) fn presentational_hints(doc: &Document, node: NodeId) -> Vec<Declarat
             other => other,
         };
         push("list-style-type", kind.to_ascii_lowercase());
+    }
+    // A rule narrower than the page is centred unless it says otherwise.
+    if tag == "hr" && e.attr("width").is_some() {
+        let (left, right) = match e.attr("align").map(str::to_ascii_lowercase).as_deref() {
+            Some("left") => ("0", "auto"),
+            Some("right") => ("auto", "0"),
+            _ => ("auto", "auto"),
+        };
+        push("margin-left", String::from(left));
+        push("margin-right", String::from(right));
+    }
+    if tag == "a"
+        && e.attr("href").is_some()
+        && let Some(c) = body_of(doc, node).and_then(|body| body.attr("link"))
+    {
+        push("color", String::from(c));
     }
     match (tag, e.attr("align").map(str::to_ascii_lowercase).as_deref()) {
         ("table", Some("center")) => {
