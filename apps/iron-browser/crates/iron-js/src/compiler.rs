@@ -4118,10 +4118,14 @@ impl Compiler {
             for parameter in &function.params[first_expr.unwrap_or(0)..] {
                 crate::parser::bound(parameter, &mut later);
             }
-            waiting.extend(later.iter().filter_map(|name| match self.resolve_here(name) {
-                Some(Resolved::Local(slot)) => Some(slot),
-                _ => None,
-            }));
+            waiting.extend(
+                later
+                    .iter()
+                    .filter_map(|name| match self.resolve_here(name) {
+                        Some(Resolved::Local(slot)) => Some(slot),
+                        _ => None,
+                    }),
+            );
             waiting.sort_unstable();
             waiting.dedup();
             for slot in waiting {
@@ -4396,7 +4400,9 @@ fn blind(expr: &Expr, later: &[Pattern]) -> bool {
         Expr::Call { callee, args, .. } => {
             !matches!(&**callee, Expr::Ident(name) if name == "eval")
                 && blind(callee)
-                && args.iter().all(|a| matches!(a, Argument::Expr(a) if blind(a)))
+                && args
+                    .iter()
+                    .all(|a| matches!(a, Argument::Expr(a) if blind(a)))
         }
         _ => false,
     }
