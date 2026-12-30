@@ -18,6 +18,17 @@ macro_rules! opts {
 }
 pub(super) use opts;
 
+/// `opts!` with long options.
+macro_rules! opts_long {
+    ($argv:expr, $spec:expr, $long:expr) => {
+        match Opts::parse_long($argv, $spec, $long) {
+            Ok(opts) => opts,
+            Err(code) => return code,
+        }
+    };
+}
+pub(super) use opts_long;
+
 fn head_tail(a: &[&str], tail: bool) -> i32 {
     // Historic `-5` form.
     let mut argv: Vec<&str> = a.to_vec();
@@ -822,21 +833,6 @@ fn map_lines(cmd: &str, files: &[&str], mut change: impl FnMut(&[u8], &mut Out))
     out.finish(cmd, status)
 }
 
-pub fn nl(a: &[&str]) -> i32 {
-    let o = opts!(a, "b:");
-    let all = o.get(b'b') == Some("a");
-    let mut n = 0u64;
-    map_lines(a[0], &o.args, |line, out| {
-        if all || !line.is_empty() {
-            n += 1;
-            out.put(format!("{n:>6}\t").as_bytes());
-        } else {
-            out.put(b"       ");
-        }
-        out.line(line);
-    })
-}
-
 pub fn rev(a: &[&str]) -> i32 {
     let o = opts!(a, "");
     map_lines(a[0], &o.args, |line, out| {
@@ -1021,8 +1017,14 @@ pub fn cmp(a: &[&str]) -> i32 {
                 } else {
                     if !o.has(b's') {
                         let m = format!(
-                            "{} {} differ: byte {byte}, line {line}",
-                            o.args[0], o.args[1]
+                            "{} {} differ: {} {byte}, line {line}",
+                            o.args[0],
+                            o.args[1],
+                            if super::system::english() {
+                                "char"
+                            } else {
+                                "byte"
+                            }
                         );
                         out.line(m.as_bytes());
                     }
@@ -1186,114 +1188,6 @@ pub fn tac(a: &[&str]) -> i32 {
     out.finish(a[0], status)
 }
 
-/// Feeds fixed-size blocks of the concatenated inputs to `body`.
-fn blocks(
-    cmd: &str,
-    files: &[&str],
-    size: usize,
-    out: &mut Out,
-    mut body: impl FnMut(usize, &[u8], &mut Out),
-) -> (usize, i32) {
-    let mut block = Vec::with_capacity(size);
-    let mut offset = 0;
-    let status = each_input(cmd, files, |_, input| {
-        while let Some(b) = input.byte() {
-            block.push(b);
-            if block.len() == size {
-                body(offset, &block, out);
-                offset += size;
-                block.clear();
-                if out.failed() {
-                    break;
-                }
-            }
-        }
-    });
-    if !block.is_empty() {
-        body(offset, &block, out);
-        offset += block.len();
-    }
-    (offset, status)
-}
-
-pub fn od(a: &[&str]) -> i32 {
-    let o = opts!(a, "xcbA:");
-    let mut out = Out::new();
-    let address = |n: usize| {
-        if o.get(b'A') == Some("n") {
-            String::new()
-        } else {
-            format!("{n:07o}")
-        }
-    };
-    let (end, status) = blocks(a[0], &o.args, 16, &mut out, |at, block, out| {
-        let mut line = address(at);
-        if o.has(b'x') {
-            for p in block.chunks(2) {
-                line += &format!(
-                    " {:04x}",
-                    u16::from_le_bytes([p[0], *p.get(1).unwrap_or(&0)])
-                );
-            }
-        } else if o.has(b'c') {
-            for &c in block {
-                line += &match c {
-                    b'\n' => String::from("  \\n"),
-                    b'\t' => String::from("  \\t"),
-                    0 => String::from("  \\0"),
-                    32..=126 => format!("   {}", c as char),
-                    _ => format!(" {c:03o}"),
-                };
-            }
-        } else if o.has(b'b') {
-            for c in block {
-                line += &format!(" {c:03o}");
-            }
-        } else {
-            for p in block.chunks(2) {
-                line += &format!(
-                    " {:06o}",
-                    u16::from_le_bytes([p[0], *p.get(1).unwrap_or(&0)])
-                );
-            }
-        }
-        out.line(line.as_bytes());
-    });
-    if o.get(b'A') != Some("n") {
-        out.line(address(end).as_bytes());
-    }
-    out.finish(a[0], status)
-}
-
-pub fn hexdump(a: &[&str]) -> i32 {
-    let o = opts!(a, "Cv");
-    let mut out = Out::new();
-    let (end, status) = blocks(a[0], &o.args, 16, &mut out, |at, block, out| {
-        let mut line = format!("{at:08x} ");
-        for i in 0..16 {
-            if i == 8 {
-                line.push(' ');
-            }
-            match block.get(i) {
-                Some(c) => line += &format!(" {c:02x}"),
-                None => line += "   ",
-            }
-        }
-        line += "  |";
-        line.extend(block.iter().map(|&c| {
-            if (32..127).contains(&c) {
-                c as char
-            } else {
-                '.'
-            }
-        }));
-        line.push('|');
-        out.line(line.as_bytes());
-    });
-    out.line(format!("{end:08x}").as_bytes());
-    out.finish(a[0], status)
-}
-
 pub fn strings(a: &[&str]) -> i32 {
     let o = opts!(a, "n:");
     let min = match number(a[0], o.get(b'n').unwrap_or("4")) {
@@ -1336,6 +1230,36 @@ pub fn base64_group(group: &[u8]) -> [u8; 4] {
             b'='
         }
     })
+}
+
+/// Feeds fixed-size blocks of the concatenated inputs to `body`.
+fn blocks(
+    cmd: &str,
+    files: &[&str],
+    size: usize,
+    out: &mut Out,
+    mut body: impl FnMut(usize, &[u8], &mut Out),
+) -> (usize, i32) {
+    let mut block = Vec::with_capacity(size);
+    let mut offset = 0;
+    let status = each_input(cmd, files, |_, input| {
+        while let Some(b) = input.byte() {
+            block.push(b);
+            if block.len() == size {
+                body(offset, &block, out);
+                offset += size;
+                block.clear();
+                if out.failed() {
+                    break;
+                }
+            }
+        }
+    });
+    if !block.is_empty() {
+        body(offset, &block, out);
+        offset += block.len();
+    }
+    (offset, status)
 }
 
 pub fn base64(a: &[&str]) -> i32 {

@@ -892,7 +892,7 @@ pub fn sed(a: &[&str]) -> i32 {
                     } else {
                         match read_all(value) {
                             Ok(data) => add(&text(data.strip_suffix(b"\n").unwrap_or(&data))),
-                            Err(e) => return fail(a[0], value, e),
+                            Err(e) => return fail(a[0], value, e).max(4),
                         }
                     }
                     break;

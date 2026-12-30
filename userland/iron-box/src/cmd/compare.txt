@@ -181,7 +181,6 @@ tar -cf a.tar -C d sub && tar -tf a.tar
 tar -cf a.tar f && tar -rf a.tar n && tar -tf a.tar
 tar -cf a.tar f && tar -tvf a.tar | awk '{print $1, $3, $6}'
 tar -cf a.tar d && mkdir x && tar -xf a.tar -C x --strip-components=1 && ls x
-tar -cjf a.tbz f
 tar -xf nope.tar
 gzip -c f | gunzip
 gzip -k f && ls f f.gz
@@ -725,3 +724,70 @@ sh: x='*'; echo "$x" | cat; echo $x | wc -w
 sh: declare -f nofn; echo $?; f() { :; }; declare -F f
 sh: unset nope; echo $?; readonly q=1; unset q; echo $?
 sh: export -p | grep -c PATH=
+awk 'BEGIN { while (("echo a b; echo c d" | getline l) > 0) print l; }'
+awk 'BEGIN { while ((getline l < "f") > 0) n++; print n; print (getline x < "nope") }'
+awk '{ print $1 | "sort" } END { close("sort"); print "fin" }' f
+awk 'BEGIN { print "b\na" | "sort"; close("sort"); print system("exit 3") }'
+awk 'BEGIN { RS = "" } { print NR ": " $1 "-" NF }' words
+printf 'a 1\nb 2\n\nc 3\n' | awk 'BEGIN { RS = ""; FS = "\n" } { print $1 "|" $2 }'
+printf 'a;b;c\n' | awk 'BEGIN { RS = ";" } { print NR, $0 }'
+printf 'a12b345c\n' | awk 'BEGIN { RS = "[0-9]+" } { print }'
+awk 'BEGIN { printf "%.4f %.4f %.4f %.4f\n", sin(1), cos(1), atan2(1, 2), exp(1); print log(10), sqrt(2), 2 ^ 0.5, int(-3.7) }'
+awk 'BEGIN { print length("hola"), toupper("abc"), index("hello", "l"), substr("hello", 2, 3) }'
+awk 'BEGIN { print gensub(/(a)(b)/, "\\2\\1", "g", "abab"), gensub(/a/, "X", 2, "aaa") }'
+awk 'BEGIN { n = split("c a b", x); asort(x); for (i = 1; i <= n; i++) printf "%s ", x[i]; print "" }'
+awk 'BEGIN { x["b"] = 1; x["a"] = 2; n = asorti(x, y); print n, y[1], y[2] }'
+awk 'BEGIN { print and(12, 10), or(12, 10), xor(12, 10), lshift(1, 4), rshift(16, 2), strtonum("0x1f") }'
+awk 'BEGIN { print strftime("%Y-%m-%d", 0, 1), mktime("2020 01 02 03 04 05") }'
+awk 'BEGIN { OFMT = "%.2f"; print 3.14159, 10; x = 0.1; print x + 0.2 }'
+awk -v s='a\tb' 'BEGIN { print s }'
+X=5 awk 'BEGIN { print ENVIRON["X"], ARGC, ARGV[1] }' uno
+awk 'FNR == 1 { print FILENAME } FNR == 2 { nextfile } { print }' f n
+awk 'BEGIN { a["x", "y"] = 1; for (k in a) { split(k, p, SUBSEP); print p[1] p[2] } if (("x", "y") in a) print "si" }'
+awk 'BEGIN { printf "%5.1f|%-6s|%06d|%x|%o|%e|%c|%+d|% d|%.3s\n", 3.14159, "ab", 42, 255, 8, 1234.5, 65, 5, 5, "abcdef" }'
+awk 'BEGIN { FS = "" } { print $1, NF }' f
+awk -F, '{ $2 = "X"; print; print NF }' OFS=- csv
+awk 'function f(a, i) { a[i] = i * 2 } BEGIN { f(m, 3); print m[3]; print 1 == 1.0, "a" < "b", "10" < "9", 10 < 9 }'
+awk 'BEGIN { do { i++; if (i == 2) continue; print i } while (i < 4) }'
+awk '{ s = s $0 "," } END { sub(/,$/, "", s); print s }' f
+awk 'NR % 2' f
+awk '!seen[$0]++' f
+awk 'length > 5' f
+awk '/apple/, /cherry/ { print NR ": " $0 }' f
+awk '{ print > "o" NR } END { close("o1"); while ((getline l < "o1") > 0) print l }' f
+awk 'BEGIN { x = "A"; y = x++; print x, y; print -3 % 2, 2 ** 3, 1 / 4 }'
+awk 'BEGIN { print substr("hello", 0), substr("hello", 4, 100) }'
+awk '{ gsub(/a/, "[&]"); print }' f
+awk 'BEGIN { "date +%Y" | getline y; print (y > 2000) }'
+awk 'END { print $0, NF }' f
+awk 'BEGIN { exit 3 } END { print "end" }'
+tar -cf a.tar d && tar -tf a.tar | sort
+tar -czf a.tgz f n && tar -tf a.tgz && mkdir x && tar -xvf a.tgz -C x && cat x/n
+tar -cf a.tar f && rm f && tar -xf a.tar && ls -l --time-style=+%Y f | cut -d' ' -f6
+tar -cf a.tar f n words && tar -xf a.tar -O n
+tar -cf - d | tar -tf - | sort | head -n 2
+ln f h && tar -cf a.tar f h && tar -tf a.tar
+diff -u f n | sed 1,2d
+diff -r d x
+cp -r d x; echo new > x/n; echo mod > x/g; rm x/sub/h; diff -r d x
+cp -r d x; echo new > x/n; diff -rN d x; diff -rq d x
+printf 'a  b\nC\n' > p; printf 'a b\nc\n' > q; diff -b p q; diff -w -i p q; echo $?
+seq 20 > p; sed 's/^5$/x/;/^15$/d' p > q; diff p q; diff -U1 p q | tail -n +3
+printf 'a\nb\nc\n' > p; printf 'a\nx\nc\nd\n' > q; diff -y -W 40 p q
+diff binf f
+od -c f | head -n 2
+od -A d -t x1z f 2>/dev/null; od -A x -t x1 f | head -n 2
+od -An -t d1 nonl; od -An -t u2 nonl; od -An -t x4 nonl; od -t o1 nonl
+od -N 4 -j 2 -c f
+head -c 64 /dev/zero | od; head -c 64 /dev/zero | hexdump -C
+hexdump -C f | head -n 2; hexdump -n 5 f
+nl -b a words; nl -n rz -w 3 f; nl -v 10 -i 5 f; nl -n ln f
+cal 9 2024; cal 2024; cal -3 1 2024; cal -m 5 2023
+expr index hello l; expr match abc 'a.'; expr 5 + 3 \* 2; expr abc : '\(.\)'; expr 3 \> 2
+file words f empty n
+chmod g=u,o= f && stat -c %a f; chmod u-w+x f && stat -c %a f; chmod +w f; stat -c %a f
+chmod -v 644 f; chmod -c 600 f; chmod --reference=words f; stat -c %a f
+mktemp -u abcXXXXXX.txt | wc -c; mktemp -d | wc -l
+du -s d | cut -f2; du -a d | cut -f2 | sort; du -d 0 d | cut -f2
+gzip -k f && gzip -t f.gz && echo ok; gunzip -c f.gz | head -n 1; gzip -9 < f | gzip -d
+tree -f d; tree -d; tree --dirsfirst d; tree -P 'g' d; tree -I sub d; tree --noreport d

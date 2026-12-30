@@ -3,11 +3,13 @@
 
 pub mod archive;
 pub mod awk;
+pub mod dump;
 pub mod fetch;
 pub mod fileops;
 pub mod files;
 pub mod live;
 pub mod ls;
+pub mod math;
 pub mod regex;
 pub mod search;
 pub mod sed;
@@ -110,13 +112,17 @@ impl Input {
         } else {
             sys::openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0)?
         };
-        Ok(Input {
+        Ok(Input::from_fd(fd))
+    }
+    /// Takes over an open descriptor.
+    pub fn from_fd(fd: usize) -> Input {
+        Input {
             fd,
             buf: [0; 4096],
             pos: 0,
             len: 0,
             error: 0,
-        })
+        }
     }
     fn fill(&mut self) -> bool {
         if self.pos < self.len {

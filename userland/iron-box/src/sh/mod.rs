@@ -22,6 +22,11 @@ use parser::{INCOMPLETE, Node, assignment};
 /// Signals received and not yet handled, one bit per signal number.
 static TRAPPED: AtomicUsize = AtomicUsize::new(0);
 
+/// Backslash escapes as in `$'...'`, for the tools that share them.
+pub fn unescape(text: &str, out: &mut Vec<u8>) {
+    builtins::unescape(text, out, true);
+}
+
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
 /// Commands slower than this show their time in the prompt.
 const SLOW_MS: u64 = 2000;

@@ -1,10 +1,14 @@
 //! Checksums, comparison, gzip and tar.
 
-use super::files::{base_name, dir_name, join as path_join, kind, lstat, make_dirs, read_link};
-use super::text::opts;
+use super::files::{
+    base_name, dir_name, glob, join as path_join, kind, lstat, make_dirs, read_link,
+};
+use super::ls::mode_string;
+use super::system::format_date;
+use super::text::{opts, opts_long};
 use super::*;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use iron_rt::sys::{O_EXCL, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -260,75 +264,199 @@ pub fn hunks(a: &[Vec<u8>], b: &[Vec<u8>]) -> Option<Vec<(usize, usize, usize, u
     Some(result)
 }
 
-pub fn diff(a: &[&str]) -> i32 {
-    let o = opts!(a, "uq");
-    let [left, right] = o.args.as_slice() else {
-        warn(a[0], "uso: diff [-u] [-q] archivo1 archivo2");
-        return 2;
-    };
-    let lines = |path: &str| -> Result<Vec<Vec<u8>>, i32> {
-        let data = read_all(path).map_err(|e| {
-            fail(a[0], path, e);
-            2
-        })?;
-        Ok(data
-            .split_inclusive(|&c| c == b'\n')
-            .map(<[u8]>::to_vec)
-            .collect())
-    };
-    let (x, y) = match (lines(left), lines(right)) {
-        (Ok(x), Ok(y)) => (x, y),
-        _ => return 2,
-    };
-    let Some(changes) = hunks(&x, &y) else {
-        warn(a[0], "diferencia demasiado grande");
-        return 2;
-    };
-    let mut out = Out::new();
-    let put = |out: &mut Out, mark: &str, line: &[u8]| {
-        out.put(mark.as_bytes());
-        out.put(line);
-        if !line.ends_with(b"\n") {
-            out.put(b"\n\\ No newline at end of file\n");
+struct Diff<'a> {
+    cmd: &'a str,
+    /// The command with its options, for the header of each pair.
+    title: String,
+    options: Opts<'a>,
+    context: usize,
+    colour: bool,
+    out: Out,
+}
+
+impl Diff<'_> {
+    /// A line as it is compared.
+    fn key(&self, line: &[u8]) -> Vec<u8> {
+        let o = &self.options;
+        let mut key: Vec<u8> = if o.has(b'w') {
+            line.iter()
+                .copied()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect()
+        } else if o.has(b'b') {
+            let words = line.split(|c| c.is_ascii_whitespace());
+            let mut key = Vec::new();
+            for (i, word) in words.enumerate() {
+                if i > 0 && !key.ends_with(b" ") {
+                    key.push(b' ');
+                }
+                key.extend_from_slice(word);
+            }
+            while key.ends_with(b" ") {
+                key.pop();
+            }
+            key
+        } else {
+            line.to_vec()
+        };
+        if o.has(b'i') {
+            key.make_ascii_lowercase();
         }
-    };
-    if o.has(b'q') && !changes.is_empty() {
-        out.line(format!("Files {left} and {right} differ").as_bytes());
-    } else if o.has(b'u') && !changes.is_empty() {
-        out.line(format!("--- {left}\n+++ {right}").as_bytes());
+        key
+    }
+
+    fn put(&mut self, mark: &str, line: &[u8]) {
+        let colour = match mark.as_bytes().first() {
+            Some(b'-' | b'<') if self.colour => "\x1b[31m",
+            Some(b'+' | b'>') if self.colour => "\x1b[32m",
+            _ => "",
+        };
+        self.out.put(colour.as_bytes());
+        self.out.put(mark.as_bytes());
+        let whole = line.strip_suffix(b"\n");
+        self.out.put(whole.unwrap_or(line));
+        if !colour.is_empty() {
+            self.out.put(b"\x1b[0m");
+        }
+        self.out.put(b"\n");
+        if whole.is_none() {
+            self.out.put(b"\\ No newline at end of file\n");
+        }
+    }
+
+    /// Compares two files; `title` goes before their differences.
+    fn files(&mut self, left: &str, right: &str, title: &str) -> i32 {
+        let missing = |path: &str| self.options.has(b'N') && lstat(path).is_err();
+        let (no_left, no_right) = (missing(left), missing(right));
+        let read = |path: &str, none: bool| -> Result<Vec<u8>, i32> {
+            if none {
+                return Ok(Vec::new());
+            }
+            read_all(path).map_err(|e| {
+                fail(self.cmd, path, e);
+                2
+            })
+        };
+        let (x, y) = match (read(left, no_left), read(right, no_right)) {
+            (Ok(x), Ok(y)) => (x, y),
+            _ => return 2,
+        };
+        if x == y {
+            if self.options.has(b's') {
+                self.out
+                    .line(format!("Files {left} and {right} are identical").as_bytes());
+            }
+            return 0;
+        }
+        let binary = |data: &[u8]| data.iter().take(4096).any(|&b| b == 0);
+        if !self.options.has(b'a') && (binary(&x) || binary(&y)) {
+            self.out
+                .line(format!("Binary files {left} and {right} differ").as_bytes());
+            return 1;
+        }
+        let split = |data: &[u8]| -> Vec<Vec<u8>> {
+            data.split_inclusive(|&c| c == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        let (x, y) = (split(&x), split(&y));
+        let keys =
+            |lines: &[Vec<u8>]| -> Vec<Vec<u8>> { lines.iter().map(|l| self.key(l)).collect() };
+        let Some(mut changes) = hunks(&keys(&x), &keys(&y)) else {
+            warn(self.cmd, "diferencia demasiado grande");
+            return 2;
+        };
+        if self.options.has(b'B') {
+            changes.retain(|&(s, e, t, u)| {
+                x[s..e]
+                    .iter()
+                    .chain(&y[t..u])
+                    .any(|l| l.as_slice() != b"\n")
+            });
+        }
+        if self.options.has(b'y') {
+            self.side_by_side(&x, &y, &changes);
+            return i32::from(!changes.is_empty());
+        }
+        if changes.is_empty() {
+            return 0;
+        }
+        if self.options.has(b'q') {
+            self.out
+                .line(format!("Files {left} and {right} differ").as_bytes());
+            return 1;
+        }
+        if !title.is_empty() {
+            self.out.line(title.as_bytes());
+        }
+        if self.options.has(b'u') || self.options.has(b'U') {
+            self.unified(left, right, &x, &y, &changes);
+        } else {
+            self.normal(&x, &y, &changes);
+        }
+        1
+    }
+
+    fn unified(
+        &mut self,
+        left: &str,
+        right: &str,
+        x: &[Vec<u8>],
+        y: &[Vec<u8>],
+        changes: &[(usize, usize, usize, usize)],
+    ) {
+        for (mark, path) in [("---", left), ("+++", right)] {
+            let label = self.options.all(b'l').nth(usize::from(mark == "+++"));
+            let line = match (label, lstat(path)) {
+                (Some(label), _) => format!("{mark} {label}"),
+                (None, Ok(st)) => format!(
+                    "{mark} {path}\t{}.{:09} +0000",
+                    format_date(st.mtime_sec as i64, "%Y-%m-%d %H:%M:%S"),
+                    st.mtime_nsec
+                ),
+                (None, Err(_)) => format!("{mark} {path}\t1970-01-01 00:00:00.000000000 +0000"),
+            };
+            self.out.line(line.as_bytes());
+        }
+        let context = self.context;
         let mut at = 0;
         while at < changes.len() {
             // Hunks closer than twice the context are printed together.
             let mut end = at + 1;
-            while end < changes.len() && changes[end].0 - changes[end - 1].1 <= 6 {
+            while end < changes.len() && changes[end].0 - changes[end - 1].1 <= 2 * context {
                 end += 1;
             }
             let (first, last) = (changes[at], changes[end - 1]);
-            let before = first.0.min(3);
-            let after = (x.len() - last.1).min(3);
-            let range = |start: usize, stop: usize| {
-                let count = stop - start;
-                format!("{},{count}", if count == 0 { start } else { start + 1 })
+            let before = first.0.min(context);
+            let after = (x.len() - last.1).min(context);
+            let range = |start: usize, stop: usize| match stop - start {
+                1 => format!("{}", start + 1),
+                0 => format!("{start},0"),
+                count => format!("{},{count}", start + 1),
             };
             let header = format!(
                 "@@ -{} +{} @@",
                 range(first.0 - before, last.1 + after),
                 range(first.2 - before, last.3 + after)
             );
-            out.line(header.as_bytes());
+            if self.colour {
+                self.out.line(format!("\x1b[36m{header}\x1b[0m").as_bytes());
+            } else {
+                self.out.line(header.as_bytes());
+            }
             let mut i = first.0 - before;
             for &(s, e, t, u) in &changes[at..end] {
-                x[i..s].iter().for_each(|l| put(&mut out, " ", l));
-                x[s..e].iter().for_each(|l| put(&mut out, "-", l));
-                y[t..u].iter().for_each(|l| put(&mut out, "+", l));
+                x[i..s].iter().for_each(|l| self.put(" ", l));
+                x[s..e].iter().for_each(|l| self.put("-", l));
+                y[t..u].iter().for_each(|l| self.put("+", l));
                 i = e;
             }
-            x[i..last.1 + after]
-                .iter()
-                .for_each(|l| put(&mut out, " ", l));
+            x[i..last.1 + after].iter().for_each(|l| self.put(" ", l));
             at = end;
         }
-    } else {
+    }
+
+    fn normal(&mut self, x: &[Vec<u8>], y: &[Vec<u8>], changes: &[(usize, usize, usize, usize)]) {
         let range = |s: usize, e: usize| {
             if e > s + 1 {
                 format!("{},{e}", s + 1)
@@ -338,7 +466,7 @@ pub fn diff(a: &[&str]) -> i32 {
                 format!("{e}")
             }
         };
-        for &(s, e, t, u) in &changes {
+        for &(s, e, t, u) in changes {
             let kind = if s == e {
                 'a'
             } else if t == u {
@@ -346,15 +474,225 @@ pub fn diff(a: &[&str]) -> i32 {
             } else {
                 'c'
             };
-            out.line(format!("{}{kind}{}", range(s, e), range(t, u)).as_bytes());
-            x[s..e].iter().for_each(|l| put(&mut out, "< ", l));
+            self.out
+                .line(format!("{}{kind}{}", range(s, e), range(t, u)).as_bytes());
+            x[s..e].iter().for_each(|l| self.put("< ", l));
             if kind == 'c' {
-                out.line(b"---");
+                self.out.line(b"---");
             }
-            y[t..u].iter().for_each(|l| put(&mut out, "> ", l));
+            y[t..u].iter().for_each(|l| self.put("> ", l));
         }
     }
-    out.finish(a[0], i32::from(!changes.is_empty()))
+
+    /// `-y`: both files in columns, with GNU's 130 columns by default.
+    fn side_by_side(
+        &mut self,
+        x: &[Vec<u8>],
+        y: &[Vec<u8>],
+        changes: &[(usize, usize, usize, usize)],
+    ) {
+        let total: usize = self
+            .options
+            .get(b'W')
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(130)
+            .clamp(8, 4096);
+        let right = (total + 8 + 3) / 16 * 8;
+        let half = right.saturating_sub(3).min(total - right.min(total));
+        let gutter = (half + right).saturating_sub(1) / 2;
+        // Moves with tabs where they fit, as GNU does.
+        let advance = |out: &mut Out, mut from: usize, to: usize| {
+            while from < to {
+                let tab = from + 8 - from % 8;
+                if tab <= to {
+                    out.put(b"\t");
+                    from = tab;
+                } else {
+                    out.put(b" ");
+                    from += 1;
+                }
+            }
+        };
+        let column = |out: &mut Out, line: &[u8]| -> usize {
+            let shown = text(line.strip_suffix(b"\n").unwrap_or(line));
+            let mut width = 0;
+            for c in shown.chars() {
+                let next = if c == '\t' {
+                    width + 8 - width % 8
+                } else {
+                    width + 1
+                };
+                if next > half {
+                    break;
+                }
+                out.put(c.encode_utf8(&mut [0; 4]).as_bytes());
+                width = next;
+            }
+            width
+        };
+        let hide = self.options.has(b'S');
+        let row = |a: Option<&Vec<u8>>, b: Option<&Vec<u8>>, mark: u8, out: &mut Out| {
+            let mut at = a.map_or(0, |line| column(out, line));
+            if mark != b' ' {
+                advance(out, at, gutter);
+                out.put(&[mark]);
+                at = gutter + 1;
+            }
+            if let Some(line) = b
+                && line.as_slice() != b"\n"
+            {
+                advance(out, at, right);
+                column(out, line);
+            }
+            out.put(b"\n");
+        };
+        let (mut i, mut j) = (0, 0);
+        let whole = [(x.len(), x.len(), y.len(), y.len())];
+        for &(s, e, t, u) in changes.iter().chain(&whole) {
+            while i < s && j < t {
+                if !hide {
+                    row(Some(&x[i]), Some(&y[j]), b' ', &mut self.out);
+                }
+                (i, j) = (i + 1, j + 1);
+            }
+            while i < e || j < u {
+                let (a, b) = ((i < e).then(|| &x[i]), (j < u).then(|| &y[j]));
+                let mark = match (a, b) {
+                    (Some(_), Some(_)) => b'|',
+                    (Some(_), None) => b'<',
+                    _ => b'>',
+                };
+                row(a, b, mark, &mut self.out);
+                i += usize::from(a.is_some());
+                j += usize::from(b.is_some());
+            }
+        }
+    }
+
+    fn folders(&mut self, left: &str, right: &str) -> i32 {
+        let (x, y) = match (super::files::list(left), super::files::list(right)) {
+            (Ok(x), Ok(y)) => (x, y),
+            (Err(e), _) => return fail(self.cmd, left, e).max(2),
+            (_, Err(e)) => return fail(self.cmd, right, e).max(2),
+        };
+        let mut names: Vec<&String> = x.iter().chain(&y).collect();
+        names.sort();
+        names.dedup();
+        names.retain(|n| {
+            !self
+                .options
+                .all(b'x')
+                .any(|p| glob(p.as_bytes(), n.as_bytes()))
+        });
+        let mut status = 0;
+        for name in names {
+            let (a, b) = (path_join(left, name), path_join(right, name));
+            let folder = |path: &str| super::files::is_dir(path);
+            let absent = if !y.contains(name) {
+                Some(left)
+            } else if !x.contains(name) {
+                Some(right)
+            } else {
+                None
+            };
+            if let Some(only) = absent
+                && !self.options.has(b'N')
+            {
+                self.out.line(format!("Only in {only}: {name}").as_bytes());
+                status = status.max(1);
+            } else if folder(&a) && folder(&b) {
+                if self.options.has(b'r') {
+                    status = status.max(self.folders(&a, &b));
+                } else {
+                    let line = format!("Common subdirectories: {a} and {b}");
+                    self.out.line(line.as_bytes());
+                }
+            } else if folder(&a) != folder(&b) {
+                let what = |p: &str| {
+                    if folder(p) {
+                        "directory"
+                    } else {
+                        "regular file"
+                    }
+                };
+                let line = format!(
+                    "File {a} is a {} while file {b} is a {}",
+                    what(&a),
+                    what(&b)
+                );
+                self.out.line(line.as_bytes());
+                status = status.max(1);
+            } else {
+                let title = self.title.clone();
+                status = status.max(self.files(&a, &b, &format!("{title} {a} {b}")));
+            }
+        }
+        status
+    }
+}
+
+pub fn diff(a: &[&str]) -> i32 {
+    let long = [
+        ("unified", 'U'),
+        ("brief", 'q'),
+        ("recursive", 'r'),
+        ("new-file", 'N'),
+        ("ignore-case", 'i'),
+        ("ignore-all-space", 'w'),
+        ("ignore-space-change", 'b'),
+        ("ignore-blank-lines", 'B'),
+        ("side-by-side", 'y'),
+        ("suppress-common-lines", 'S'),
+        ("width", 'W'),
+        ("text", 'a'),
+        ("exclude", 'x'),
+        ("report-identical-files", 's'),
+        ("label", 'l'),
+        ("color", 'c'),
+    ];
+    // `--unified` and `--color` may come without a value.
+    let argv: Vec<&str> = a
+        .iter()
+        .map(|&word| match word {
+            "--unified" => "-u",
+            "--color" => "--color=auto",
+            word => word,
+        })
+        .collect();
+    let options = opts_long!(&argv, "uqrNiwbByaSsU:W:x:l:c:", &long);
+    let &[left, right] = options.args.as_slice() else {
+        warn(a[0], "uso: diff [-uqrNiwbBy] archivo1 archivo2");
+        return 2;
+    };
+    let context = match options.get(b'U').map(|n| number(a[0], n)) {
+        Some(Ok(n)) => n as usize,
+        Some(Err(code)) => return code,
+        None => 3,
+    };
+    let colour = match options.get(b'c') {
+        Some("always") => true,
+        Some("auto") => sys::is_tty(1),
+        _ => false,
+    };
+    let flags = a[1..].iter().filter(|w| w.len() > 1 && w.starts_with('-'));
+    let title = core::iter::once(&"diff").chain(flags).copied();
+    let mut diff = Diff {
+        cmd: a[0],
+        title: title.collect::<Vec<_>>().join(" "),
+        options,
+        context,
+        colour,
+        out: Out::new(),
+    };
+    let folder = |path: &str| path != "-" && super::files::is_dir(path);
+    let status = match (folder(left), folder(right)) {
+        (true, true) => diff.folders(left, right),
+        // A folder and a file: the file of that name inside.
+        (true, false) => diff.files(&path_join(left, base_name(right)), right, ""),
+        (false, true) => diff.files(left, &path_join(right, base_name(left)), ""),
+        _ => diff.files(left, right, ""),
+    };
+    diff.out.finish(a[0], status)
 }
 
 /// Inner join of two inputs sorted on the join field.
@@ -821,7 +1159,17 @@ fn gzip_stream(input: &mut Input, fd: usize, decompress: bool) -> Result<(), &'s
 }
 
 pub fn gzip(a: &[&str]) -> i32 {
-    let o = opts!(a, "dckf");
+    let long = [
+        ("decompress", 'd'),
+        ("stdout", 'c'),
+        ("keep", 'k'),
+        ("force", 'f'),
+        ("test", 't'),
+        ("fast", '1'),
+        ("best", '9'),
+    ];
+    // One level of compression: the digits are accepted and change nothing.
+    let o = opts_long!(a, "dckftvqnN123456789", &long);
     let name = base_name(a[0]);
     let zcat = matches!(name, "zcat" | "vercomprimido");
     let decompress = zcat || o.has(b'd') || matches!(name, "gunzip" | "descomprimir");
@@ -840,6 +1188,13 @@ pub fn gzip(a: &[&str]) -> i32 {
                 continue;
             }
         };
+        if o.has(b't') {
+            if let Err(m) = gunzip_to(&mut input, &mut |_| Ok(())) {
+                warn(a[0], &format!("{path}: {m}"));
+                status = 1;
+            }
+            continue;
+        }
         if to_stdout || path == "-" {
             if let Err(m) = gzip_stream(&mut input, 1, decompress) {
                 warn(a[0], &format!("{path}: {m}"));
@@ -849,6 +1204,8 @@ pub fn gzip(a: &[&str]) -> i32 {
         }
         let target = if !decompress {
             format!("{path}.gz")
+        } else if let Some(stem) = path.strip_suffix(".tgz") {
+            format!("{stem}.tar")
         } else if let Some(stem) = path.strip_suffix(".gz") {
             String::from(stem)
         } else {
@@ -869,6 +1226,10 @@ pub fn gzip(a: &[&str]) -> i32 {
         };
         let result = gzip_stream(&mut input, fd, decompress);
         let _ = sys::close(fd);
+        if let Ok(st) = lstat(path) {
+            let _ = sys::fchmodat(AT_FDCWD, &target, st.mode & 0o7777);
+            let _ = sys::set_mtime(&target, st.mtime_sec as i64, st.mtime_nsec as i64);
+        }
         match result {
             // The original goes only once the new file is complete.
             Ok(()) if !o.has(b'k') => {
@@ -924,6 +1285,39 @@ pub fn tar_header(
     Some(h)
 }
 
+/// Adds the owner's numbers and names to a header.
+fn owners(h: &mut [u8; 512], uid: u32, gid: u32) {
+    h[108..115].copy_from_slice(format!("{:07o}", uid & 0o777_7777).as_bytes());
+    h[116..123].copy_from_slice(format!("{:07o}", gid & 0o777_7777).as_bytes());
+    for (at, file, id) in [(265, "/etc/passwd", uid), (297, "/etc/group", gid)] {
+        let name = super::system::name_of(file, id);
+        let name = &name.as_bytes()[..name.len().min(31)];
+        h[at..at + name.len()].copy_from_slice(name);
+    }
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+/// Where the end blocks of an archive start, to add members there.
+fn archive_end(fd: usize) -> Result<usize, &'static str> {
+    let mut at = 0usize;
+    loop {
+        sys::lseek(fd, at as isize, 0).map_err(sys::strerror)?;
+        let mut h = [0u8; 512];
+        let n = sys::read(fd, &mut h).map_err(sys::strerror)?;
+        if n < 512 || h.iter().all(|&b| b == 0) {
+            return Ok(at);
+        }
+        if h.starts_with(&[0x1f, 0x8b]) {
+            return Err("no se puede añadir a un archivo comprimido");
+        }
+        let digits = text(h[124..136].split(|&b| b == 0).next().unwrap_or(&[]));
+        let size = usize::from_str_radix(digits.trim(), 8).map_err(|_| "cabecera no válida")?;
+        at += 512 + size.next_multiple_of(512);
+    }
+}
+
 /// A member name that stays inside the destination: relative and without `..`.
 pub fn safe_name(name: &str) -> Option<String> {
     if name.starts_with('/') {
@@ -939,7 +1333,15 @@ pub fn safe_name(name: &str) -> Option<String> {
 #[derive(Default)]
 struct Untar {
     extract: bool,
+    /// `-O`: contents go to standard output.
+    print: bool,
     verbose: bool,
+    strip: usize,
+    keep_old: bool,
+    exclude: Vec<String>,
+    /// Dates to set: of the open file, and of folders once they are full.
+    date: Option<(String, i64)>,
+    folders: Vec<(String, i64)>,
     root: String,
     only: Vec<String>,
     header: Vec<u8>,
@@ -981,7 +1383,16 @@ impl Untar {
                 let _ = sys::unlinkat(AT_FDCWD, &path, false);
                 sys::symlinkat(link, AT_FDCWD, &path).map_err(sys::strerror)
             }
+            b'1' => {
+                let from = safe_name(link).ok_or("enlace fuera del destino, rechazado")?;
+                let from = self.target(&from)?;
+                let _ = sys::unlinkat(AT_FDCWD, &path, false);
+                sys::linkat(AT_FDCWD, &from, AT_FDCWD, &path).map_err(sys::strerror)
+            }
             b'0' | 0 | b'7' => {
+                if self.keep_old && lstat(&path).is_ok() {
+                    return Err("ya existe");
+                }
                 // Replace, never write through what is already there.
                 let _ = sys::unlinkat(AT_FDCWD, &path, false);
                 let flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
@@ -1016,7 +1427,12 @@ impl Untar {
         if u64::from(sum) != octal(148..156)? {
             return Err("suma de cabecera incorrecta");
         }
-        let size = octal(124..136)?;
+        // Sizes above 8 GiB are binary, marked by the first bit.
+        let size = if h[124] & 0x80 != 0 {
+            h[125..136].iter().fold(0u64, |n, &b| n << 8 | u64::from(b))
+        } else {
+            octal(124..136)?
+        };
         let kind = h[156];
         self.remaining = size;
         self.padding = (512 - size % 512) % 512;
@@ -1045,24 +1461,78 @@ impl Untar {
             }
         });
         let link = self.long_link.take().unwrap_or_else(|| cstr(157..257));
+        let mode = octal(100..108)? as u32;
+        let mtime = octal(136..148)? as i64;
         let wanted = self.only.is_empty()
             || self.only.iter().any(|o| {
                 name.strip_prefix(o.trim_end_matches('/'))
                     .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+                    || glob(o.as_bytes(), name.as_bytes())
             });
-        if !wanted {
+        if !wanted || excluded(&self.exclude, &name) {
             return Ok(());
         }
         if !self.extract || self.verbose {
-            let line = format!("{name}\n");
-            sys::write_all(1, line.as_bytes()).map_err(sys::strerror)?;
+            let line = if !self.extract && self.verbose {
+                let (letter, arrow) = match kind {
+                    b'5' => ('d', String::new()),
+                    b'2' => ('l', format!(" -> {link}")),
+                    b'1' => ('h', format!(" link to {link}")),
+                    _ => ('-', String::new()),
+                };
+                let owner = |range: core::ops::Range<usize>, number: core::ops::Range<usize>| {
+                    let name = cstr(range);
+                    if name.is_empty() {
+                        octal(number).unwrap_or(0).to_string()
+                    } else {
+                        name
+                    }
+                };
+                let who = format!(
+                    "{}/{}",
+                    owner(265..297, 108..116),
+                    owner(297..329, 116..124)
+                );
+                let width = 19usize.saturating_sub(who.len() + 1).max(1);
+                format!(
+                    "{letter}{} {who} {size:>width$} {} {name}{arrow}\n",
+                    &mode_string(S_IFREG | mode)[1..],
+                    format_date(mtime, "%Y-%m-%d %H:%M"),
+                )
+            } else {
+                format!("{name}\n")
+            };
+            // With `-O` standard output is for the contents.
+            let fd = if self.print { 2 } else { 1 };
+            sys::write_all(fd, line.as_bytes()).map_err(sys::strerror)?;
         }
         if !self.extract {
             return Ok(());
         }
+        if self.print {
+            self.fd = matches!(kind, b'0' | 0 | b'7').then_some(1);
+            return Ok(());
+        }
+        let name = match self.strip {
+            0 => name,
+            n => {
+                let mut parts = name.trim_start_matches("./").splitn(n + 1, '/');
+                match parts.nth(n) {
+                    Some(rest) if !rest.is_empty() => String::from(rest),
+                    _ => return Ok(()),
+                }
+            }
+        };
+        if let Some(path) = safe_name(&name).and_then(|n| self.target(&n).ok()) {
+            match kind {
+                b'0' | 0 | b'7' => self.date = Some((path, mtime)),
+                b'5' => self.folders.push((path, mtime)),
+                _ => {}
+            }
+        }
         let result = match safe_name(&name) {
             Some(safe) if safe.is_empty() => Ok(()),
-            Some(safe) => self.create(&safe, octal(100..108)? as u32 & 0o777, kind, &link),
+            Some(safe) => self.create(&safe, mode & 0o777, kind, &link),
             None => Err("ruta absoluta o con '..', rechazada"),
         };
         if let Err(m) = result {
@@ -1072,8 +1542,13 @@ impl Untar {
         Ok(())
     }
     fn close(&mut self) {
-        if let Some(fd) = self.fd.take() {
+        if let Some(fd) = self.fd.take()
+            && fd > 2
+        {
             let _ = sys::close(fd);
+            if let Some((path, mtime)) = self.date.take() {
+                let _ = sys::set_mtime(&path, mtime, 0);
+            }
         }
     }
     fn feed(&mut self, mut data: &[u8]) -> Result<(), &'static str> {
@@ -1115,7 +1590,22 @@ impl Untar {
     }
 }
 
+/// `--exclude`: a pattern for the whole name or for its end.
+fn excluded(patterns: &[String], name: &str) -> bool {
+    let name = name.trim_end_matches('/');
+    patterns.iter().any(|p| {
+        let p = p.trim_end_matches('/').as_bytes();
+        glob(p, name.as_bytes())
+            || name
+                .match_indices('/')
+                .any(|(i, _)| glob(p, name[i + 1..].as_bytes()) || glob(p, name[..i].as_bytes()))
+    })
+}
+
 struct Pack<'a> {
+    exclude: Vec<String>,
+    /// Where `-v` writes the names.
+    report: usize,
     verbose: bool,
     root: &'a str,
     skip: Option<u64>,
@@ -1124,6 +1614,9 @@ struct Pack<'a> {
 
 impl Pack<'_> {
     fn add(&mut self, name: &str, sink: &mut Sink<'_>) -> Result<(), &'static str> {
+        if excluded(&self.exclude, name) {
+            return Ok(());
+        }
         let path = if name.starts_with('/') || self.root.is_empty() {
             String::from(name)
         } else {
@@ -1154,11 +1647,22 @@ impl Pack<'_> {
         };
         let slash = if kind_byte == b'5' { "/" } else { "" };
         let stored = format!("{}{slash}", stored.trim_end_matches('/'));
-        let Some(header) = tar_header(&stored, st.mode, size, st.mtime_sec, kind_byte, &link)
+        // Names that do not fit go before, as GNU does.
+        let mut short = stored.as_str();
+        if stored.len() > 100 && tar_header(&stored, 0, 0, 0, b'0', "").is_none() {
+            let long = tar_header("././@LongLink", 0o644, stored.len() as u64 + 1, 0, b'L', "");
+            sink(&long.ok_or("nombre demasiado largo")?)?;
+            let mut block = Vec::from(stored.as_bytes());
+            block.resize((block.len() + 1).next_multiple_of(512), 0);
+            sink(&block)?;
+            short = "largo";
+        }
+        let Some(mut header) = tar_header(short, st.mode, size, st.mtime_sec, kind_byte, &link)
         else {
             report(&mut self.status, "nombre o tamaño demasiado grande");
             return Ok(());
         };
+        owners(&mut header, st.uid, st.gid);
         let fd = if kind_byte == b'0' {
             match sys::openat(AT_FDCWD, &path, O_RDONLY | O_CLOEXEC, 0) {
                 Ok(fd) => Some(fd),
@@ -1171,7 +1675,7 @@ impl Pack<'_> {
             None
         };
         if self.verbose {
-            warn("tar", &stored);
+            let _ = sys::write_all(self.report, format!("{stored}\n").as_bytes());
         }
         sink(&header)?;
         if let Some(fd) = fd {
@@ -1216,19 +1720,68 @@ pub fn tar(a: &[&str]) -> i32 {
         bundled = format!("-{first}");
         argv[1] = &bundled;
     }
-    let o = opts!(&argv, "ctxvzf:C:");
-    let (create_mode, list, extract) = (o.has(b'c'), o.has(b't'), o.has(b'x'));
+    let long = [
+        ("create", 'c'),
+        ("list", 't'),
+        ("extract", 'x'),
+        ("get", 'x'),
+        ("append", 'r'),
+        ("verbose", 'v'),
+        ("gzip", 'z'),
+        ("file", 'f'),
+        ("directory", 'C'),
+        ("to-stdout", 'O'),
+        ("exclude", 'E'),
+        ("strip-components", 'S'),
+        ("files-from", 'T'),
+        ("exclude-from", 'X'),
+        ("auto-compress", 'a'),
+        ("keep-old-files", 'k'),
+        ("preserve-permissions", 'p'),
+        ("no-same-owner", 'o'),
+        ("same-owner", 'o'),
+        ("numeric-owner", 'n'),
+        ("owner", 'u'),
+        ("group", 'g'),
+        ("sort", 'q'),
+        ("mtime", 'M'),
+        ("totals", 'l'),
+        ("wildcards", 'W'),
+        ("no-recursion", 'R'),
+    ];
+    // Extraction finds out by itself whether the archive is compressed.
+    let o = opts_long!(&argv, "ctxrvzf:C:OE:S:T:X:akponu:g:q:M:lWR", &long);
+    let append = o.has(b'r');
+    let (create_mode, list, extract) = (o.has(b'c') || append, o.has(b't'), o.has(b'x'));
+    let mut exclude: Vec<String> = o.all(b'E').map(String::from).collect();
+    let mut names: Vec<String> = o.args.iter().copied().map(String::from).collect();
+    for (flag, into) in [(b'X', &mut exclude), (b'T', &mut names)] {
+        for path in o.all(flag) {
+            match read_all(path) {
+                Ok(data) => {
+                    let data = text(&data);
+                    into.extend(data.lines().filter(|l| !l.is_empty()).map(String::from));
+                }
+                Err(e) => return fail(a[0], path, e).max(2),
+            }
+        }
+    }
+    let strip = match o.get(b'S').map(|n| number(a[0], n)) {
+        Some(Ok(n)) => n as usize,
+        Some(Err(code)) => return code,
+        None => 0,
+    };
     if usize::from(create_mode) + usize::from(list) + usize::from(extract) != 1 {
         warn(
             a[0],
-            "uso: tar -c|-t|-x [-vz] [-f archivo] [-C carpeta] [ruta...]",
+            "uso: tar -c|-r|-t|-x [-vz] [-f archivo] [-C carpeta] [ruta...]",
         );
         return 2;
     }
     let file = o.get(b'f').unwrap_or("-");
     let root = o.get(b'C').unwrap_or("");
     let result = if create_mode {
-        if o.args.is_empty() {
+        if names.is_empty() {
             warn(a[0], "no hay nada que empaquetar");
             return 2;
         }
@@ -1238,12 +1791,31 @@ pub fn tar(a: &[&str]) -> i32 {
         }
         let fd = match file {
             "-" => 1,
-            path => match super::create(path, 0o644) {
-                Ok(fd) => fd,
-                Err(e) => return fail(a[0], path, e),
-            },
+            path => {
+                let opened = if append {
+                    sys::openat(AT_FDCWD, path, sys::O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+                } else {
+                    super::create(path, 0o644)
+                };
+                match opened {
+                    Ok(fd) => fd,
+                    Err(e) => return fail(a[0], path, e).max(2),
+                }
+            }
         };
+        if append {
+            let end = archive_end(fd)
+                .and_then(|at| sys::lseek(fd, at as isize, 0).map_err(sys::strerror));
+            if let Err(m) = end {
+                warn(a[0], &format!("{file}: {m}"));
+                return 2;
+            }
+        }
+        let compress =
+            o.has(b'z') || (o.has(b'a') && (file.ends_with(".gz") || file.ends_with(".tgz")));
         let mut pack = Pack {
+            exclude,
+            report: if fd == 1 { 2 } else { 1 },
             verbose: o.has(b'v'),
             root,
             skip: sys::fstat(fd).ok().map(|s| s.ino),
@@ -1251,13 +1823,13 @@ pub fn tar(a: &[&str]) -> i32 {
         };
         let mut sink = to_fd(fd);
         let all = |pack: &mut Pack, sink: &mut Sink<'_>| {
-            for name in &o.args {
+            for name in &names {
                 pack.add(name, sink)?;
             }
             // Two empty blocks end the archive.
             sink(&[0u8; 1024])
         };
-        let result = if o.has(b'z') {
+        let result = if compress {
             let mut gzip = Gzip::new(&mut sink);
             all(&mut pack, &mut |data| gzip.write(data)).and_then(|()| gzip.finish())
         } else {
@@ -1270,16 +1842,20 @@ pub fn tar(a: &[&str]) -> i32 {
     } else {
         let mut input = match Input::open(file) {
             Ok(i) => i,
-            Err(e) => return fail(a[0], file, e),
+            Err(e) => return fail(a[0], file, e).max(2),
         };
         let mut untar = Untar {
             extract,
             verbose: o.has(b'v'),
             root: String::from(if root.is_empty() { "." } else { root }),
-            only: o.args.iter().map(|&s| String::from(s)).collect(),
+            only: names,
+            print: o.has(b'O'),
+            strip,
+            keep_old: o.has(b'k'),
+            exclude,
             ..Untar::default()
         };
-        let result = if o.has(b'z') {
+        let result = if input.peek().starts_with(&[0x1f, 0x8b]) {
             gunzip_to(&mut input, &mut |data| untar.feed(data))
         } else {
             let mut result = Ok(());
@@ -1291,6 +1867,10 @@ pub fn tar(a: &[&str]) -> i32 {
             result
         };
         untar.close();
+        // Filling a folder changed its date.
+        for (path, mtime) in untar.folders.iter().rev() {
+            let _ = sys::set_mtime(path, *mtime, 0);
+        }
         result.and_then(|()| {
             if input.error != 0 {
                 Err(sys::strerror(input.error))

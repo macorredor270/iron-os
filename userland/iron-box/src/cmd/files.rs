@@ -1,11 +1,11 @@
 //! File tools. Recursive walks never follow symbolic links.
 
-use super::text::opts;
+use super::text::{opts, opts_long};
 use super::*;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use iron_rt::sys::{O_EXCL, O_RDWR, S_IFCHR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
+use iron_rt::sys::{O_EXCL, O_RDWR, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
 
 pub fn kind(st: &Stat) -> u32 {
     st.mode & S_IFMT
@@ -204,9 +204,10 @@ pub fn copy_tree(cmd: &str, from: &str, to: &str, recursive: bool, follow: bool)
     result.map_or_else(|e| fail(cmd, to, e), |()| 0)
 }
 
-/// Octal or symbolic (`u+x,go-w`) permissions applied to `old`.
+/// Octal or symbolic (`u+x,go-w`, `g=u`) permissions applied to `old`.
 pub fn parse_mode(spec: &str, old: u32, is_dir: bool) -> Option<u32> {
-    if let Ok(mode) = u32::from_str_radix(spec, 8) {
+    if spec.starts_with(|c: char| c.is_ascii_digit()) {
+        let mode = u32::from_str_radix(spec, 8).ok()?;
         return (mode <= 0o7777).then_some(mode);
     }
     let mut mode = old & 0o7777;
@@ -222,26 +223,46 @@ pub fn parse_mode(spec: &str, old: u32, is_dir: bool) -> Option<u32> {
                 _ => return None,
             };
         }
-        if who == 0 {
+        // Without letters the mask of the process decides.
+        let allowed = if who == 0 {
             who = 0o7777;
-        }
-        let mut bits = 0;
-        for c in clause[at + 1..].chars() {
-            bits |= match c {
-                'r' => 0o444,
-                'w' => 0o222,
-                'x' => 0o111,
-                'X' if is_dir || mode & 0o111 != 0 => 0o111,
-                'X' => 0,
-                's' => 0o6000,
-                't' => 0o1000,
-                _ => return None,
-            };
-        }
-        match clause.as_bytes()[at] {
-            b'+' => mode |= bits & who,
-            b'-' => mode &= !(bits & who),
-            _ => mode = mode & !who | bits & who,
+            let mask = sys::umask(0o22);
+            sys::umask(mask);
+            0o7777 & !mask
+        } else {
+            0o7777
+        };
+        let mut rest = &clause[at..];
+        while let Some(op) = rest.chars().next() {
+            let end = rest[1..]
+                .find(['+', '-', '='])
+                .map_or(rest.len(), |e| e + 1);
+            let mut bits = 0;
+            for c in rest[1..end].chars() {
+                let copy = |shift: u32| (mode >> shift & 7) * 0o111;
+                bits |= match c {
+                    'r' => 0o444,
+                    'w' => 0o222,
+                    'x' => 0o111,
+                    'X' if is_dir || mode & 0o111 != 0 => 0o111,
+                    'X' => 0,
+                    's' => 0o6000,
+                    't' => 0o1000,
+                    'u' => copy(6),
+                    'g' => copy(3),
+                    'o' => copy(0),
+                    _ => return None,
+                };
+            }
+            let bits = bits & who & allowed;
+            match op {
+                '+' => mode |= bits,
+                '-' => mode &= !bits,
+                // A directory keeps its special bits unless they are named.
+                _ if is_dir => mode = mode & (!who | 0o7000) | bits,
+                _ => mode = mode & !who | bits,
+            }
+            rest = &rest[end..];
         }
     }
     Some(mode)
@@ -274,35 +295,91 @@ fn walk(
 
 pub fn chmod(a: &[&str]) -> i32 {
     // Not `Opts`: a mode such as `-w` looks like an option.
-    let recursive = a.get(1) == Some(&"-R");
-    let rest = &a[1 + usize::from(recursive)..];
-    let [spec, files @ ..] = rest else {
-        warn(a[0], "uso: chmod [-R] modo archivo...");
-        return 2;
+    let (mut recursive, mut verbose, mut changes, mut quiet) = (false, false, false, false);
+    let (mut spec, mut files, mut reference) = (None, Vec::new(), None);
+    for &word in &a[1..] {
+        match word {
+            "--recursive" => recursive = true,
+            "--verbose" => verbose = true,
+            "--changes" => changes = true,
+            "--silent" | "--quiet" => quiet = true,
+            "--" => {}
+            _ if word.starts_with("--reference=") => reference = Some(&word[12..]),
+            _ if word.len() > 1
+                && word.starts_with('-')
+                && word[1..].bytes().all(|b| b"Rvcf".contains(&b)) =>
+            {
+                recursive |= word.contains('R');
+                verbose |= word.contains('v');
+                changes |= word.contains('c');
+                quiet |= word.contains('f');
+            }
+            _ if spec.is_none() && reference.is_none() => spec = Some(word),
+            _ => files.push(word),
+        }
+    }
+    let copied;
+    if let Some(path) = reference {
+        match stat(path) {
+            Ok(st) => {
+                copied = format!("{:o}", st.mode & 0o7777);
+                spec = Some(&copied);
+            }
+            Err(e) => return fail(a[0], path, e),
+        }
+    }
+    let Some(spec) = spec else {
+        warn(a[0], "uso: chmod [-Rvcf] modo archivo...");
+        return 1;
     };
     if files.is_empty() || parse_mode(spec, 0, false).is_none() {
         warn(a[0], &format!("modo no válido o faltan archivos: {spec}"));
-        return 2;
+        return 1;
     }
+    let mut out = Out::new();
     let mut status = 0;
-    for &file in files {
+    for file in files {
         // A link named on the command line is followed; links found inside are not.
-        let top = match resolve(file) {
-            Ok(t) => t,
-            Err(e) => {
-                status = fail(a[0], file, e);
-                continue;
+        if let Err(e) = resolve(file) {
+            if !quiet {
+                fail(a[0], file, e);
             }
-        };
-        status |= walk(a[0], &top, recursive, &mut |path, st| {
-            if kind(st) == S_IFLNK {
-                return Ok(());
-            }
+            status = 1;
+            continue;
+        }
+        status |= walk(a[0], file, recursive, &mut |path, st| {
+            let followed;
+            let st = if kind(st) == S_IFLNK {
+                if path != file {
+                    return Ok(());
+                }
+                followed = stat(path)?;
+                &followed
+            } else {
+                st
+            };
+            let old = st.mode & 0o7777;
             let mode = parse_mode(spec, st.mode, kind(st) == S_IFDIR).ok_or(sys::EINVAL)?;
-            sys::fchmodat(AT_FDCWD, path, mode)
+            sys::fchmodat(AT_FDCWD, path, mode)?;
+            let letters = |mode: u32| super::ls::mode_string(S_IFREG | mode)[1..].to_string();
+            if mode != old && (verbose || changes) {
+                out.line(
+                    format!(
+                        "mode of '{path}' changed from {old:04o} ({}) to {mode:04o} ({})",
+                        letters(old),
+                        letters(mode)
+                    )
+                    .as_bytes(),
+                );
+            } else if verbose {
+                out.line(
+                    format!("mode of '{path}' retained as {old:04o} ({})", letters(old)).as_bytes(),
+                );
+            }
+            Ok(())
         });
     }
-    status
+    out.finish(a[0], status)
 }
 
 /// `name` or number looked up in `/etc/passwd` or `/etc/group`.
@@ -443,6 +520,14 @@ struct Du<'a> {
 
 // shortcut: apparent sizes (`Stat` has no block count); hard links count twice.
 impl Du<'_> {
+    fn size(&self, total: u64) -> String {
+        match self.unit {
+            b'h' => human(total),
+            b'b' => total.to_string(),
+            b'm' => total.div_ceil(1 << 20).to_string(),
+            _ => total.div_ceil(1024).to_string(),
+        }
+    }
     fn measure(&mut self, path: &str, depth: usize) -> u64 {
         let st = match lstat(path) {
             Ok(st) => st,
@@ -464,11 +549,7 @@ impl Du<'_> {
             }
         }
         if depth == 0 || (depth <= self.limit && (dir || self.all)) {
-            let size = match self.unit {
-                b'h' => human(total),
-                b'b' => total.to_string(),
-                _ => total.div_ceil(1024).to_string(),
-            };
+            let size = self.size(total);
             self.out.line(format!("{size}\t{path}").as_bytes());
         }
         total
@@ -476,7 +557,15 @@ impl Du<'_> {
 }
 
 pub fn du(a: &[&str]) -> i32 {
-    let o = opts!(a, "shabkd:");
+    let long = [
+        ("summarize", 's'),
+        ("human-readable", 'h'),
+        ("all", 'a'),
+        ("total", 'c'),
+        ("max-depth", 'd'),
+        ("bytes", 'b'),
+    ];
+    let o = opts_long!(a, "shabkmcd:x", &long);
     let limit = match o.get(b'd').map(|d| number(a[0], d)) {
         Some(Ok(n)) => n as usize,
         Some(Err(c)) => return c,
@@ -490,6 +579,8 @@ pub fn du(a: &[&str]) -> i32 {
             b'h'
         } else if o.has(b'b') {
             b'b'
+        } else if o.has(b'm') {
+            b'm'
         } else {
             b'k'
         },
@@ -502,8 +593,13 @@ pub fn du(a: &[&str]) -> i32 {
     } else {
         o.args.clone()
     };
+    let mut total = 0;
     for root in roots {
-        du.measure(root, 0);
+        total += du.measure(root, 0);
+    }
+    if o.has(b'c') {
+        let size = du.size(total);
+        du.out.line(format!("{size}\ttotal").as_bytes());
     }
     du.out.finish(a[0], du.status)
 }
@@ -543,13 +639,36 @@ pub fn readlink(a: &[&str]) -> i32 {
 }
 
 pub fn mktemp(a: &[&str]) -> i32 {
-    let o = opts!(a, "d");
-    let template = o.args.first().copied().unwrap_or("/tmp/tmp.XXXXXX");
-    let prefix = template.trim_end_matches('X');
-    let holes = template.len() - prefix.len();
-    if holes < 3 {
-        warn(a[0], "la plantilla necesita al menos XXX al final");
-        return 2;
+    let long = [
+        ("directory", 'd'),
+        ("dry-run", 'u'),
+        ("tmpdir", 'P'),
+        ("suffix", 's'),
+        ("quiet", 'q'),
+    ];
+    let o = opts_long!(a, "duqtPp:s:", &long);
+    let env = super::system::environment();
+    let base = super::system::lookup_env(&env, "TMPDIR")
+        .filter(|v| !v.is_empty())
+        .unwrap_or("/tmp");
+    let folder = o.get(b'p').or(o.get(b'P').filter(|p| !p.is_empty()));
+    let template = match o.args.first() {
+        Some(name) => match folder {
+            Some(folder) => join(folder, name),
+            None if o.has(b't') || o.has(b'P') => join(base, name),
+            None => String::from(*name),
+        },
+        None => join(folder.unwrap_or(base), "tmp.XXXXXXXXXX"),
+    };
+    let template = template + o.get(b's').unwrap_or("");
+    let template = template.as_str();
+    // The last run of X is what changes; the rest is a suffix.
+    let last = template.rfind('X').map_or(0, |i| i + 1);
+    let prefix = template[..last].trim_end_matches('X');
+    let (holes, suffix) = (last - prefix.len(), &template[last..]);
+    if holes < 3 || suffix.contains('/') {
+        warn(a[0], "la plantilla necesita al menos XXX");
+        return 1;
     }
     let now = sys::clock_gettime(1).map_or(0, |t| t.sec as u64 ^ (t.nsec as u64) << 20);
     let mut seed = now ^ (sys::getpid() as u64) << 40;
@@ -562,7 +681,13 @@ pub fn mktemp(a: &[&str]) -> i32 {
                 .wrapping_add(1442695040888963407);
             path.push(letters[(seed >> 33) as usize % letters.len()] as char);
         }
-        let made = if o.has(b'd') {
+        path.push_str(suffix);
+        let made = if o.has(b'u') {
+            match lstat(&path) {
+                Ok(_) => Err(sys::EEXIST),
+                Err(_) => Ok(()),
+            }
+        } else if o.has(b'd') {
             sys::mkdirat(AT_FDCWD, &path, 0o700)
         } else {
             sys::openat(AT_FDCWD, &path, O_WRONLY | O_CREAT | O_EXCL, 0o600).and_then(sys::close)
@@ -835,132 +960,4 @@ pub fn dd(a: &[&str]) -> i32 {
         warn(a[0], &format!("{copied} bloques, {total} bytes copiados"));
     }
     0
-}
-
-/// Describes contents by their first bytes.
-pub fn describe(head: &[u8]) -> &'static str {
-    let magic: [(&[u8], &str); 10] = [
-        (b"\x7fELF", "ELF executable"),
-        (b"\x89PNG\r\n", "PNG image"),
-        (b"\xff\xd8\xff", "JPEG image"),
-        (b"GIF8", "GIF image"),
-        (b"\x1f\x8b", "gzip compressed data"),
-        (b"PK\x03\x04", "Zip archive"),
-        (b"%PDF", "PDF document"),
-        (b"#!", "script text"),
-        (b"RIFF", "RIFF data"),
-        (b"070701", "cpio archive"),
-    ];
-    if head.is_empty() {
-        "empty"
-    } else if let Some(m) = magic.iter().find(|m| head.starts_with(m.0)) {
-        m.1
-    } else if head.get(257..262) == Some(b"ustar") {
-        "tar archive"
-    } else if !head
-        .iter()
-        .all(|&c| c >= 32 || b"\t\n\r\x0c\x1b".contains(&c))
-    {
-        "data"
-    } else if head.is_ascii() {
-        "ASCII text"
-    } else if core::str::from_utf8(head).is_ok() {
-        "UTF-8 text"
-    } else {
-        "data"
-    }
-}
-
-pub fn file(a: &[&str]) -> i32 {
-    let o = opts!(a, "bL");
-    if o.args.is_empty() {
-        warn(a[0], "falta el archivo");
-        return 2;
-    }
-    let mut out = Out::new();
-    let mut status = 0;
-    for &path in &o.args {
-        let found = if o.has(b'L') { stat(path) } else { lstat(path) };
-        let result = found.and_then(|st| {
-            Ok(match kind(&st) {
-                S_IFDIR => String::from("directory"),
-                S_IFLNK => format!("symbolic link to {}", read_link(path)?),
-                S_IFCHR => String::from("character special"),
-                S_IFREG => {
-                    let mut buf = [0u8; 512];
-                    let fd = sys::openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0)?;
-                    let n = sys::read(fd, &mut buf);
-                    let _ = sys::close(fd);
-                    String::from(describe(&buf[..n?]))
-                }
-                _ => String::from("special file"),
-            })
-        });
-        match result {
-            Ok(what) if o.has(b'b') => out.line(what.as_bytes()),
-            Ok(what) => out.line(format!("{path}: {what}").as_bytes()),
-            Err(e) => status = fail(a[0], path, e),
-        }
-    }
-    out.finish(a[0], status)
-}
-
-struct Tree {
-    all: bool,
-    dirs_only: bool,
-    out: Out,
-    dirs: u64,
-    files: u64,
-}
-
-impl Tree {
-    fn show(&mut self, path: &str, indent: &str, depth: usize) -> Result<(), i64> {
-        let mut names = list(path)?;
-        names.retain(|n| {
-            (self.all || !n.starts_with('.'))
-                && (!self.dirs_only || lstat(&join(path, n)).is_ok_and(|s| kind(&s) == S_IFDIR))
-        });
-        for (i, name) in names.iter().enumerate() {
-            let full = join(path, name);
-            let last = i + 1 == names.len();
-            let dir = lstat(&full).is_ok_and(|s| kind(&s) == S_IFDIR);
-            if dir {
-                self.dirs += 1;
-            } else {
-                self.files += 1;
-            }
-            let branch = if last { "└" } else { "├" };
-            self.out
-                .line(format!("{indent}{branch}── {name}").as_bytes());
-            if dir && depth > 1 {
-                let bar = if last { " " } else { "│" };
-                self.show(&full, &format!("{indent}{bar}   "), depth - 1)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-pub fn tree(a: &[&str]) -> i32 {
-    let o = opts!(a, "adL:");
-    let limit = match o.get(b'L').map(|n| number(a[0], n)) {
-        Some(Ok(n)) => n as usize,
-        Some(Err(c)) => return c,
-        None => usize::MAX,
-    };
-    let root = o.args.first().copied().unwrap_or(".");
-    let mut tree = Tree {
-        all: o.has(b'a'),
-        dirs_only: o.has(b'd'),
-        out: Out::new(),
-        dirs: 0,
-        files: 0,
-    };
-    tree.out.line(root.as_bytes());
-    let status = tree
-        .show(root, "", limit)
-        .map_or_else(|e| fail(a[0], root, e), |()| 0);
-    let total = format!("\n{} directories, {} files", tree.dirs, tree.files);
-    tree.out.line(total.as_bytes());
-    tree.out.finish(a[0], status)
 }

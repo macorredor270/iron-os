@@ -403,7 +403,7 @@ mod tests {
                 if p.starts_with('/') {
                     Ok(String::from(p))
                 } else {
-                    Ok(join_path(&fs.path_of(cwd)?, p))
+                    Ok(format!("{}/{p}", fs.path_of(cwd)?.trim_end_matches('/')))
                 }
             };
             let o = abs(&self.fs, self.cwd, old)?;

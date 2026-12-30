@@ -95,6 +95,14 @@ const REDIRECTIONS: [&str; 12] = [
 ];
 const OPERATORS: [&str; 11] = ["||", "&&", ";;&", ";;", ";&", "|&", "|", "&", ";", "(", ")"];
 
+pub fn is_keyword(word: &str) -> bool {
+    [
+        "if", "then", "elif", "else", "fi", "for", "select", "while", "until", "do", "done",
+        "case", "esac", "in", "function", "time", "[[", "]]", "{", "}", "!",
+    ]
+    .contains(&word)
+}
+
 pub fn is_name(text: &str) -> bool {
     !text.is_empty()
         && !text.as_bytes()[0].is_ascii_digit()

@@ -932,6 +932,40 @@ impl Shell {
 
     /// `type` and `command -v`.
     fn describe(&mut self, names: &[String], brief: bool) -> i32 {
+        // `-t`: one word; `-p`: only the path; `-a`: every meaning.
+        let flags: String = names
+            .iter()
+            .take_while(|n| n.starts_with('-') && n.len() > 1)
+            .flat_map(|n| n.chars().skip(1))
+            .collect();
+        let count = names
+            .iter()
+            .take_while(|n| n.starts_with('-') && n.len() > 1)
+            .count();
+        let names = &names[count..];
+        if flags.contains(['t', 'p', 'P']) {
+            let mut status = 0;
+            for name in names {
+                let path = self
+                    .search(name)
+                    .filter(|p| sys::fstatat(sys::AT_FDCWD, p, true).is_ok());
+                let kind = match () {
+                    () if flags.contains('P') => "file",
+                    () if self.aliases.contains_key(name) => "alias",
+                    () if super::parser::is_keyword(name) => "keyword",
+                    () if self.functions.contains_key(name) => "function",
+                    () if is_builtin(name) => "builtin",
+                    () => "file",
+                };
+                match (flags.contains('t'), kind, path) {
+                    (_, "file", None) => status = 1,
+                    (true, kind, _) => write(1, &format!("{kind}\n")),
+                    (false, "file", Some(path)) => write(1, &format!("{path}\n")),
+                    _ => {}
+                }
+            }
+            return status;
+        }
         let mut status = 0;
         for name in names {
             let found = if let Some(value) = self.aliases.get(name) {

@@ -87,7 +87,9 @@ pub fn screen_line(line: &[u8], width: usize) -> String {
 }
 
 pub fn less(a: &[&str]) -> i32 {
-    let o = opts!(a, "");
+    // Colours always show; the rest of the usual flags are how it already works.
+    let o = opts!(a, "NRrSFXiIeEqQmMnsgK");
+    let numbers = o.has(b'N');
     if !sys::is_tty(1) {
         return super::text::head(&[&["head", "-n", "18446744073709551615"], &o.args[..]].concat());
     }
@@ -120,6 +122,10 @@ pub fn less(a: &[&str]) -> i32 {
         out.put(b"\x1b[H\x1b[2J");
         for i in top..top + page {
             match lines.get(i) {
+                Some(l) if numbers => {
+                    let l = screen_line(l, cols.saturating_sub(8));
+                    out.line(format!("{:>7} {l}", i + 1).as_bytes());
+                }
                 Some(l) => out.line(screen_line(l, cols).as_bytes()),
                 None => out.line(b"~"),
             }

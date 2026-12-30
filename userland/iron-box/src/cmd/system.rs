@@ -4,7 +4,7 @@ use super::files;
 use super::text::opts;
 use super::*;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub fn environment() -> Vec<&'static str> {
@@ -561,49 +561,6 @@ pub fn date(a: &[&str]) -> i32 {
     out.finish(a[0], 0)
 }
 
-pub fn cal(a: &[&str]) -> i32 {
-    let (mut year, mut month, _) = civil(now().div_euclid(86400));
-    let numbers: Result<Vec<i64>, _> = a[1..].iter().map(|s| s.parse::<i64>()).collect();
-    match numbers.as_deref() {
-        Ok([]) => {}
-        Ok(&[m, y]) if (1..=12).contains(&m) && (1..=9999).contains(&y) => {
-            (month, year) = (m as u32, y)
-        }
-        _ => {
-            warn(a[0], "uso: cal [mes año]");
-            return 2;
-        }
-    }
-    let first = days_from_civil(year, month, 1);
-    let next = days_from_civil(
-        year + i64::from(month == 12),
-        if month == 12 { 1 } else { month + 1 },
-        1,
-    );
-    let mut out = Out::new();
-    let title = format!("{} {year}", month_name(month));
-    out.line(format!("{title:^20}").trim_end().as_bytes());
-    // The C locale starts the week on Sunday.
-    let (names, shift) = if english() {
-        ("Su Mo Tu We Th Fr Sa", 4)
-    } else {
-        ("lu ma mi ju vi sá do", 3)
-    };
-    out.line(names.as_bytes());
-    let mut column = (first + shift).rem_euclid(7);
-    let mut row = "   ".repeat(column as usize);
-    for day in 1..=next - first {
-        row += &format!("{day:>2} ");
-        column += 1;
-        if column == 7 || day == next - first {
-            out.line(row.trim_end().as_bytes());
-            row.clear();
-            column = 0;
-        }
-    }
-    out.finish(a[0], 0)
-}
-
 /// `2`, `0.5`, `3m`, `1h`, `1d` in milliseconds.
 pub fn duration_ms(text: &str) -> Option<u64> {
     let (digits, unit) = match text.bytes().last()? {
@@ -648,8 +605,13 @@ pub fn sleep(a: &[&str]) -> i32 {
         .iter()
         .try_fold(0u64, |sum, s| sum.checked_add(duration_ms(s)?));
     let Some(ms) = total.filter(|_| a.len() > 1) else {
+        if a[1..] == ["infinity"] {
+            loop {
+                let _ = pause(86_400_000);
+            }
+        }
         warn(a[0], "uso: sleep segundos[smhd]...");
-        return 2;
+        return 1;
     };
     pause(ms).map_or_else(|e| fail(a[0], "nanosleep", e), |()| 0)
 }
@@ -973,6 +935,48 @@ pub fn expression(w: &[&str], at: &mut usize, level: usize) -> Result<String, &'
     if level == LEVELS.len() {
         let word = *w.get(*at).ok_or("falta un operando")?;
         *at += 1;
+        let mut operand = || {
+            *at += 1;
+            w.get(*at - 1).copied()
+        };
+        match word {
+            "length" => {
+                if let Some(s) = operand() {
+                    return Ok(s.chars().count().to_string());
+                }
+                *at -= 1;
+            }
+            "substr" => {
+                if let (Some(s), Some(from), Some(count)) = (operand(), operand(), operand()) {
+                    let from = from.parse().unwrap_or(0usize);
+                    let count = count.parse().unwrap_or(0usize);
+                    let part = s.chars().skip(from.wrapping_sub(1)).take(count);
+                    return Ok(if from == 0 {
+                        String::new()
+                    } else {
+                        part.collect()
+                    });
+                }
+                return Err("substr necesita cadena, inicio y longitud");
+            }
+            "index" => {
+                if let (Some(s), Some(set)) = (operand(), operand()) {
+                    let found = s.chars().position(|c| set.contains(c));
+                    return Ok(found.map_or(0, |i| i + 1).to_string());
+                }
+                return Err("index necesita cadena y caracteres");
+            }
+            "match" => {
+                if let (Some(s), Some(pattern)) = (operand(), operand()) {
+                    return expression(&[s, ":", pattern], &mut 0, 5);
+                }
+                return Err("match necesita cadena y patrón");
+            }
+            "+" => {
+                return operand().map(String::from).ok_or("falta un operando");
+            }
+            _ => {}
+        }
         if word != "(" {
             return Ok(String::from(word));
         }

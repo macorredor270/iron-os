@@ -1,6 +1,8 @@
-//! An awk subset: patterns and ranges, fields, variables, arrays, functions,
-//! `print`/`printf` (also to files) and the common string functions.
-// Not here: pipes, `getline` from files or commands, `RS`, and math beyond `int`.
+//! awk: the POSIX language, with the string, time, bit and sorting functions
+//! of gawk that scripts use.
+
+use super::math;
+use super::system::{environment, exec, exit_code, format_date, now, parse_date};
 
 use super::regex::Regex;
 use super::*;
@@ -25,10 +27,10 @@ enum Tok {
     End,
 }
 
-const OPS: [&str; 39] = [
-    "+=", "-=", "*=", "/=", "%=", "^=", "==", "<=", ">=", "!=", "&&", "||", "++", "--", ">>", "!~",
-    "{", "}", "(", ")", "[", "]", ";", ",", "+", "-", "*", "/", "%", "^", "!", ">", "<", "|", "?",
-    ":", "~", "$", "=",
+const OPS: [&str; 41] = [
+    "**=", "**", "+=", "-=", "*=", "/=", "%=", "^=", "==", "<=", ">=", "!=", "&&", "||", "++",
+    "--", ">>", "!~", "{", "}", "(", ")", "[", "]", ";", ",", "+", "-", "*", "/", "%", "^", "!",
+    ">", "<", "|", "?", ":", "~", "$", "=",
 ];
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -58,13 +60,40 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                         Some(b'"') => break,
                         Some(b'\\') => {
                             i += 1;
-                            value.push(match s.get(i) {
+                            let byte = match s.get(i) {
                                 Some(b'n') => b'\n',
                                 Some(b't') => b'\t',
                                 Some(b'r') => b'\r',
+                                Some(b'a') => 7,
+                                Some(b'b') => 8,
+                                Some(b'v') => 11,
+                                Some(b'f') => 12,
+                                Some(&d @ b'0'..=b'7') => {
+                                    let mut code = u32::from(d - b'0');
+                                    while let Some(&d @ b'0'..=b'7') = s.get(i + 1)
+                                        && code < 32
+                                    {
+                                        code = code * 8 + u32::from(d - b'0');
+                                        i += 1;
+                                    }
+                                    code as u8
+                                }
+                                // `"\."` is a pattern written as text.
+                                Some(
+                                    &c @ (b'.' | b'+' | b'*' | b'?' | b'[' | b']' | b'(' | b')'
+                                    | b'|' | b'^' | b'$' | b'{' | b'}' | b'&'),
+                                ) => {
+                                    value.push(b'\\');
+                                    c
+                                }
+                                Some(b'\n') => {
+                                    i += 1;
+                                    continue;
+                                }
                                 Some(&other) => other,
                                 None => return Err("cadena sin cerrar".into()),
-                            });
+                            };
+                            value.push(byte);
                         }
                         Some(&b) => value.push(b),
                     }
@@ -127,7 +156,11 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     .iter()
                     .find(|op| s[i..].starts_with(op.as_bytes()))
                     .ok_or_else(|| format!("carácter no válido: {}", c as char))?;
-                tokens.push(Tok::Op(op));
+                tokens.push(Tok::Op(match *op {
+                    "**" => "^",
+                    "**=" => "^=",
+                    op => op,
+                }));
                 i += op.len();
             }
         }
@@ -180,12 +213,14 @@ enum Expr {
     In(Vec<Expr>, String),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
-    Getline(Option<Box<Expr>>),
+    /// Target, and where from: a file, or (`true`) a command.
+    Getline(Option<Box<Expr>>, Option<(bool, Box<Expr>)>),
 }
 
 enum Stmt {
     Expr(Expr),
-    Print(bool, Vec<Expr>, Option<(Expr, bool)>),
+    /// The target has its operator: `>`, `>>` or `|`.
+    Print(bool, Vec<Expr>, Option<(Expr, &'static str)>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     /// Condition (none is true), body, step; `true` tests after the body.
     Loop(Option<Expr>, Box<Stmt>, Option<Box<Stmt>>, bool),
@@ -195,6 +230,7 @@ enum Stmt {
     Break,
     Continue,
     Next,
+    NextFile,
     Exit(Option<Expr>),
     Return(Option<Expr>),
 }
@@ -293,7 +329,7 @@ impl Parser {
             if *self.peek() == Tok::End {
                 return Ok(program);
             }
-            if self.word("function") {
+            if self.word("function") || self.word("func") {
                 let name = self.name()?;
                 self.need("(")?;
                 let mut params = Vec::new();
@@ -435,6 +471,9 @@ impl Parser {
         if self.word("next") {
             return Ok(Stmt::Next);
         }
+        if self.word("nextfile") {
+            return Ok(Stmt::NextFile);
+        }
         let exit = self.word("exit");
         if exit || self.word("return") {
             let value = if self.end_of_statement() {
@@ -469,7 +508,12 @@ impl Parser {
                 self.advance();
                 let list = self.list(")");
                 match list {
-                    Ok(list) if self.end_of_statement() || self.is(">") || self.is(">>") => {
+                    Ok(list)
+                        if self.end_of_statement()
+                            || self.is(">")
+                            || self.is(">>")
+                            || self.is("|") =>
+                    {
                         args = list;
                     }
                     _ => self.at = save,
@@ -486,15 +530,13 @@ impl Parser {
                 }
                 self.no_gt = false;
             }
-            if self.is("|") {
-                return Err("las tuberías no están admitidas".into());
+            let mut target = None;
+            for how in [">", ">>", "|"] {
+                if self.eat(how) {
+                    target = Some((self.expr()?, how));
+                    break;
+                }
             }
-            let append = self.is(">>");
-            let target = if self.eat(">") || self.eat(">>") {
-                Some((self.expr()?, append))
-            } else {
-                None
-            };
             if formatted && args.is_empty() {
                 return Err("printf necesita un formato".into());
             }
@@ -556,6 +598,16 @@ impl Parser {
         };
         let mut left = self.binary(level + 1)?;
         loop {
+            // `command | getline`
+            if ops[0] == "<"
+                && self.is("|")
+                && matches!(self.tokens.get(self.at + 1), Some(Tok::Name(n)) if n == "getline")
+            {
+                self.at += 2;
+                let target = self.getline_target()?;
+                left = Expr::Getline(target, Some((true, Box::new(left))));
+                continue;
+            }
             let op = match self.peek() {
                 Tok::Name(n) if n == "in" && ops[0] == "in" => "in",
                 Tok::Op(o) if ops.contains(o) && !(self.no_gt && *o == ">") => *o,
@@ -608,6 +660,14 @@ impl Parser {
         }
         Ok(value)
     }
+    fn getline_target(&mut self) -> Parsed<Option<Box<Expr>>> {
+        let var = matches!(self.peek(), Tok::Name(n) if n != "in") || self.is("$");
+        Ok(if var {
+            Some(Box::new(self.primary()?))
+        } else {
+            None
+        })
+    }
     fn primary(&mut self) -> Parsed<Expr> {
         Ok(match self.advance() {
             Tok::Num(n) => Expr::Num(n),
@@ -625,15 +685,13 @@ impl Parser {
                 }
             }
             Tok::Name(n) if n == "getline" => {
-                if self.is("<") {
-                    return Err("getline desde archivo no admitido".into());
-                }
-                let var = matches!(self.peek(), Tok::Name(_)) || self.is("$");
-                Expr::Getline(if var {
-                    Some(Box::new(self.primary()?))
+                let target = self.getline_target()?;
+                let source = if self.eat("<") {
+                    Some((false, Box::new(self.primary()?)))
                 } else {
                     None
-                })
+                };
+                Expr::Getline(target, source)
             }
             Tok::Name(n) if n == "length" => Expr::Call(n, Vec::new()),
             Tok::Name(n) => {
@@ -745,6 +803,7 @@ enum Signal {
     Break,
     Continue,
     Next,
+    NextFile,
     Exit,
     Return(Value),
     Error(String),
@@ -766,6 +825,130 @@ struct Local {
 /// Where records come from.
 pub trait Records {
     fn next_record(&mut self, awk: &mut State) -> Option<String>;
+    /// `nextfile`
+    fn skip_file(&mut self) {}
+}
+
+/// How `RS` parts the input.
+#[derive(Clone, PartialEq)]
+enum Separator {
+    Byte(u8),
+    /// Empty `RS`: records end at blank lines.
+    Paragraph,
+    Regex(String),
+}
+
+impl State {
+    fn separator(&self) -> Separator {
+        match self.globals.get("RS").map(Value::text) {
+            None => Separator::Byte(b'\n'),
+            Some(s) if s.is_empty() => Separator::Paragraph,
+            Some(s) if s.len() == 1 => Separator::Byte(s.as_bytes()[0]),
+            Some(s) => Separator::Regex(s),
+        }
+    }
+}
+
+/// An open input, with what a regex separator has read ahead.
+struct Source {
+    input: Input,
+    ahead: Vec<u8>,
+}
+
+impl Source {
+    fn new(input: Input) -> Source {
+        Source {
+            input,
+            ahead: Vec::new(),
+        }
+    }
+    fn next(&mut self, separator: &Separator) -> Option<String> {
+        let mut line = Vec::new();
+        match separator {
+            _ if !self.ahead.is_empty() && !matches!(separator, Separator::Regex(_)) => {
+                // `RS` changed from a regex: finish what was read ahead.
+                Some(text(&core::mem::take(&mut self.ahead)))
+            }
+            Separator::Byte(byte) => {
+                let found = self.input.until(*byte, &mut line);
+                found.then(|| text(&line))
+            }
+            Separator::Paragraph => {
+                let mut record = Vec::new();
+                while self.input.line(&mut line) || !self.input.peek().is_empty() {
+                    if line.is_empty() {
+                        if record.is_empty() {
+                            continue;
+                        }
+                        break;
+                    }
+                    if !record.is_empty() {
+                        record.push(b'\n');
+                    }
+                    record.extend_from_slice(&line);
+                }
+                (!record.is_empty()).then(|| text(&record))
+            }
+            Separator::Regex(pattern) => {
+                let regex = Regex::new(pattern.as_bytes(), true, false)?;
+                let mut ended = false;
+                loop {
+                    let found = regex.find(&self.ahead, 0).and_then(|c| c[0]);
+                    // A match at the end could grow with more input.
+                    if let Some((from, to)) = found
+                        && to > from
+                        && (to < self.ahead.len() || ended)
+                    {
+                        let record = text(&self.ahead[..from]);
+                        self.ahead.drain(..to);
+                        return Some(record);
+                    }
+                    if ended {
+                        let rest = core::mem::take(&mut self.ahead);
+                        return (!rest.is_empty()).then(|| text(&rest));
+                    }
+                    match self.input.chunk() {
+                        Some(chunk) => self.ahead.extend_from_slice(chunk),
+                        None => ended = true,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Starts `sh -c command` with `fd` of the pipe on our side.
+fn start(command: &str, reads: bool) -> Result<(usize, isize), i64> {
+    let (read, write) = sys::pipe2(O_CLOEXEC)?;
+    let (ours, theirs) = if reads { (read, write) } else { (write, read) };
+    match sys::fork()? {
+        0 => {
+            let _ = sys::dup2(theirs, usize::from(reads));
+            sys::exit_group(exec("awk", &["sh", "-c", command], &environment()))
+        }
+        pid => {
+            let _ = sys::close(theirs);
+            Ok((ours, pid))
+        }
+    }
+}
+
+/// Waits for `pid` and gives its exit status.
+fn finish(pid: isize) -> i32 {
+    loop {
+        match sys::waitpid(pid, 0) {
+            Ok((_, status)) => return exit_code(status),
+            Err(sys::EINTR) => {}
+            Err(_) => return -1,
+        }
+    }
+}
+
+/// Keys as people expect them: numbers in order, then the rest.
+fn ordered(array: &BTreeMap<String, Value>) -> Vec<String> {
+    let mut keys: Vec<(Option<i64>, &String)> = array.keys().map(|k| (k.parse().ok(), k)).collect();
+    keys.sort_by_key(|(n, k)| (n.is_none(), *n, *k));
+    keys.into_iter().map(|(_, k)| k.clone()).collect()
 }
 
 #[derive(Default)]
@@ -799,6 +982,12 @@ struct Awk<'a> {
     sink: &'a mut dyn FnMut(&[u8]) -> Result<(), i64>,
     out: Vec<u8>,
     files: BTreeMap<String, usize>,
+    /// Commands of `print |`: descriptor and process.
+    pipes: BTreeMap<String, (usize, isize)>,
+    /// Sources of `getline <file` and `command | getline`.
+    inputs: BTreeMap<String, (Source, Option<isize>)>,
+    seed: u64,
+    old_seed: f64,
     status: i32,
 }
 
@@ -833,6 +1022,9 @@ impl Awk<'_> {
         if separator == " " {
             return Ok(text_.split_ascii_whitespace().map(String::from).collect());
         }
+        if separator.is_empty() {
+            return Ok(text_.chars().map(String::from).collect());
+        }
         if separator.len() == 1 {
             return Ok(text_.split(separator).map(String::from).collect());
         }
@@ -858,6 +1050,15 @@ impl Awk<'_> {
             .globals
             .get("FS")
             .map_or_else(|| " ".into(), Value::text);
+        // Between blank-line records a newline parts fields too.
+        let separator = if separator != " " && self.state.separator() == Separator::Paragraph {
+            match separator.as_str() {
+                one if one.len() == 1 => format!("[\n{one}]"),
+                many => format!("({many})|\n"),
+            }
+        } else {
+            separator
+        };
         self.state.fields = self.split(&record, &separator)?;
         self.state.record = record;
         let count = self.state.fields.len();
@@ -898,7 +1099,11 @@ impl Awk<'_> {
         for p in parts {
             keys.push(self.eval(p)?.text());
         }
-        Ok(keys.join("\x1c"))
+        if keys.len() == 1 {
+            return Ok(keys.remove(0));
+        }
+        let separator = self.state.globals.get("SUBSEP");
+        Ok(keys.join(&separator.map_or_else(|| "\x1c".into(), Value::text)))
     }
     fn variable(&self, name: &str) -> Value {
         match self.frames.last().and_then(|f| f.get(name)) {
@@ -971,16 +1176,7 @@ impl Awk<'_> {
             "/" | "%" if b == 0.0 => return error("división por cero"),
             "/" => a / b,
             "%" => a % b,
-            _ => {
-                if b % 1.0 != 0.0 || b.abs() > 1024.0 {
-                    return error("^ solo admite exponentes enteros pequeños");
-                }
-                let mut result = 1.0;
-                for _ in 0..b.abs() as u32 {
-                    result *= a;
-                }
-                if b < 0.0 { 1.0 / result } else { result }
-            }
+            _ => math::pow(a, b),
         })
     }
     fn eval(&mut self, e: &Expr) -> Eval {
@@ -1068,12 +1264,44 @@ impl Awk<'_> {
                     self.eval(no)?
                 }
             }
-            Expr::Getline(target) => {
-                let Some(record) = self.records.next_record(&mut self.state) else {
+            Expr::Getline(target, source) => {
+                let separator = self.state.separator();
+                let record = match source {
+                    None => {
+                        let record = self.records.next_record(&mut self.state);
+                        if record.is_some() {
+                            self.state.bump("NR");
+                            self.state.bump("FNR");
+                        }
+                        record
+                    }
+                    Some((command, from)) => {
+                        let name = self.eval(from)?.text();
+                        if !self.inputs.contains_key(&name) {
+                            let opened = if *command {
+                                self.flush()?;
+                                start(&name, true).map(|(fd, pid)| (Input::from_fd(fd), Some(pid)))
+                            } else {
+                                Input::open(&name).map(|input| (input, None))
+                            };
+                            let Ok((input, pid)) = opened else {
+                                return Ok(Value::Num(-1.0));
+                            };
+                            self.inputs.insert(name.clone(), (Source::new(input), pid));
+                        }
+                        let record = self
+                            .inputs
+                            .get_mut(&name)
+                            .and_then(|(source, _)| source.next(&separator));
+                        if record.is_some() && *command {
+                            self.state.bump("NR");
+                        }
+                        record
+                    }
+                };
+                let Some(record) = record else {
                     return Ok(Value::Num(0.0));
                 };
-                self.state.bump("NR");
-                self.state.bump("FNR");
                 match target {
                     Some(t) => {
                         let place = self.place(t)?;
@@ -1248,15 +1476,187 @@ impl Awk<'_> {
                 Value::Num(n - n % 1.0)
             }
             "close" => {
+                arity(1..=2)?;
+                let name = self.eval(&args[0])?.text();
+                Value::Num(f64::from(self.close(&name)))
+            }
+            "fflush" => {
+                arity(0..=1)?;
+                self.flush()?;
+                Value::Num(0.0)
+            }
+            "system" => {
                 arity(1..=1)?;
-                let file = self.eval(&args[0])?.text();
-                match self.files.remove(&file) {
-                    Some(fd) => Value::Num(if sys::close(fd).is_ok() { 0.0 } else { -1.0 }),
-                    None => Value::Num(-1.0),
-                }
+                let command = self.eval(&args[0])?.text();
+                self.flush()?;
+                let pid = match sys::fork() {
+                    Ok(0) => sys::exit_group(exec("awk", &["sh", "-c", &command], &environment())),
+                    Ok(pid) => pid,
+                    Err(e) => return error(format!("system: {}", sys::strerror(e))),
+                };
+                Value::Num(f64::from(finish(pid)))
+            }
+            "sin" | "cos" | "exp" | "log" | "sqrt" => {
+                arity(1..=1)?;
+                let x = self.eval(&args[0])?.num();
+                Value::Num(match name {
+                    "sin" => math::sin_cos(x).0,
+                    "cos" => math::sin_cos(x).1,
+                    "exp" => math::exp(x),
+                    "log" => math::ln(x),
+                    _ => math::sqrt(x),
+                })
+            }
+            "atan2" => {
+                arity(2..=2)?;
+                let y = self.eval(&args[0])?.num();
+                Value::Num(math::atan2(y, self.eval(&args[1])?.num()))
+            }
+            "rand" => {
+                arity(0..=0)?;
+                self.seed ^= self.seed << 13;
+                self.seed ^= self.seed >> 7;
+                self.seed ^= self.seed << 17;
+                Value::Num((self.seed >> 11) as f64 / (1u64 << 53) as f64)
+            }
+            "srand" => {
+                arity(0..=1)?;
+                let seed = match args.first() {
+                    Some(x) => self.eval(x)?.num(),
+                    None => now() as f64,
+                };
+                self.seed = (seed.to_bits() ^ 0x9e37_79b9_7f4a_7c15)
+                    .wrapping_mul(0x2545_f491_4f6c_dd1d)
+                    | 1;
+                Value::Num(core::mem::replace(&mut self.old_seed, seed))
+            }
+            "systime" => {
+                arity(0..=0)?;
+                Value::Num(now() as f64)
+            }
+            "strftime" => {
+                arity(0..=3)?;
+                let values = self.values(args)?;
+                let format = values
+                    .first()
+                    .map_or_else(|| "%a %b %e %H:%M:%S UTC %Y".into(), Value::text);
+                let when = values.get(1).map_or_else(now, |v| v.num() as i64);
+                Value::Str(format_date(when, &format))
+            }
+            "mktime" => {
+                arity(1..=1)?;
+                let s = self.eval(&args[0])?.text();
+                let p: Vec<i64> = s
+                    .split_whitespace()
+                    .filter_map(|w| w.parse().ok())
+                    .collect();
+                let when = match p[..] {
+                    [y, mo, d, h, m, s, ..] => {
+                        parse_date(&format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}"))
+                    }
+                    _ => None,
+                };
+                Value::Num(when.unwrap_or(-1) as f64)
+            }
+            "strtonum" => {
+                arity(1..=1)?;
+                let value = self.eval(&args[0])?;
+                let s = value.text();
+                let s = s.trim();
+                let n = if let Some(hex) = s.strip_prefix("0x").or(s.strip_prefix("0X")) {
+                    let end = hex
+                        .find(|c: char| !c.is_ascii_hexdigit())
+                        .unwrap_or(hex.len());
+                    i64::from_str_radix(&hex[..end], 16).unwrap_or(0) as f64
+                } else if s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+                {
+                    i64::from_str_radix(s, 8).unwrap_or(0) as f64
+                } else {
+                    value.num()
+                };
+                Value::Num(n)
+            }
+            "and" | "or" | "xor" | "lshift" | "rshift" => {
+                arity(2..=2)?;
+                let x = self.eval(&args[0])?.num() as u64;
+                let y = self.eval(&args[1])?.num() as u64;
+                Value::Num(match name {
+                    "and" => x & y,
+                    "or" => x | y,
+                    "xor" => x ^ y,
+                    "lshift" => x.checked_shl(y as u32).unwrap_or(0),
+                    _ => x.checked_shr(y as u32).unwrap_or(0),
+                } as f64)
+            }
+            "compl" => {
+                arity(1..=1)?;
+                Value::Num((!(self.eval(&args[0])?.num() as u64) & ((1 << 53) - 1)) as f64)
+            }
+            "gensub" => {
+                arity(3..=4)?;
+                let re = self.pattern(&args[0])?;
+                let to = self.eval(&args[1])?.text();
+                let how = self.eval(&args[2])?;
+                let s = match args.get(3) {
+                    Some(x) => self.eval(x)?.text(),
+                    None => self.state.record.clone(),
+                };
+                let which = if how.text().starts_with(['g', 'G']) {
+                    0
+                } else {
+                    how.num().max(1.0) as usize
+                };
+                Value::Str(gensub(&re, s.as_bytes(), to.as_bytes(), which))
+            }
+            "asort" | "asorti" => {
+                arity(1..=2)?;
+                let Expr::Var(source) = &args[0] else {
+                    return error(format!("{name} necesita un array"));
+                };
+                let from = self.array(source);
+                let to = match args.get(1) {
+                    Some(Expr::Var(target)) => self.array(target),
+                    _ => from,
+                };
+                let mut values: Vec<Value> = if name == "asort" {
+                    self.state.arrays[from].values().cloned().collect()
+                } else {
+                    let keys = self.state.arrays[from].keys();
+                    keys.map(|k| Value::Str(k.clone())).collect()
+                };
+                values.sort_by(|a, b| match (a.looks_numeric(), b.looks_numeric()) {
+                    (true, true) => a.num().total_cmp(&b.num()),
+                    (true, false) => core::cmp::Ordering::Less,
+                    (false, true) => core::cmp::Ordering::Greater,
+                    _ => a.text().cmp(&b.text()),
+                });
+                let count = values.len();
+                self.state.arrays[to] = (1..=count).map(|i| i.to_string()).zip(values).collect();
+                Value::Num(count as f64)
             }
             _ => return error(format!("función desconocida: {name}")),
         })
+    }
+    /// Closes a file or command; its status, or -1 when it was not open.
+    fn close(&mut self, name: &str) -> i32 {
+        if let Some(fd) = self.files.remove(name) {
+            return if fd <= 2 || sys::close(fd).is_ok() {
+                0
+            } else {
+                -1
+            };
+        }
+        if let Some((fd, pid)) = self.pipes.remove(name) {
+            let _ = sys::close(fd);
+            return finish(pid);
+        }
+        match self.inputs.remove(name) {
+            Some((source, pid)) => {
+                drop(source);
+                pid.map_or(0, finish)
+            }
+            None => -1,
+        }
     }
     fn values(&mut self, args: &[Expr]) -> Result<Vec<Value>, Signal> {
         args.iter().map(|a| self.eval(a)).collect()
@@ -1276,11 +1676,17 @@ impl Awk<'_> {
                 out.push('%');
                 continue;
             }
-            let (mut left, mut zero, mut plus) = (false, false, false);
-            while let Some(&f @ ('-' | '0' | '+')) = chars.peek() {
+            let (mut left, mut zero, mut plus) = (false, false, "");
+            let mut alternate = false;
+            while let Some(&f @ ('-' | '0' | '+' | ' ' | '#')) = chars.peek() {
                 left |= f == '-';
                 zero |= f == '0';
-                plus |= f == '+';
+                match f {
+                    '+' => plus = "+",
+                    ' ' if plus.is_empty() => plus = " ",
+                    '#' => alternate = true,
+                    _ => {}
+                }
                 chars.next();
             }
             let mut size = |chars: &mut core::iter::Peekable<core::str::Chars>| {
@@ -1321,12 +1727,14 @@ impl Awk<'_> {
                         .unwrap_or_default(),
                     v => v.text().chars().take(1).collect(),
                 },
-                'd' | 'i' => (n as i64).to_string(),
-                'x' => format!("{:x}", n as i64),
+                'd' | 'i' if n.abs() < 9.0e18 => (n as i64).to_string(),
+                'd' | 'i' => format!("{:.0}", n - n % 1.0),
+                'u' => (n as i64 as u64).to_string(),
+                'x' => format!("{}{:x}", if alternate { "0x" } else { "" }, n as i64),
                 'X' => format!("{:X}", n as i64),
                 'o' => format!("{:o}", n as i64),
-                'f' => format!("{n:.*}", precision.unwrap_or(6)),
-                'e' => {
+                'f' | 'F' => format!("{n:.*}", precision.unwrap_or(6)),
+                'e' | 'E' => {
                     let s = format!("{n:.*e}", precision.unwrap_or(6));
                     let (m, x) = s.split_once('e').unwrap_or((&s, "0"));
                     let x: i32 = x.parse().unwrap_or(0);
@@ -1336,18 +1744,28 @@ impl Awk<'_> {
                         x.unsigned_abs()
                     )
                 }
-                'g' => general(n, precision.unwrap_or(6)),
+                'g' | 'G' => general(n, precision.unwrap_or(6)),
                 other => return error(format!("formato no admitido: %{other}")),
             };
-            if plus && matches!(kind, 'd' | 'i' | 'f' | 'e' | 'g') && n >= 0.0 {
-                piece.insert(0, '+');
+            if matches!(kind, 'E' | 'G') {
+                piece = piece.to_uppercase();
+            }
+            if matches!(kind, 'd' | 'i' | 'u' | 'x' | 'X' | 'o')
+                && let Some(precision) = precision
+            {
+                let sign = usize::from(piece.starts_with('-'));
+                let short = precision.saturating_sub(piece.len() - sign);
+                piece.insert_str(sign, &"0".repeat(short));
+            }
+            if matches!(kind, 'd' | 'i' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G') && n >= 0.0 {
+                piece.insert_str(0, plus);
             }
             let pad = width.saturating_sub(piece.chars().count());
             if left {
                 out.push_str(&piece);
                 out.extend(core::iter::repeat_n(' ', pad));
             } else if zero && !matches!(kind, 's' | 'c') {
-                let sign = usize::from(piece.starts_with(['-', '+']));
+                let sign = usize::from(piece.starts_with(['-', '+', ' ']));
                 out.push_str(&piece[..sign]);
                 out.extend(core::iter::repeat_n('0', pad));
                 out.push_str(&piece[sign..]);
@@ -1363,11 +1781,27 @@ impl Awk<'_> {
         self.out.clear();
         result.or_else(|e| error(format!("stdout: {}", sys::strerror(e))))
     }
-    fn print(&mut self, formatted: bool, args: &[Expr], target: &Option<(Expr, bool)>) -> Flow {
+    fn print(
+        &mut self,
+        formatted: bool,
+        args: &[Expr],
+        target: &Option<(Expr, &'static str)>,
+    ) -> Flow {
         let values = self.values(args)?;
         let line = if formatted {
             self.format(&values)?
         } else {
+            // `OFMT` shows the numbers that are not whole.
+            let format = self.state.globals.get("OFMT").map(Value::text);
+            let mut parts: Vec<String> = Vec::new();
+            for value in &values {
+                parts.push(match (value, &format) {
+                    (Value::Num(n), Some(format)) if n % 1.0 != 0.0 => {
+                        self.format(&[Value::Str(format.clone()), value.clone()])?
+                    }
+                    _ => value.text(),
+                });
+            }
             let separator = |name, default: &str| {
                 self.state
                     .globals
@@ -1377,13 +1811,12 @@ impl Awk<'_> {
             let mut line = if values.is_empty() {
                 self.state.record.clone()
             } else {
-                let parts: Vec<String> = values.iter().map(Value::text).collect();
                 parts.join(&separator("OFS", " "))
             };
             line.push_str(&separator("ORS", "\n"));
             line
         };
-        let Some((file, append)) = target else {
+        let Some((file, how)) = target else {
             self.out.extend_from_slice(line.as_bytes());
             if self.out.len() >= 8192 {
                 self.flush()?;
@@ -1391,6 +1824,23 @@ impl Awk<'_> {
             return Ok(());
         };
         let name = self.eval(file)?.text();
+        if *how == "|" {
+            let fd = match self.pipes.get(&name) {
+                Some((fd, _)) => *fd,
+                None => {
+                    self.flush()?;
+                    let pipe = start(&name, false)
+                        .or_else(|e| error(format!("{name}: {}", sys::strerror(e))))?;
+                    self.pipes.insert(name.clone(), pipe);
+                    pipe.0
+                }
+            };
+            // A command that stops reading, such as `head`, is not an error.
+            return match sys::write_all(fd, line.as_bytes()) {
+                Ok(()) | Err(sys::EPIPE) => Ok(()),
+                Err(e) => error(format!("{name}: {}", sys::strerror(e))),
+            };
+        }
         let fd = match self.files.get(&name) {
             Some(&fd) => fd,
             None => {
@@ -1398,7 +1848,7 @@ impl Awk<'_> {
                     "/dev/stderr" => Ok(2),
                     "/dev/stdout" => Ok(1),
                     path => {
-                        let how = if *append { sys::O_APPEND } else { O_TRUNC };
+                        let how = if *how == ">>" { sys::O_APPEND } else { O_TRUNC };
                         sys::openat(AT_FDCWD, path, O_WRONLY | O_CREAT | how, 0o666)
                     }
                 };
@@ -1452,7 +1902,7 @@ impl Awk<'_> {
             }
             Stmt::ForIn(name, array, body) => {
                 let id = self.array(array);
-                let keys: Vec<String> = self.state.arrays[id].keys().cloned().collect();
+                let keys = ordered(&self.state.arrays[id]);
                 for key in keys {
                     self.store(&Place::Var(name.clone()), Value::Input(key))?;
                     match self.run(body) {
@@ -1479,6 +1929,7 @@ impl Awk<'_> {
             Stmt::Break => return Err(Signal::Break),
             Stmt::Continue => return Err(Signal::Continue),
             Stmt::Next => return Err(Signal::Next),
+            Stmt::NextFile => return Err(Signal::NextFile),
             Stmt::Exit(code) => {
                 if let Some(code) = code {
                     self.status = self.eval(code)?.num() as i32;
@@ -1544,6 +1995,10 @@ impl Awk<'_> {
                     };
                     match result {
                         Err(Signal::Next) => break,
+                        Err(Signal::NextFile) => {
+                            awk.records.skip_file();
+                            break;
+                        }
                         other => other?,
                     }
                 }
@@ -1605,6 +2060,45 @@ fn replace(re: &Regex, s: &[u8], to: &[u8], global: bool) -> (Vec<u8>, usize) {
     (out, count)
 }
 
+/// `gensub`: replaces match number `which` (0 is all); `\\1` is a group.
+fn gensub(re: &Regex, s: &[u8], to: &[u8], which: usize) -> String {
+    let mut out = Vec::new();
+    let (mut copied, mut at, mut count) = (0, 0, 0);
+    while at <= s.len() {
+        let Some(caps) = re.find(s, at) else { break };
+        let Some((from, end)) = caps[0] else { break };
+        count += 1;
+        if which == 0 || which == count {
+            out.extend_from_slice(&s[copied..from]);
+            let mut i = 0;
+            while i < to.len() {
+                match (to[i], to.get(i + 1)) {
+                    (b'\\', Some(d @ b'0'..=b'9')) => {
+                        if let Some((a, b)) = caps[usize::from(d - b'0')] {
+                            out.extend_from_slice(&s[a..b]);
+                        }
+                        i += 1;
+                    }
+                    (b'\\', Some(&c)) => {
+                        out.push(c);
+                        i += 1;
+                    }
+                    (b'&', _) => out.extend_from_slice(&s[from..end]),
+                    (c, _) => out.push(c),
+                }
+                i += 1;
+            }
+            copied = end;
+            if which != 0 {
+                break;
+            }
+        }
+        at = if end > from { end } else { end + 1 };
+    }
+    out.extend_from_slice(&s[copied..]);
+    text(&out)
+}
+
 /// Runs a parsed program; returns the exit status or a message.
 pub fn execute(
     program: &Program,
@@ -1621,6 +2115,10 @@ pub fn execute(
         sink,
         out: Vec::new(),
         files: BTreeMap::new(),
+        pipes: BTreeMap::new(),
+        inputs: BTreeMap::new(),
+        seed: 0x2545_f491_4f6c_dd1d,
+        old_seed: 0.0,
         status: 0,
     };
     let result = awk.execute().and_then(|()| awk.flush());
@@ -1632,10 +2130,15 @@ pub fn execute(
     if failure.is_some() {
         let _ = awk.flush();
     }
-    for (_, fd) in core::mem::take(&mut awk.files) {
-        if fd > 2 {
-            let _ = sys::close(fd);
-        }
+    let open: Vec<String> = awk
+        .files
+        .keys()
+        .chain(awk.inputs.keys())
+        .chain(awk.pipes.keys())
+        .cloned()
+        .collect();
+    for name in open {
+        awk.close(&name);
     }
     failure.map_or(Ok(awk.status), Err)
 }
@@ -1645,7 +2148,7 @@ struct Operands<'a> {
     cmd: &'a str,
     list: Vec<&'a str>,
     at: usize,
-    current: Option<Input>,
+    current: Option<Source>,
     used_input: bool,
     failed: bool,
 }
@@ -1658,15 +2161,18 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
 }
 
 impl Records for Operands<'_> {
+    fn skip_file(&mut self) {
+        self.current = None;
+    }
     fn next_record(&mut self, state: &mut State) -> Option<String> {
-        let mut line = Vec::new();
+        let separator = state.separator();
         loop {
-            if let Some(input) = &mut self.current {
-                if input.line(&mut line) {
-                    return Some(text(&line));
+            if let Some(source) = &mut self.current {
+                if let Some(record) = source.next(&separator) {
+                    return Some(record);
                 }
-                if input.error != 0 {
-                    fail(self.cmd, "lectura", input.error);
+                if source.input.error != 0 {
+                    fail(self.cmd, "lectura", source.input.error);
                     self.failed = true;
                 }
                 self.current = None;
@@ -1686,7 +2192,7 @@ impl Records for Operands<'_> {
             self.used_input = true;
             match Input::open(path) {
                 Ok(input) => {
-                    self.current = Some(input);
+                    self.current = Some(Source::new(input));
                     state.set("FILENAME", path);
                     state.globals.insert("FNR".into(), Value::Num(0.0));
                 }
@@ -1705,11 +2211,16 @@ pub fn awk(a: &[&str]) -> i32 {
         Err(code) => return code,
     };
     let mut files = o.args.clone();
-    let source = if let Some(path) = o.get(b'f') {
-        match read_all(path) {
-            Ok(data) => text(&data),
-            Err(e) => return fail(a[0], path, e),
+    let source = if o.has(b'f') {
+        let mut source = String::new();
+        for path in o.all(b'f') {
+            match read_all(path) {
+                Ok(data) => source += &text(&data),
+                Err(e) => return fail(a[0], path, e).max(2),
+            }
+            source.push('\n');
         }
+        source
     } else if files.is_empty() {
         warn(a[0], "falta el programa");
         return 2;
@@ -1732,8 +2243,27 @@ pub fn awk(a: &[&str]) -> i32 {
             warn(a[0], &format!("-v no válido: {word}"));
             return 2;
         };
-        state.set(name, value);
+        let mut plain = Vec::new();
+        crate::sh::unescape(value, &mut plain);
+        state.set(name, &text(&plain));
     }
+    let environ = environment()
+        .iter()
+        .filter_map(|entry| entry.split_once('='))
+        .map(|(name, value)| (String::from(name), Value::Input(value.into())))
+        .collect();
+    let argv: BTreeMap<String, Value> = core::iter::once("awk")
+        .chain(files.iter().copied())
+        .enumerate()
+        .map(|(i, word)| (i.to_string(), Value::Input(word.into())))
+        .collect();
+    state
+        .globals
+        .insert("ARGC".into(), Value::Num(argv.len() as f64));
+    state.set("SUBSEP", "\x1c");
+    state.global_arrays.insert("ENVIRON".into(), 0);
+    state.global_arrays.insert("ARGV".into(), 1);
+    state.arrays = vec![environ, argv];
     // Assignments alone as operands still mean standard input.
     let used_input = files.iter().any(|w| assignment(w).is_none());
     let mut records = Operands {

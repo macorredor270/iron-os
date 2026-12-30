@@ -107,7 +107,7 @@ fn like_gnu() {
     )
     .unwrap();
     // A ratchet: lower it with every fix, never raise it.
-    const KNOWN: usize = 111;
+    const KNOWN: usize = 0;
     assert!(
         failed.len() <= KNOWN,
         "{} of {total} differ:\n{}",
