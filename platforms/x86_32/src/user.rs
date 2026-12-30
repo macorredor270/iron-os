@@ -259,6 +259,8 @@ fn map_number(number: u32) -> Sys {
         42 => Sys::Pipe,
         55 => Sys::Fcntl,
         60 => Sys::Umask,
+        96 => Sys::Getpriority,
+        97 => Sys::Setpriority,
         63 => Sys::Dup2,
         83 => Sys::Symlink,
         85 => Sys::Readlink,

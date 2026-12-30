@@ -315,9 +315,27 @@ struct Meter {
     intervals: u64,
     interval: (u64, u64),
     last: Option<u64>,
+    pictures: u64,
+    second: Option<u64>,
 }
 
 impl Meter {
+    /// Counts the frames that reach the screen while something moves.
+    fn shown(&mut self, any: bool) {
+        let now = now_ms();
+        let started = *self.second.get_or_insert(now);
+        self.pictures += u64::from(any);
+        if now - started >= 1000 {
+            if self.pictures >= 20 {
+                crate::err(&format!(
+                    "iron-desktop: pantalla {} fotogramas/s\n",
+                    self.pictures * 1000 / (now - started)
+                ));
+            }
+            (self.pictures, self.second) = (0, Some(now));
+        }
+    }
+
     /// A frame with a moved pointer is on screen; its input can have been
     /// waiting since `since`.
     fn frame(&mut self, since: u64) {
@@ -342,6 +360,8 @@ impl Meter {
             ));
             *self = Meter {
                 last: self.last,
+                pictures: self.pictures,
+                second: self.second,
                 ..Meter::default()
             };
         }
@@ -441,16 +461,9 @@ pub fn run(loader: &mut VfsLoader) -> Result<i32, String> {
     let mut moved = None;
     while running {
         let (frame, damage) = desktop.frame();
-        for r in damage {
-            // Damage is already clipped to the screen.
-            screen.put_rect(
-                frame,
-                r.x as usize,
-                r.y as usize,
-                r.w as usize,
-                r.h as usize,
-            );
-        }
+        // Damage is already clipped to the screen.
+        meter.shown(!damage.is_empty());
+        screen.present(frame, damage);
         if let Some(since) = moved.take() {
             meter.frame(since);
         }

@@ -15,7 +15,7 @@ use iron_core::pic::{self, PIC_BASE};
 
 pub use iron_core::pic::enable_mouse;
 
-pub const HZ: u64 = 100;
+pub const HZ: u64 = 1000;
 const TIMER_VECTOR: u8 = 0x20;
 const SPURIOUS_VECTOR: u8 = 0xff;
 pub const KERNEL_CODE: u16 = 0x08;

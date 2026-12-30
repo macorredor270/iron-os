@@ -10,7 +10,7 @@ use crate::{mm, put_dec, put_hex, puts};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub const HZ: u64 = 100;
+pub const HZ: u64 = 1000;
 const VIRTUAL_TIMER_PPI: u32 = 27;
 const SPURIOUS: u32 = 1023;
 

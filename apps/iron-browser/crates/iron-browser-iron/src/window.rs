@@ -11,6 +11,7 @@ use iron_browser_core::gui::{Event, Gui};
 use iron_browser_core::paint::Canvas;
 use iron_browser_core::tabs::Shortcut;
 use iron_desktop::keys::{Chords, SUPER};
+use iron_browser_core::layout::Rect;
 use iron_rt::sys;
 
 #[cfg(target_arch = "x86_64")]
@@ -22,6 +23,7 @@ const PWRITE64: usize = 68;
 
 const FBIOGET_VSCREENINFO: usize = 0x4600;
 const FBIOGET_FSCREENINFO: usize = 0x4602;
+const FBIOPAN_DISPLAY: usize = 0x4606;
 
 fn pwrite(fd: usize, data: &[u8], offset: u64) -> bool {
     let mut done = 0;
@@ -72,6 +74,13 @@ pub(crate) struct Screen {
     shown: Vec<u8>,
     /// Reused buffer for the pixels of one write.
     bytes: Vec<u8>,
+    /// The device keeps two pictures and shows one: [`Screen::present`] draws
+    /// on the other and swaps them, so a half-drawn frame is never seen.
+    double: bool,
+    /// First row of the picture being drawn (0 unless `double`).
+    base: usize,
+    /// What the last frame changed, which the other picture still lacks.
+    behind: Vec<Rect>,
 }
 
 impl Screen {
@@ -114,6 +123,9 @@ impl Screen {
             pitch,
             shown: Vec::new(),
             bytes: Vec::new(),
+            double: word(&var, 12) >= height * 2,
+            base: 0,
+            behind: Vec::new(),
         })
     }
 
@@ -153,8 +165,40 @@ impl Screen {
         }
     }
 
+    /// Shows a frame: `canvas` with what changed in it since the last one.
+    pub fn present(&mut self, canvas: &Canvas, damage: Vec<Rect>) {
+        if damage.is_empty() {
+            return;
+        }
+        if self.double {
+            self.base = self.height - self.base; // the hidden picture
+        }
+        let behind = core::mem::take(&mut self.behind);
+        for r in behind.iter().chain(&damage) {
+            self.put_rect(
+                canvas,
+                r.x as usize,
+                r.y as usize,
+                r.w as usize,
+                r.h as usize,
+            );
+        }
+        if self.double {
+            let mut var = [0u8; 160];
+            var[20..24].copy_from_slice(&(self.base as u32).to_le_bytes());
+            if sys::ioctl(self.fd, FBIOPAN_DISPLAY, var.as_mut_ptr() as usize).is_err() {
+                // Back to one picture, whole.
+                self.double = false;
+                self.base = 0;
+                self.put_rect(canvas, 0, 0, self.width, self.height);
+            } else {
+                self.behind = damage;
+            }
+        }
+    }
+
     /// Writes the rectangle (`x`, `y`, `w`, `h`) of `canvas` to the screen.
-    pub fn put_rect(&mut self, canvas: &Canvas, x: usize, y: usize, w: usize, h: usize) {
+    fn put_rect(&mut self, canvas: &Canvas, x: usize, y: usize, w: usize, h: usize) {
         let x1 = (x + w).min(self.width).min(canvas.width);
         let y1 = (y + h).min(self.height).min(canvas.height);
         if x >= x1 || y >= y1 {
@@ -173,7 +217,11 @@ impl Screen {
                     self.bytes.extend_from_slice(&[px[2], px[1], px[0], 0]);
                 }
             }
-            pwrite(self.fd, &self.bytes, (row * self.pitch + x * 4) as u64);
+            pwrite(
+                self.fd,
+                &self.bytes,
+                ((self.base + row) * self.pitch + x * 4) as u64,
+            );
             row = end;
         }
     }

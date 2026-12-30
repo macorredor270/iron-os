@@ -60,8 +60,10 @@ fn main() {
     user_build::pack_arch_initramfs(
         &repo_root,
         &out_dir,
-        "x86_64-unknown-none",
-        "-C linker=rust-lld -C relocation-model=static -C link-arg=-static -C link-arg=--image-base=0x400000 -C link-arg=-zmax-page-size=0x1000 -C link-arg=-znoexecstack",
+        // Not `x86_64-unknown-none`: that one emulates floating point and has no SSE,
+        // which made drawing and JavaScript several times slower.
+        "x86_64-unknown-linux-gnu",
+        "-C linker=rust-lld -C linker-flavor=ld.lld -C relocation-model=static -C link-arg=-nostdlib -C link-arg=-static -C link-arg=--image-base=0x400000 -C link-arg=-zmax-page-size=0x1000 -C link-arg=-znoexecstack",
         &extra_bins,
     );
 }

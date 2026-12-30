@@ -285,6 +285,8 @@ pub fn serve(loader: &mut VfsLoader, path: &str) -> Result<i32, String> {
     // into it.
     let up = sys::fcntl(1, F_DUPFD_CLOEXEC, 3).map_err(|e| err("fcntl", e))?;
     sys::dup2(2, 1).map_err(|e| err("dup2", e))?;
+    // The pointer and the windows go before what a page computes.
+    let _ = sys::nice(5);
     let mut inbox = Inbox::default();
     let mut page: Option<remote::Page> = None;
     let mut wait = None;

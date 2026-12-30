@@ -377,6 +377,8 @@ fn map_number(number: u64) -> Sys {
         90 => Sys::Chmod,
         91 => Sys::Fchmod,
         95 => Sys::Umask,
+        140 => Sys::Getpriority,
+        141 => Sys::Setpriority,
         217 => Sys::Getdents64,
         257 => Sys::Openat,
         258 => Sys::Mkdirat,

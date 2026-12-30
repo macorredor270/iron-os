@@ -221,6 +221,8 @@ fn map_number(number: u64) -> Sys {
         44 => Sys::Fstatfs,
         88 => Sys::Utimensat,
         166 => Sys::Umask,
+        141 => Sys::Getpriority,
+        140 => Sys::Setpriority,
         276 => Sys::Renameat2,
         414 => Sys::PpollTime64,
         439 => Sys::Faccessat,

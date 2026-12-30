@@ -94,6 +94,16 @@ pub struct Adapter {
     pub info: Info,
     /// Switches between the graphics mode (true) and the text console.
     pub set_graphics: fn(bool),
+    /// Shows the picture that starts at a row of the mapped memory, whole and
+    /// at once. `None` when there is room for one picture only.
+    pub show_row: Option<fn(u32)>,
+}
+
+impl Adapter {
+    /// Pictures that fit in the mapped memory.
+    fn pictures(&self) -> u32 {
+        if self.show_row.is_some() { 2 } else { 1 }
+    }
 }
 
 struct State {
@@ -119,6 +129,25 @@ pub fn register(adapter: Adapter) {
 
 pub fn info() -> Option<Info> {
     FB.lock().adapter.map(|a| a.info)
+}
+
+/// `FBIOPAN_DISPLAY`: shows the picture that starts at `row`.
+pub fn pan(row: u32) -> bool {
+    let st = FB.lock();
+    match st.adapter {
+        Some(a) if st.users > 0 && row <= (a.pictures() - 1) * a.info.height => {
+            if let Some(show) = a.show_row {
+                show(row);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Rows of video memory, for `yres_virtual`.
+fn virtual_rows(i: Info) -> u32 {
+    i.height * FB.lock().adapter.map_or(1, |a| a.pictures())
 }
 
 /// A descriptor of `/dev/fb0` was opened.
@@ -151,7 +180,7 @@ pub fn release() {
 pub fn write(offset: u64, data: &[u8]) -> usize {
     let st = FB.lock();
     let Some(a) = st.adapter else { return 0 };
-    let size = a.info.pitch as u64 * a.info.height as u64;
+    let size = a.info.pitch as u64 * a.info.height as u64 * u64::from(a.pictures());
     if offset >= size {
         return 0;
     }
@@ -182,7 +211,7 @@ pub fn var_screeninfo(i: Info) -> [u8; 160] {
     put(0, i.width);
     put(4, i.height);
     put(8, i.width); // xres_virtual
-    put(12, i.height);
+    put(12, virtual_rows(i));
     put(24, 32); // bits_per_pixel
     // red, green, blue, transp bitfields: offset, length, msb_right.
     put(32, 16);
@@ -203,10 +232,11 @@ pub fn fix_screeninfo(i: Info, word: usize) -> alloc::vec::Vec<u8> {
     let mut v = alloc::vec![0u8; if word == 8 { 80 } else { 68 }];
     v[..8].copy_from_slice(b"IRON fb\0");
     let p = if word == 8 { 24 } else { 20 }; // after id[16] + smem_start
-    let len = i.pitch * i.height;
+    let len = i.pitch * virtual_rows(i);
     v[p..p + 4].copy_from_slice(&len.to_le_bytes());
     // type = 0 (FB_TYPE_PACKED_PIXELS), visual = 2 (FB_VISUAL_TRUECOLOR).
     v[p + 12..p + 16].copy_from_slice(&2u32.to_le_bytes());
+    v[p + 18..p + 20].copy_from_slice(&1u16.to_le_bytes()); // ypanstep
     v[p + 24..p + 28].copy_from_slice(&i.pitch.to_le_bytes()); // after the pan/wrap steps and padding
     v
 }
@@ -457,6 +487,8 @@ pub mod x86 {
 
     static WIDTH: AtomicU32 = AtomicU32::new(super::DEFAULT_MODE.0);
     static HEIGHT: AtomicU32 = AtomicU32::new(super::DEFAULT_MODE.1);
+    /// Whether video memory holds two pictures.
+    static DOUBLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
     /// The VGA text console (characters and the font in planes 0–2) lives in
     /// the first 256 KiB of video memory and must survive graphics mode, so
@@ -504,7 +536,10 @@ pub mod x86 {
                 HEIGHT.store(height, Ordering::Relaxed);
                 let pitch = u64::from(width) * 4;
                 let offset = u64::from(skip_rows(width)) * pitch;
-                return Some((bar, offset + pitch * u64::from(height), offset));
+                let double = offset + 2 * pitch * u64::from(height) <= vram;
+                DOUBLE.store(double, Ordering::Relaxed);
+                let pictures = if double { 2 } else { 1 };
+                return Some((bar, offset + pictures * pitch * u64::from(height), offset));
             }
         }
         None
@@ -609,7 +644,7 @@ pub mod x86 {
             dispi_write(2, height as u16);
             dispi_write(3, 32);
             dispi_write(6, width as u16); // virtual width
-            dispi_write(7, (height + skip) as u16);
+            dispi_write(7, (height * 2 + skip) as u16);
             dispi_write(4, 0x01 | 0x40); // enabled, linear framebuffer
             // Offsets after enabling (enabling resets them).
             dispi_write(8, 0);
@@ -620,6 +655,15 @@ pub mod x86 {
                 vga_restore(&st);
             }
         }
+    }
+
+    /// The picture shown changes between two frames of the display.
+    pub fn show_row() -> Option<fn(u32)> {
+        fn show(row: u32) {
+            let skip = skip_rows(WIDTH.load(Ordering::Relaxed));
+            dispi_write(9, (skip + row) as u16);
+        }
+        DOUBLE.load(Ordering::Relaxed).then_some(show as fn(u32))
     }
 
     pub fn info() -> Info {

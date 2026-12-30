@@ -157,6 +157,8 @@ pub enum Sys {
     Fchmod,
     Fchmodat,
     Umask,
+    Getpriority,
+    Setpriority,
     Fsync,
     Statfs,
     Fstatfs,
@@ -964,6 +966,11 @@ fn reboot(process: &Process, args: [u64; 6]) -> i64 {
     -crate::errno::EIO
 }
 
+/// `PRIO_PROCESS` of the calling thread.
+fn own_priority(args: &[u64; 6]) -> bool {
+    args[0] == 0 && (args[1] == 0 || args[1] == u64::from(crate::sched::current_id()))
+}
+
 /// Executes one generic system call.
 pub fn dispatch(
     process: &mut Process,
@@ -1078,6 +1085,14 @@ pub fn dispatch(
         Sys::Chmod => files::fchmodat(process, user, CWD, args[0], args[1]),
         Sys::Fchmod => files::fchmod(process, args[0], args[1]),
         Sys::Fchmodat => files::fchmodat(process, user, args[0], args[1], args[2]),
+        // Only for the caller itself, which is all a program needs to step back.
+        // The kernel answers 20 - nice, so that it is never negative.
+        Sys::Getpriority if own_priority(&args) => 20 - i64::from(crate::sched::nice()),
+        Sys::Setpriority if own_priority(&args) => {
+            crate::sched::set_nice((args[2] as i32).clamp(-20, 19) as i8);
+            0
+        }
+        Sys::Getpriority | Sys::Setpriority => -ENOSYS,
         Sys::Umask => {
             let mut fs = process.fs.lock();
             let old = core::mem::replace(&mut fs.umask, args[0] as u32 & 0o777);
@@ -1223,9 +1238,18 @@ pub fn dispatch(
             } else if files::is_framebuffer(process, args[0]) {
                 const FBIOGET_VSCREENINFO: u64 = 0x4600;
                 const FBIOGET_FSCREENINFO: u64 = 0x4602;
+                const FBIOPAN_DISPLAY: u64 = 0x4606;
                 let Some(info) = crate::fb::info() else {
                     return Outcome::Return(-ENODEV);
                 };
+                if args[1] == FBIOPAN_DISPLAY {
+                    let mut var = [0u8; 24];
+                    if !user.copy_from_user(args[2], &mut var) {
+                        return Outcome::Return(-EFAULT);
+                    }
+                    let y = u32::from_le_bytes([var[20], var[21], var[22], var[23]]);
+                    return Outcome::Return(if crate::fb::pan(y) { 0 } else { -EINVAL });
+                }
                 let bytes = match args[1] {
                     FBIOGET_VSCREENINFO => crate::fb::var_screeninfo(info).to_vec(),
                     FBIOGET_FSCREENINFO => crate::fb::fix_screeninfo(info, user.word()),

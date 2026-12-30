@@ -66,15 +66,133 @@ macro_rules! entry {
             $crate::panic_abort(info)
         }
 
-        #[cfg(target_arch = "x86")]
+        #[cfg(any(target_arch = "x86", all(target_arch = "x86_64", target_os = "linux")))]
         #[unsafe(no_mangle)]
         extern "C" fn _Unwind_Resume() -> ! {
             $crate::sys::exit_group(101)
         }
 
-        #[cfg(target_arch = "x86")]
+        #[cfg(any(target_arch = "x86", all(target_arch = "x86_64", target_os = "linux")))]
         #[unsafe(no_mangle)]
         extern "C" fn rust_eh_personality() {}
+
+        /// The Linux target, whose programs may use SSE, expects these from libc.
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        mod __iron_rt_x86_64_mem {
+            use core::arch::asm;
+
+            /// Copies `T` at both ends, which overlap in the middle.
+            ///
+            /// # Safety
+            /// `n` bytes valid at both pointers, `size_of::<T>() <= n <= 2 * size_of::<T>()`.
+            #[inline(always)]
+            unsafe fn ends<T: Copy>(d: *mut u8, s: *const u8, n: usize) {
+                let last = n - size_of::<T>();
+                // SAFETY: both reads and writes stay within the `n` bytes.
+                unsafe {
+                    let (a, b) = (s.cast::<T>().read_unaligned(), s.add(last).cast::<T>().read_unaligned());
+                    d.cast::<T>().write_unaligned(a);
+                    d.add(last).cast::<T>().write_unaligned(b);
+                }
+            }
+
+            /// Any overlap is fine: everything is read before it is written.
+            #[inline(always)]
+            unsafe fn short(d: *mut u8, s: *const u8, n: usize) {
+                // SAFETY: the caller's `n <= 32` bytes, by size.
+                unsafe {
+                    match n {
+                        0 => {}
+                        1 => d.write(s.read()),
+                        2..=3 => ends::<u16>(d, s, n),
+                        4..=7 => ends::<u32>(d, s, n),
+                        8..=15 => ends::<u64>(d, s, n),
+                        _ => ends::<[u64; 2]>(d, s, n),
+                    }
+                }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+                // SAFETY: the caller gives `n` valid bytes at both pointers (C contract).
+                unsafe {
+                    if n <= 32 {
+                        short(d, s, n);
+                    } else {
+                        asm!("rep movsb", inout("rcx") n => _, inout("rdi") d => _,
+                            inout("rsi") s => _, options(nostack, preserves_flags));
+                    }
+                }
+                d
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+                // SAFETY: as in `memcpy`; the copy goes down when `d` is inside the source.
+                unsafe {
+                    if n <= 32 {
+                        short(d, s, n);
+                    } else if (d as usize).wrapping_sub(s as usize) >= n {
+                        memcpy(d, s, n);
+                    } else {
+                        let words = n / 8;
+                        asm!("std", "rep movsb", "sub rsi, 7", "sub rdi, 7",
+                            "mov rcx, {words}", "rep movsq", "cld",
+                            words = in(reg) words, inout("rcx") n % 8 => _,
+                            inout("rdi") d.add(n - 1) => _, inout("rsi") s.add(n - 1) => _,
+                            options(nostack));
+                    }
+                }
+                d
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn memset(d: *mut u8, value: i32, n: usize) -> *mut u8 {
+                // SAFETY: the caller gives `n` writable bytes.
+                unsafe {
+                    asm!("rep stosb", inout("rcx") n => _, inout("rdi") d => _,
+                        in("al") value as u8, options(nostack, preserves_flags));
+                }
+                d
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+                let mut i = 0;
+                // SAFETY: every read is below `n`.
+                unsafe {
+                    while i + 8 <= n
+                        && a.add(i).cast::<u64>().read_unaligned() == b.add(i).cast::<u64>().read_unaligned()
+                    {
+                        i += 8;
+                    }
+                    while i < n {
+                        let (x, y) = (a.add(i).read(), b.add(i).read());
+                        if x != y {
+                            return i32::from(x) - i32::from(y);
+                        }
+                        i += 1;
+                    }
+                }
+                0
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+                // SAFETY: same contract.
+                unsafe { memcmp(a, b, n) }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+                let mut n = 0;
+                // SAFETY: the caller's string ends with a zero.
+                while unsafe { s.add(n).read_volatile() } != 0 {
+                    n += 1;
+                }
+                n
+            }
+        }
 
         #[cfg(target_arch = "x86")]
         mod __iron_rt_x86_mem {

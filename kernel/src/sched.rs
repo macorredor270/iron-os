@@ -91,8 +91,37 @@ struct Thread {
     user_ticks: u64,
     system_ticks: u64,
     idle: bool,
+    /// Ticks run since the thread last woke up; below [`BURST_MS`] it goes
+    /// before threads that only compute (unless it is nice).
+    burst: u64,
+    /// Ticks run since the thread was last switched to.
+    slice: u64,
+    /// As in Linux; above 0 the thread never goes first.
+    nice: i8,
     kernel_stack_top: usize,
     address_space: usize,
+}
+
+/// How long a thread that just woke up keeps going first.
+const BURST_MS: u64 = 12;
+/// Turn of a thread when others compute too.
+const SLICE_MS: u64 = 4;
+
+impl Thread {
+    /// Ends a wait.
+    fn rouse(&mut self) {
+        self.state = State::Ready;
+        self.burst = 0;
+    }
+
+    fn expired(&self, ticks: u64) -> bool {
+        matches!(self.state, State::Sleeping { until } if until <= ticks)
+            || matches!(self.state, State::Blocked { deadline: Some(until), .. } if until <= ticks)
+    }
+
+    fn urgent(&self, hz: u64) -> bool {
+        !self.idle && self.nice <= 0 && self.burst * 1000 < BURST_MS * hz
+    }
 }
 
 struct Scheduler {
@@ -165,6 +194,9 @@ pub fn init(arch: ArchOps, hz: u64) {
         user_ticks: 0,
         system_ticks: 0,
         idle: false,
+        burst: 0,
+        slice: 0,
+        nice: 0,
         kernel_stack_top: 0,
         address_space: 0,
     });
@@ -198,6 +230,7 @@ pub fn spawn(name: &str, entry: fn(usize), argument: usize) -> ThreadId {
     let stack_pointer = (ops().prepare)(top, entry, argument);
     with_scheduler(|scheduler| {
         let id = scheduler.next_id;
+        let nice = scheduler.threads[scheduler.current].nice; // inherited
         scheduler.next_id += 1;
         scheduler.threads.push(Box::new(Thread {
             id,
@@ -209,6 +242,9 @@ pub fn spawn(name: &str, entry: fn(usize), argument: usize) -> ThreadId {
             user_ticks: 0,
             system_ticks: 0,
             idle: false,
+            burst: 0,
+            slice: 0,
+            nice,
             kernel_stack_top: top,
             address_space: 0,
         }));
@@ -232,18 +268,25 @@ impl Scheduler {
 
         let ticks = self.ticks;
         for thread in self.threads.iter_mut() {
-            let expired = matches!(thread.state, State::Sleeping { until } if until <= ticks)
-                || matches!(thread.state, State::Blocked { deadline: Some(until), .. } if until <= ticks);
-            if expired {
-                thread.state = State::Ready;
+            if thread.expired(ticks) {
+                thread.rouse();
             }
         }
 
         let count = self.threads.len();
         let runnable = |thread: &Thread| matches!(thread.state, State::Ready | State::Running);
-        let next = (1..=count)
-            .map(|offset| (self.current + offset) % count)
-            .find(|&index| runnable(&self.threads[index]) && !self.threads[index].idle)
+        let turn = || (1..=count).map(|offset| (self.current + offset) % count);
+        // Every fourth tick everyone has a turn, so that threads which keep
+        // waking up cannot starve the others.
+        let fair = ticks % 4 == 0;
+        let next = turn()
+            .find(|&index| {
+                let thread = &self.threads[index];
+                !fair && runnable(thread) && thread.urgent(self.hz)
+            })
+            .or_else(|| {
+                turn().find(|&index| runnable(&self.threads[index]) && !self.threads[index].idle)
+            })
             .or_else(|| {
                 (0..count).find(|&index| runnable(&self.threads[index]) && self.threads[index].idle)
             })?;
@@ -254,6 +297,7 @@ impl Scheduler {
             self.threads[self.current].state = State::Ready;
         }
         self.threads[next].state = State::Running;
+        self.threads[next].slice = 0;
         let save: *mut usize = &mut self.threads[self.current].stack_pointer;
         let load = self.threads[next].stack_pointer;
         let (stack_top, space) = (
@@ -263,6 +307,18 @@ impl Scheduler {
         self.current = next;
         Some((save, load, stack_top, space))
     }
+}
+
+/// Niceness of the current thread, -20..=19.
+pub fn nice() -> i8 {
+    with_scheduler(|scheduler| scheduler.threads[scheduler.current].nice)
+}
+
+pub fn set_nice(nice: i8) {
+    with_scheduler(|scheduler| {
+        let current = scheduler.current;
+        scheduler.threads[current].nice = nice.clamp(-20, 19);
+    });
 }
 
 /// Gives up the CPU if another thread is ready.
@@ -310,8 +366,16 @@ fn account_tick(user_mode: bool) {
         thread.system_ticks += 1;
     }
     scheduler.cpu_ticks[kind] += 1;
+    thread.burst += 1;
+    thread.slice += 1;
+    let over = thread.idle || thread.slice * 1000 >= SLICE_MS * scheduler.hz;
+    let (ticks, hz) = (scheduler.ticks, scheduler.hz);
+    // Someone who waited goes first, now and not at the end of the turn.
+    let called = scheduler.threads.iter().enumerate().any(|(i, t)| {
+        i != current && (t.expired(ticks) || t.state == State::Ready && t.urgent(hz))
+    });
     drop(guard);
-    if preemption_allowed() {
+    if (over || called) && preemption_allowed() {
         schedule();
     }
 }
@@ -541,7 +605,7 @@ pub fn wake_thread(id: ThreadId) {
         if let Some(thread) = scheduler.threads.iter_mut().find(|thread| thread.id == id)
             && matches!(thread.state, State::Blocked { .. })
         {
-            thread.state = State::Ready;
+            thread.rouse();
         }
     });
 }
@@ -578,7 +642,7 @@ pub fn wake_limit_bits(channel: usize, limit: usize, mask: u64) -> usize {
                 && waiting == channel
                 && bits & mask != 0
             {
-                thread.state = State::Ready;
+                thread.rouse();
                 count += 1;
             }
         }
@@ -608,7 +672,7 @@ pub fn requeue(from: usize, to: usize, wake: usize, move_count: usize) -> (usize
                 continue;
             }
             if woken < wake {
-                thread.state = State::Ready;
+                thread.rouse();
                 woken += 1;
             } else if moved < move_count {
                 thread.state = State::Blocked {
@@ -781,6 +845,10 @@ mod tests {
             user_ticks: 0,
             system_ticks: 0,
             idle,
+            // Plain round robin unless a test says otherwise.
+            burst: u64::MAX / 1000,
+            slice: 0,
+            nice: 0,
             kernel_stack_top: 0,
             address_space: 0,
         })
@@ -820,6 +888,31 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn who_waited_goes_before_who_computes() {
+        let mut s = scheduler(std::vec![
+            thread(0, State::Running, false),
+            thread(1, State::Ready, true),
+            thread(2, State::Ready, false),
+            thread(3, State::Sleeping { until: 1 }, false),
+            thread(4, State::Sleeping { until: 1 }, false),
+        ]);
+        s.hz = 1000;
+        s.threads[3].nice = 5;
+        s.ticks = 1;
+        let (_, load, _, _) = s.pick_next().unwrap();
+        assert_eq!(load, 0x4000);
+        // Its burst is over: round robin again.
+        s.threads[4].burst = super::BURST_MS;
+        let (_, load, _, _) = s.pick_next().unwrap();
+        assert_eq!(load, 0);
+        // And a fair tick ignores who is urgent.
+        s.threads[4].rouse();
+        s.ticks = 4;
+        let (_, load, _, _) = s.pick_next().unwrap();
+        assert_eq!(load, 0x2000);
     }
 
     #[test]

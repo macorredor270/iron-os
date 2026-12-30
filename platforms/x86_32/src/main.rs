@@ -538,11 +538,13 @@ fn start_graphics() {
                         base: (base + offset) as usize,
                         info: iron_core::fb::x86::info(),
                         set_graphics: iron_core::fb::x86::bga_set_graphics,
+                        show_row: iron_core::fb::x86::show_row(),
                     });
                     let mode = iron_core::fb::x86::info();
                     puts(&alloc::format!(
                         "[OK] Framebuffer: QEMU/Bochs display {}x{}x32 as /dev/fb0\n",
-                        mode.width, mode.height
+                        mode.width,
+                        mode.height
                     ));
                 }
                 None => puts("[FAIL] Framebuffer: cannot map video memory\n"),

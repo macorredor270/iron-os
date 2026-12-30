@@ -207,6 +207,7 @@ pub unsafe fn register(
             pitch: fb.pitch,
         },
         set_graphics,
+        show_row: None,
     });
     // Too small for 80x25: the desktop still works, the text stays on serial.
     if scale > 0 {

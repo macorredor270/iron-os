@@ -560,10 +560,12 @@ fn start_network() {
                 base,
                 info,
                 set_graphics: iron_core::fb::ramfb::set_graphics,
+                show_row: None,
             });
             puts(&alloc::format!(
                 "[OK] Framebuffer: QEMU ramfb {}x{}x32 as /dev/fb0\n",
-                info.width, info.height
+                info.width,
+                info.height
             ));
         }
         Err(message) => {

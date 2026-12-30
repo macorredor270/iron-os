@@ -192,6 +192,7 @@ mod nr {
     pub const CHDIR: usize = 80;
     pub const GETPPID: usize = 110;
     pub const SETSID: usize = 112;
+    pub const SETPRIORITY: usize = 141;
     pub const SETPGID: usize = 109;
     pub const GETPGID: usize = 121;
     pub const GETSID: usize = 124;
@@ -238,6 +239,7 @@ mod nr {
     pub const IOCTL: usize = 54;
     pub const GETPPID: usize = 64;
     pub const SETSID: usize = 66;
+    pub const SETPRIORITY: usize = 97;
     pub const SETPGID: usize = 57;
     pub const GETPGID: usize = 132;
     pub const GETSID: usize = 147;
@@ -336,6 +338,7 @@ mod nr {
     pub const GETPGID: usize = 155;
     pub const GETSID: usize = 156;
     pub const SETSID: usize = 157;
+    pub const SETPRIORITY: usize = 140;
     pub const FUTEX: usize = 98;
     pub const EVENTFD2: usize = 19;
     pub const EPOLL_PWAIT: usize = 22;
@@ -1515,6 +1518,13 @@ pub fn setsid() -> Result<usize, i64> {
     // SAFETY: raw Linux syscall with the ABI number for this arch; pointer arguments refer to
     // live buffers sized as the syscall expects.
     check(unsafe { syscall1(nr::SETSID, 0) })
+}
+
+/// Sets the niceness of the calling thread; children inherit it.
+pub fn nice(value: i32) -> Result<usize, i64> {
+    // SAFETY: raw Linux syscall with the ABI number for this arch; all arguments are plain
+    // integers.
+    check(unsafe { syscall3(nr::SETPRIORITY, 0, 0, value as usize) })
 }
 
 /// Calls `wait4` with an explicit user virtual address for the status word.
