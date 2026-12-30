@@ -336,7 +336,8 @@ pub struct SignalInfo {
 /// so another process can queue one without borrowing the target context.
 #[derive(Clone, Debug)]
 pub struct SignalState {
-    pub actions: [SignalAction; 64],
+    /// Shared by the threads of a group (`CLONE_SIGHAND`).
+    pub actions: Arc<SpinLock<[SignalAction; 64]>>,
     pub blocked: u64,
     /// Alternate stack, and how many handlers are currently running on it.
     pub alt_stack: Option<AltStack>,
@@ -346,7 +347,7 @@ pub struct SignalState {
 impl Default for SignalState {
     fn default() -> Self {
         Self {
-            actions: [SignalAction::default(); 64],
+            actions: Arc::new(SpinLock::new([SignalAction::default(); 64])),
             blocked: 0,
             alt_stack: None,
             alt_stack_depth: 0,
@@ -357,7 +358,7 @@ impl Default for SignalState {
 impl SignalState {
     pub fn ignored_mask(&self) -> u64 {
         let mut ignored = 0u64;
-        for (index, action) in self.actions.iter().enumerate() {
+        for (index, action) in self.actions.lock().iter().enumerate() {
             if action.handler == 1
                 || (action.handler == 0 && matches!(index + 1, 17 | 18 | 23 | 28 | 29))
             {
@@ -367,13 +368,38 @@ impl SignalState {
         ignored
     }
 
+    /// A private copy of the dispositions, for a child that does not share them.
+    pub fn unshare_actions(&mut self) {
+        let copy = *self.actions.lock();
+        self.actions = Arc::new(SpinLock::new(copy));
+    }
+
     pub fn reset_caught_on_exec(&mut self) {
-        for action in &mut self.actions {
+        self.unshare_actions();
+        for action in self.actions.lock().iter_mut() {
             if action.handler > 1 {
                 *action = SignalAction::default();
             }
         }
     }
+}
+
+/// Where the heap ends and where the next anonymous mapping goes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mm {
+    pub brk_start: u64,
+    pub brk_end: u64,
+    /// Next address handed out by `mmap(NULL, ...)`, growing down.
+    pub mmap_top: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FsState {
+    /// Working directory (0 means the root).
+    pub cwd: crate::vfs::Ino,
+    /// Set while the working directory is inside `/proc`.
+    pub proc_cwd: Option<String>,
+    pub umask: u32,
 }
 
 /// Per-process state the generic syscalls need.
@@ -383,18 +409,13 @@ pub struct Process {
     /// Thread group ID (`getpid`). Equal to `pid` for a single-threaded
     /// process; every thread of a group shares it.
     pub tgid: u32,
-    pub brk_start: u64,
-    pub brk_end: u64,
-    /// Next address handed out by `mmap(NULL, ...)`, growing down.
-    pub mmap_top: u64,
+    /// Shared by the threads of an address space.
+    pub mm: Arc<SpinLock<Mm>>,
     pub exit_code: Option<i32>,
     /// Open descriptors.
     pub files: Arc<SpinLock<Files>>,
-    /// Working directory (0 means the root).
-    pub cwd: crate::vfs::Ino,
-    /// Set while the working directory is inside `/proc`.
-    pub proc_cwd: Option<String>,
-    pub umask: u32,
+    /// Shared by the threads of a group (`CLONE_FS`).
+    pub fs: Arc<SpinLock<FsState>>,
     /// Who this thread is; shared until one side changes it.
     pub cred: alloc::sync::Arc<crate::cred::Cred>,
     /// Path reported by `/proc/self/exe`.
@@ -424,8 +445,11 @@ impl Process {
             pid,
             tgid: pid,
             files: Arc::new(SpinLock::new(Files::standard())),
-            cwd: crate::vfs::ROOT,
-            umask: 0o022,
+            fs: Arc::new(SpinLock::new(FsState {
+                cwd: crate::vfs::ROOT,
+                proc_cwd: None,
+                umask: 0o022,
+            })),
             executable: String::from(executable),
             ..Default::default()
         }
@@ -766,13 +790,9 @@ fn mmap_inner(
         return -EINVAL;
     };
     let (low, high) = user.user_range();
-    let old_mmap_top = process.mmap_top;
-    // A thread's `mmap_top` is not shared with its siblings even though the
-    // address space is: choose a range that is really free and retry lower if
-    // another thread took it first.
     let mut attempt = 0;
-    let target = loop {
-        let target = if flags & MAP_FIXED != 0 {
+    let (target, old_mmap_top) = loop {
+        let (target, old_mmap_top) = if flags & MAP_FIXED != 0 {
             if address % PAGE != 0
                 || address < low
                 || address.checked_add(length).is_none_or(|e| e > high)
@@ -780,12 +800,15 @@ fn mmap_inner(
                 return -EINVAL;
             }
             user.unmap(address, length);
-            address
+            (address, 0)
         } else {
-            let Some(heap_guard_end) = process.brk_end.checked_add(PAGE) else {
+            // The cursor is shared by the threads: the range is claimed under
+            // the lock, before this syscall can be preempted.
+            let mut mm = process.mm.lock();
+            let Some(heap_guard_end) = mm.brk_end.checked_add(PAGE) else {
                 return -ENOMEM;
             };
-            let Some(mut start) = process.mmap_top.checked_sub(length) else {
+            let Some(mut start) = mm.mmap_top.checked_sub(length) else {
                 return -ENOMEM;
             };
             loop {
@@ -812,8 +835,7 @@ fn mmap_inner(
                     }
                 }
             }
-            process.mmap_top = start;
-            start
+            (start, core::mem::replace(&mut mm.mmap_top, start))
         };
         // Reserve address space without physical frames: V8 and other runtimes
         // reserve hundreds of MiB before committing a single page. Pages turn
@@ -827,26 +849,29 @@ fn mmap_inner(
             !anonymous || protection & PROT_WRITE != 0,
             anonymous && protection & PROT_EXEC != 0,
         ) {
-            if anonymous {
-                return target as i64;
-            }
-            break target;
+            break (target, old_mmap_top);
         }
+        // Taken meanwhile (another thread's MAP_FIXED): look further down.
         if flags & MAP_FIXED != 0 || attempt == 3 {
-            if flags & MAP_FIXED == 0 {
-                process.mmap_top = old_mmap_top;
-            }
             return -ENOMEM;
         }
         attempt += 1;
-        process.mmap_top = target;
     };
+    // Gives the claimed range back when the mapping fails and nothing was
+    // claimed below it meanwhile.
+    let give_back = |mm: &SpinLock<Mm>| {
+        let mut mm = mm.lock();
+        if flags & MAP_FIXED == 0 && mm.mmap_top == target {
+            mm.mmap_top = old_mmap_top;
+        }
+    };
+    if anonymous {
+        return target as i64;
+    }
     // Populate privately writable pages first so file bytes can be copied;
     // then apply the requested W^X protection to the complete mapping.
     if !user.map_anonymous(target, length, true, false) {
-        if flags & MAP_FIXED == 0 {
-            process.mmap_top = old_mmap_top;
-        }
+        give_back(&process.mm);
         return -ENOMEM;
     }
     if !anonymous {
@@ -863,9 +888,7 @@ fn mmap_inner(
             );
             if count < 0 {
                 user.unmap(target, length);
-                if flags & MAP_FIXED == 0 {
-                    process.mmap_top = old_mmap_top;
-                }
+                give_back(&process.mm);
                 return count;
             }
             if count == 0 {
@@ -885,32 +908,29 @@ fn mmap_inner(
         protection & PROT_EXEC != 0,
     ) {
         user.unmap(target, length);
-        if flags & MAP_FIXED == 0 {
-            process.mmap_top = old_mmap_top;
-        }
+        give_back(&process.mm);
         return -ENOMEM;
     }
     target as i64
 }
 
 fn brk(process: &mut Process, user: &mut dyn UserSpace, requested: u64) -> i64 {
-    if requested == 0 || requested < process.brk_start {
-        return process.brk_end as i64;
+    // Held throughout: the threads of a process move one heap end.
+    let mut mm = process.mm.lock();
+    if requested == 0 || requested < mm.brk_start {
+        return mm.brk_end as i64;
     }
-    let (Some(old_top), Some(new_top)) = (page_round(process.brk_end), page_round(requested))
-    else {
-        return process.brk_end as i64;
+    let (Some(old_top), Some(new_top)) = (page_round(mm.brk_end), page_round(requested)) else {
+        return mm.brk_end as i64;
     };
     if new_top > old_top {
-        if new_top >= process.mmap_top
-            || !user.map_anonymous(old_top, new_top - old_top, true, false)
-        {
-            return process.brk_end as i64;
+        if new_top >= mm.mmap_top || !user.map_anonymous(old_top, new_top - old_top, true, false) {
+            return mm.brk_end as i64;
         }
     } else if new_top < old_top {
         user.unmap(new_top, old_top - new_top);
     }
-    process.brk_end = requested;
+    mm.brk_end = requested;
     requested as i64
 }
 
@@ -1053,8 +1073,8 @@ pub fn dispatch(
         Sys::Fchmod => files::fchmod(process, args[0], args[1]),
         Sys::Fchmodat => files::fchmodat(process, user, args[0], args[1], args[2]),
         Sys::Umask => {
-            let old = process.umask;
-            process.umask = args[0] as u32 & 0o777;
+            let mut fs = process.fs.lock();
+            let old = core::mem::replace(&mut fs.umask, args[0] as u32 & 0o777);
             old as i64
         }
         // Files live in memory; a disk mounted at /mnt is written before returning.
@@ -1779,7 +1799,7 @@ pub fn dispatch(
                 } else {
                     None
                 };
-                let previous = process.signals.actions[signal as usize - 1];
+                let previous = process.signals.actions.lock()[signal as usize - 1];
                 if args[2] != 0 {
                     let mut raw = alloc::vec![0u8; action_size];
                     let write_word = |raw: &mut [u8], offset: usize, value: u64| {
@@ -1798,7 +1818,7 @@ pub fn dispatch(
                     }
                 }
                 if let Some(action) = requested {
-                    process.signals.actions[signal as usize - 1] = action;
+                    process.signals.actions.lock()[signal as usize - 1] = action;
                 }
                 0
             }

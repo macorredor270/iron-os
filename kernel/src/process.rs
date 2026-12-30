@@ -303,6 +303,9 @@ pub struct Context {
     /// (pipes, PTYs) must still see the caller's signal state to return
     /// `EINTR`. `None` outside `linux::dispatch`.
     signal_view: Option<(u32, u64, u64)>,
+    /// What stands in for `process` while a syscall holds it, kept so that
+    /// every syscall does not allocate a fresh set of shared tables.
+    spare: Option<Process>,
 }
 
 static CURRENT: AtomicPtr<Context> = AtomicPtr::new(core::ptr::null_mut());
@@ -771,9 +774,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
     // glibc's fork() passes CHILD_SETTID | CHILD_CLEARTID | SIGCHLD.
     const SUPPORTED: u64 =
         SIGCHLD | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
-    /// The flag set a POSIX thread shares with its group. `CLONE_FS` and
-    /// `CLONE_FILES` are accepted, but the working directory and descriptor
-    /// table stay per-thread copies until descriptor tables are refcounted.
+    /// The flag set a POSIX thread shares with its group.
     const THREAD_FLAGS: u64 =
         CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
     const VFORK_FLAGS: u64 = CLONE_VM | CLONE_VFORK;
@@ -875,24 +876,32 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         cred: context.process.cred.clone(),
         pid: child_pid,
         tgid: child_tgid,
-        brk_start: context.process.brk_start,
-        brk_end: context.process.brk_end,
-        mmap_top: context.process.mmap_top,
+        mm: if is_thread {
+            context.process.mm.clone()
+        } else {
+            Arc::new(SpinLock::new(*context.process.mm.lock()))
+        },
         exit_code: None,
         files: if flags & CLONE_FILES != 0 {
             context.process.files.clone()
         } else {
             Arc::new(SpinLock::new(context.process.files.lock().clone()))
         },
-        cwd: context.process.cwd,
-        umask: context.process.umask,
-        proc_cwd: context.process.proc_cwd.clone(),
+        fs: if flags & CLONE_FS != 0 {
+            context.process.fs.clone()
+        } else {
+            let copy = context.process.fs.lock().clone();
+            Arc::new(SpinLock::new(copy))
+        },
         executable: context.process.executable.clone(),
         controlling_tty: context.process.controlling_tty,
         signals: {
             let mut signals = context.process.signals.clone();
             // A fork child never starts inside a handler on the alternate stack.
             signals.alt_stack_depth = 0;
+            if flags & CLONE_SIGHAND == 0 {
+                signals.unshare_actions();
+            }
             signals
         },
         sandbox: context.process.sandbox.clone(),
@@ -935,6 +944,7 @@ fn sys_fork_clone(context: &mut Context, regs: &UserRegs, args: [u64; 6]) -> i64
         random: (arch.uptime_ns() ^ 0x9e37_79b9_7f4a_7c15 ^ ((child_pid as u64) << 32)) | 1,
         signal_frames: Vec::new(),
         signal_view: None,
+        spare: None,
     });
     let launch = Box::into_raw(Box::new(ForkLaunch {
         context: child_context,
@@ -1357,9 +1367,10 @@ pub fn syscall(sys: Sys, args: [u64; 6], regs: &mut UserRegs) -> SyscallResult {
         context.process.signals.blocked,
         context.process.signals.ignored_mask(),
     ));
-    let mut process = core::mem::take(&mut context.process);
+    let spare = context.spare.take().unwrap_or_default();
+    let mut process = core::mem::replace(&mut context.process, spare);
     let outcome = linux::dispatch(&mut process, context, sys, args);
-    context.process = process;
+    context.spare = Some(core::mem::replace(&mut context.process, process));
     context.signal_view = None;
     match outcome {
         Outcome::Return(value) => {
@@ -1598,17 +1609,19 @@ fn start(argument: usize) {
         }
         Err(_) => return fail_pid(launch.pid, "out of memory", 127),
     };
-    let mut process = Process {
-        brk_start: loaded.brk,
-        brk_end: loaded.brk,
-        mmap_top: loaded.mmap_top,
+    let process = Process {
+        mm: Arc::new(SpinLock::new(linux::Mm {
+            brk_start: loaded.brk,
+            brk_end: loaded.brk,
+            mmap_top: loaded.mmap_top,
+        })),
         // Loading the image is the process' first set of major faults.
         majflt: loaded.mapped_pages,
         resident_pages: loaded.mapped_pages,
         peak_pages: loaded.mapped_pages,
         ..Process::new(launch.pid, &launch.executable)
     };
-    process.cwd = launch.cwd;
+    process.fs.lock().cwd = launch.cwd;
     let context = Box::new(Context {
         root: loaded.root,
         address_space: Arc::new(SharedAddressSpace { root: loaded.root }),
@@ -1618,6 +1631,7 @@ fn start(argument: usize) {
         random: seed,
         signal_frames: Vec::new(),
         signal_view: None,
+        spare: None,
     });
     let regs = arch.fresh_regs(loaded.entry, loaded.stack_pointer);
     let kernel_stack_top = sched::set_address_space(Box::into_raw(context) as usize);

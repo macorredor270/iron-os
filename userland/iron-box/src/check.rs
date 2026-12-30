@@ -1167,6 +1167,9 @@ static mut THREAD_TID: i32 = 0;
 static mut THREAD_DONE: i32 = 1;
 static mut THREAD_CHILD_TID: usize = 0;
 static mut THREAD_CHILD_TGID: usize = 0;
+static mut THREAD_BRK: usize = 0;
+
+const SIGUSR2: usize = 12;
 
 extern "C" fn thread_entry() -> ! {
     // SAFETY: only this thread and the joining parent touch these slots, and
@@ -1175,6 +1178,11 @@ extern "C" fn thread_entry() -> ! {
         THREAD_COUNTER += 1;
         THREAD_CHILD_TID = sys::gettid();
         THREAD_CHILD_TGID = sys::getpid();
+        // Process-wide state a thread changes: heap end, directory, signals.
+        THREAD_BRK = sys::brk(sys::brk(0) + 8192);
+    }
+    if sys::chdir("/tmp").is_err() || sys::sigaction(SIGUSR2, 1, 0).is_err() {
+        fail("thread chdir or sigaction failed");
     }
     sys::exit(0)
 }
@@ -1204,6 +1212,9 @@ fn check_threads() {
         | CLONE_PARENT_SETTID
         | CLONE_CHILD_SETTID
         | CLONE_CHILD_CLEARTID;
+    let mut cwd = [0u8; 256];
+    let cwd_length = sys::getcwd(&mut cwd).unwrap_or_else(|_| fail("getcwd failed"));
+    let heap = sys::brk(0);
     let tid = sys::clone_thread(
         flags,
         stack_top,
@@ -1247,6 +1258,25 @@ fn check_threads() {
         fail("the thread reported a different thread-group ID");
     }
     let _ = sys::write_all(1, b"THREAD-CLONE-OK\n");
+
+    let grown = unsafe { THREAD_BRK };
+    if grown != heap + 8192 || sys::brk(0) != grown {
+        fail("brk moved by a thread is not seen by its group");
+    }
+    let mut now = [0u8; 256];
+    if !matches!(sys::getcwd(&mut now), Ok(n) if now[..n] == *b"/tmp\0") {
+        fail("chdir in a thread did not move its group (CLONE_FS)");
+    }
+    // Ignored by the thread: unless shared, the default action kills us here.
+    if sys::kill(sys::getpid() as isize, SIGUSR2).is_err() {
+        fail("kill failed");
+    }
+    let previous = core::str::from_utf8(&cwd[..cwd_length - 1]).unwrap_or("/");
+    if sys::chdir(previous).is_err() || sys::sigaction(SIGUSR2, 0, 0).is_err() {
+        fail("could not restore the directory and SIGUSR2");
+    }
+    sys::brk(heap);
+    let _ = sys::write_all(1, b"THREAD-SHARED-STATE-OK\n");
 }
 
 /// Passes a pipe's write end over a socket pair and writes through the copy.

@@ -258,10 +258,12 @@ impl Sandbox {
             // A bad pointer is EFAULT in the syscall itself, not a policy hit.
             return None;
         };
-        let cwd = crate::vfs::with(|fs| fs.path_of(process.cwd))
-            .and_then(|path| path.ok())
-            .unwrap_or_else(|| "/".into());
-        let cwd = process.proc_cwd.clone().unwrap_or(cwd);
+        let state = process.fs.lock().clone();
+        let cwd = state.proc_cwd.unwrap_or_else(|| {
+            crate::vfs::with(|fs| fs.path_of(state.cwd))
+                .and_then(|path| path.ok())
+                .unwrap_or_else(|| "/".into())
+        });
         let absolute = normalise(&cwd, &path);
         if self.permits_path(&absolute, write) {
             None

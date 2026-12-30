@@ -302,7 +302,8 @@ pub(super) fn bind(
         return Err(EINVAL);
     }
     let node = NEXT.fetch_add(1, Ordering::Relaxed);
-    let (start, mode) = (cwd(process), 0o777 & !process.umask);
+    let umask = process.fs.lock().umask;
+    let (start, mode) = (cwd(process), 0o777 & !umask);
     with_fs(&process.cred, |fs| {
         fs.create(start, &path, Node::Socket(node), mode)
     })

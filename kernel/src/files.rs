@@ -333,7 +333,8 @@ pub fn read_path(user: &mut dyn UserSpace, mut address: u64) -> Result<String, i
 }
 
 fn cwd(process: &Process) -> Ino {
-    if process.cwd == 0 { ROOT } else { process.cwd }
+    let cwd = process.fs.lock().cwd;
+    if cwd == 0 { ROOT } else { cwd }
 }
 
 /// Directory a relative `path` starts from: the working directory or `dirfd`.
@@ -370,7 +371,7 @@ pub fn openat(
         let flags = flags as u32;
         let (o_directory, o_nofollow) = arch_flags(user.stat_layout());
         let start = base(process, dirfd, &path)?;
-        let umask = process.umask;
+        let umask = process.fs.lock().umask;
         let listing = match proc::entry(process, user, &path) {
             Some(proc::Entry::Directory(children)) => Some(
                 // First line: the directory's path, for relative lookups.

@@ -365,7 +365,7 @@ pub(super) fn deliver_pending(
         .lock()
         .take_unblocked_signals(context.process.pid, blocked);
     for (signal, info) in pending {
-        let action = context.process.signals.actions[signal as usize - 1];
+        let action = context.process.signals.actions.lock()[signal as usize - 1];
         if action.handler == 1 {
             continue; // SIG_IGN
         }
@@ -468,7 +468,8 @@ pub(super) fn deliver_pending(
         }
         context.process.signals.blocked &= !UNBLOCKABLE;
         if action.flags & SA_RESETHAND != 0 {
-            context.process.signals.actions[signal as usize - 1] = linux::SignalAction::default();
+            context.process.signals.actions.lock()[signal as usize - 1] =
+                linux::SignalAction::default();
         }
         arch.setup_signal_handler(regs, signal as u64, action.handler, action.restorer, &frame);
         return true; // Linux delivers one handler per return-to-user boundary.
