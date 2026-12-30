@@ -7,11 +7,13 @@
 
 use crate::units::Text;
 use crate::value::Site;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 use core::ops::Range;
 
 /// What [`Op::NameFunction`] puts before a name.
@@ -406,6 +408,7 @@ pub struct Chunk {
     /// Set for a function that compiled code can run: it never pauses, and no
     /// parameter is also an element of `arguments`.
     pub(crate) runs_through: bool,
+    outer: OnceCell<Box<[(u16, u16, bool)]>>,
     pub name: Option<String>,
     /// Where the function starts in its script, in bytes.
     pub at: usize,
@@ -473,7 +476,9 @@ impl Chunk {
                 _ => {}
             }
         }
-        self.named_from_inside(1, &mut keep);
+        for inside in self.inside() {
+            inside.outer().iter().for_each(|&(_, slot, _)| keep(slot));
+        }
         self.registers = (0..self.n_locals)
             .filter(|slot| !captured[*slot as usize])
             .collect();
@@ -498,35 +503,45 @@ impl Chunk {
             .code
             .iter()
             .any(|op| matches!(*op, Op::SetLocal(slot) if given(slot)));
-        self.seen_from_inside(1, &mut |op, slot| {
+        for inside in self.inside() {
             // A function not compiled yet only tells what it names.
-            written |= given(slot) && (slot != 1 || !matches!(op, Op::GetOuter(..)));
-        });
+            let mut names = inside.outer().iter();
+            written |= names.any(|&(_, slot, writes)| given(slot) && (slot != 1 || writes));
+        }
         written
     }
 
-    /// The slots that functions `depth` levels down may reach `depth` or more
-    /// environments up (loop environments only add hops).
-    fn named_from_inside(&self, depth: u16, keep: &mut impl FnMut(u16)) {
-        self.seen_from_inside(depth, &mut |_, slot| keep(slot));
+    /// The functions made in this one.
+    fn inside(&self) -> impl Iterator<Item = &Chunk> {
+        self.constants.iter().filter_map(|constant| match constant {
+            Constant::Function(proto) => Some(&*proto.chunk),
+            _ => None,
+        })
     }
 
-    fn seen_from_inside(&self, depth: u16, see: &mut dyn FnMut(&Op, u16)) {
-        for constant in &self.constants {
-            let Constant::Function(proto) = constant else {
-                continue;
-            };
-            for op in &proto.chunk.code {
-                if let Op::GetOuter(hops, slot)
-                | Op::SetOuter(hops, slot)
-                | Op::IterClose(hops, slot) = *op
-                    && hops >= depth
-                {
-                    see(op, slot);
-                }
+    /// What this function and those inside it name outside of it: how many
+    /// environments up at least (loop environments only add hops), the slot,
+    /// and whether something writes it. Kept, as each function around asks.
+    fn outer(&self) -> &[(u16, u16, bool)] {
+        self.outer.get_or_init(|| {
+            let mut found: Vec<_> = (self.code.iter())
+                .filter_map(|op| match *op {
+                    Op::GetOuter(hops, slot) => Some((hops, slot, false)),
+                    Op::SetOuter(hops, slot) | Op::IterClose(hops, slot) => {
+                        Some((hops, slot, true))
+                    }
+                    _ => None,
+                })
+                .filter(|(hops, ..)| *hops > 0)
+                .collect();
+            for inside in self.inside() {
+                let further = inside.outer().iter().filter(|(hops, ..)| *hops > 1);
+                found.extend(further.map(|&(hops, slot, writes)| (hops - 1, slot, writes)));
             }
-            proto.chunk.seen_from_inside(depth.saturating_add(1), see);
-        }
+            found.sort_unstable();
+            found.dedup();
+            found.into()
+        })
     }
 
     /// Fuses the common sequences into one instruction.
