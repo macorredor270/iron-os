@@ -4,7 +4,7 @@
   'use strict';
   var dom = w.$iron_dom, web = w.$iron_web;
   delete w.$iron_dom;
-  delete w.$iron_web;
+  
   var domError = web.domError, dispatch = web.dispatch, report = web.report, has = web.has;
   var publish = web.publish, absolute = web.pageUrl;
   var getAttr = dom.getAttribute, hasAttr = dom.hasAttribute;

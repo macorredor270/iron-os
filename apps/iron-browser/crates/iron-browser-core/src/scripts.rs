@@ -1859,6 +1859,7 @@ fn new_page(
         ("intl.js", include_str!("intl.js")),
         ("media.js", include_str!("media.js")),
         ("dom.js", include_str!("dom.js")),
+        ("web_extra.js", include_str!("web_extra.js")),
         ("prelude", PRELUDE_JS),
     ] {
         if let Err(error) = engine.eval(code) {
