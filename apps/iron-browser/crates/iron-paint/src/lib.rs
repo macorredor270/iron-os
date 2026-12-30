@@ -701,32 +701,24 @@ impl Canvas {
     }
 
     fn blend_mask(&mut self, left: i32, top: i32, mask: &iron_font::Coverage, color: Color) {
-        let (cw, ch) = (self.width as i32, self.height as i32);
+        let own = Rect {
+            x: left,
+            y: top,
+            w: mask.width as i32,
+            h: mask.height as i32,
+        };
+        let area = intersect(own, self.open_area());
+        if area.w <= 0 {
+            return;
+        }
         let opacity = u32::from(color.a);
-        for my in 0..mask.height {
-            let y = top + my as i32;
-            if y < 0 || y >= ch {
-                continue;
-            }
-            for mx in 0..mask.width {
-                let x = left + mx as i32;
-                if x < 0 || x >= cw {
-                    continue;
-                }
-                if let Some(clip) = self.clip
-                    && (x < clip.x || y < clip.y || x >= clip.x + clip.w || y >= clip.y + clip.h)
-                {
-                    continue;
-                }
-                let a = u32::from(mask.at(mx, my)) * opacity / 255;
-                if a == 0 {
-                    continue;
-                }
-                let i = (y as usize * self.width + x as usize) * 3;
-                for (k, v) in [color.r, color.g, color.b].into_iter().enumerate() {
-                    let below = u32::from(self.pixels[i + k]);
-                    self.pixels[i + k] = ((u32::from(v) * a + below * (255 - a)) / 255) as u8;
-                }
+        for y in area.y..area.y + area.h {
+            let my = (y - top) as usize;
+            let i = (y as usize * self.width + area.x as usize) * 3;
+            let row = &mut self.pixels[i..i + area.w as usize * 3];
+            for (k, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let a = u32::from(mask.at((area.x - left) as usize + k, my)) * opacity / 255;
+                blend_over(pixel, color, a);
             }
         }
     }

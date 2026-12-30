@@ -5,6 +5,7 @@
 //! Front ends only translate their events into [`Event`]s and copy the
 //! [`Canvas`] returned by [`Gui::frame`] to the screen.
 
+use alloc::rc::Rc;
 use crate::scrollers;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -169,7 +170,9 @@ pub struct Gui {
     resize_at: u64,
     /// Selected page text: start and end points in document coordinates.
     selection: Option<((i32, i32), (i32, i32))>,
-    items: Vec<DisplayItem>,
+    items: Rc<Vec<DisplayItem>>,
+    /// The page as it was painted last.
+    page: Option<crate::repaint::Painted>,
     background: Color,
     links: Vec<LinkArea>,
     /// Draw the pointer into the frame (framebuffers have no cursor).
@@ -255,7 +258,8 @@ impl Gui {
             motions: Motions::default(),
             resize_at: 0,
             selection: None,
-            items: Vec::new(),
+            items: Rc::default(),
+            page: None,
             background: WHITE,
             links: Vec::new(),
             draw_pointer: false,
@@ -471,7 +475,7 @@ impl Gui {
         };
         let browser = &self.browser;
         let styles = &self.styles;
-        self.items = iron_paint::build_display_list_with_backgrounds(
+        let mut items = iron_paint::build_display_list_with_backgrounds(
             view,
             &|id| browser.image(id),
             &|key| {
@@ -511,7 +515,7 @@ impl Gui {
                 a: 160,
                 ..Color::rgb(0x80, 0x80, 0x88)
             };
-            let mut bar = |rect| self.items.push(DisplayItem::Rect { rect, color });
+            let mut bar = |rect| items.push(DisplayItem::Rect { rect, color });
             if b.max.1 > 0 {
                 let (from, size) = thumb(h, b.max.1, b.at.1);
                 bar(Rect {
@@ -1012,7 +1016,7 @@ impl Gui {
         if query.is_empty() {
             return out;
         }
-        for item in &self.items {
+        for item in self.items.iter() {
             let DisplayItem::Text { x, y, text, .. } = item else {
                 continue;
             };
@@ -1547,7 +1551,7 @@ impl Gui {
         if (end.1, end.0) < (start.1, start.0) {
             core::mem::swap(&mut start, &mut end);
         }
-        for item in &self.items {
+        for item in self.items.iter() {
             let DisplayItem::Text { x, y, text, .. } = item else {
                 continue;
             };
@@ -1591,6 +1595,11 @@ impl Gui {
         self.browser.message.clone()
     }
 
+    /// Forgets the page as painted: the next frame paints all of it.
+    pub fn repaint(&mut self) {
+        self.page = None;
+    }
+
     /// Paints the whole window.
     pub fn frame(&mut self) -> Canvas {
         self.relayout();
@@ -1605,28 +1614,14 @@ impl Gui {
     pub fn frame_into(&mut self, canvas: &mut Canvas) {
         self.relayout();
         let (w, h) = (self.width, self.height);
-        canvas.fill_rect(Rect { x: 0, y: 0, w, h }, self.background);
-        // Page, translated by the scroll and clipped to the viewport.
-        let view = self.view_height();
-        for item in &self.items {
-            let (iy, ih) = item_span(item);
-            // Clip markers are painted even when their rectangle is out of
-            // view: the items below them still need the clip.
-            let marker = matches!(
-                item,
-                DisplayItem::Clip { .. } | DisplayItem::Mask { .. } | DisplayItem::ClipEnd
-            );
-            if !marker && (iy + ih < self.scroll || iy > self.scroll + view + 1) {
-                continue;
-            }
-            let mut item = item.clone();
-            item.translate(0, -self.scroll);
-            if self.zoom != 100 {
-                scale(&mut item, self.zoom);
-            }
-            item.translate(0, TOP);
-            canvas.paint(core::slice::from_ref(&item));
+        let size = (w, view_height(h));
+        let at = (self.scroll, self.zoom);
+        let old = self.page.take();
+        let page = crate::repaint::Painted::update(old, &self.items, size, at, self.background);
+        if let Some(page) = &page {
+            page.show(canvas, TOP as usize);
         }
+        self.page = page;
         let shade = |canvas: &mut Canvas, rect: Rect, color: Color, a: u8| {
             canvas.fill_rect(self.to_window(rect), Color { a, ..color });
         };
@@ -1706,7 +1701,7 @@ impl Gui {
 }
 
 /// How far each character of a text item advances.
-fn widths(item: &DisplayItem) -> Vec<i32> {
+pub(crate) fn widths(item: &DisplayItem) -> Vec<i32> {
     let DisplayItem::Text {
         text,
         scale,
@@ -1736,7 +1731,7 @@ fn widths(item: &DisplayItem) -> Vec<i32> {
 }
 
 /// Zooms a display item `z` per cent about the origin.
-fn scale(item: &mut DisplayItem, z: i32) {
+pub(crate) fn scale(item: &mut DisplayItem, z: i32) {
     let f = |v: i32| v * z / 100;
     let r = |r: &mut Rect| {
         // Both edges scaled, so that boxes that touch still do.
@@ -1809,7 +1804,7 @@ fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
 }
 
-fn item_span(item: &DisplayItem) -> (i32, i32) {
+pub(crate) fn item_span(item: &DisplayItem) -> (i32, i32) {
     match item {
         DisplayItem::Rect { rect, .. }
         | DisplayItem::RoundRect { rect, .. }

@@ -52,10 +52,13 @@ pub struct Image {
     pub kept: Option<Rc<Scaled>>,
 }
 
-/// An image at the last size asked for twice.
+/// Sizes of an image that are kept at once.
+const MAX_SIZES: usize = 4;
+
+/// An image at the sizes it is shown at.
 #[derive(Debug, Default)]
 pub struct Scaled {
-    last: RefCell<(Size, Option<Rc<Image>>)>,
+    sizes: RefCell<Vec<(Size, Rc<Image>)>>,
 }
 
 impl PartialEq for Scaled {
@@ -99,21 +102,22 @@ impl Vector {
 }
 
 impl Image {
-    /// The copy to draw at `width`x`height`, once it is asked for again, if
-    /// this image keeps one.
+    /// The copy to draw at `width`x`height`, if this image keeps them.
     pub fn scaled(&self, width: usize, height: usize) -> Option<Rc<Image>> {
         let size = (width, height);
-        if size == (self.width, self.height) || width * height > MAX_KEPT {
+        if size == (self.width, self.height) || width.saturating_mul(height) > MAX_KEPT {
             return None;
         }
-        let mut last = self.kept.as_ref()?.last.borrow_mut();
-        if last.0 != size {
-            // While it changes size a copy would serve once.
-            *last = (size, None);
-            return None;
+        let mut sizes = self.kept.as_ref()?.sizes.borrow_mut();
+        if let Some((_, made)) = sizes.iter().find(|(of, _)| *of == size) {
+            return Some(Rc::clone(made));
         }
-        let made = last.1.get_or_insert_with(|| Rc::new(self.resized(size)));
-        Some(Rc::clone(made))
+        if sizes.len() == MAX_SIZES {
+            sizes.remove(0);
+        }
+        let made = Rc::new(self.resized(size));
+        sizes.push((size, Rc::clone(&made)));
+        Some(made)
     }
 
     /// Every pixel the average of those it covers, or between the nearest

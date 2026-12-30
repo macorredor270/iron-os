@@ -181,8 +181,26 @@ fn main() -> ExitCode {
                 for _ in 0..n {
                     let step = std::time::Instant::now();
                     gui.handle(core::gui::Event::Wheel(1), loader);
+                    let handled = step.elapsed();
                     gui.tick(loader);
-                    gui.frame();
+                    let ticked = step.elapsed();
+                    let frame = gui.frame();
+                    let painted = step.elapsed() - ticked;
+                    if args.iter().any(|a| a == "--check") {
+                        gui.repaint();
+                        let whole = gui.frame();
+                        let pairs = frame.pixels.iter().zip(&whole.pixels);
+                        let wrong = pairs.filter(|(a, b)| a.abs_diff(**b) > 1).count();
+                        if wrong > 0 {
+                            println!("{wrong} bytes of the frame are out of date");
+                        }
+                    }
+                    if args.iter().any(|a| a == "--frames") {
+                        println!(
+                            "wheel {handled:?} tick {:?} paint {painted:?}",
+                            ticked - handled
+                        );
+                    }
                     worst = worst.max(step.elapsed());
                     sum += step.elapsed();
                     std::thread::sleep(

@@ -24,6 +24,7 @@ pub mod forms;
 pub mod gui;
 mod media;
 mod motion;
+mod repaint;
 mod page_dom;
 pub mod scripts;
 pub mod scrollers;
