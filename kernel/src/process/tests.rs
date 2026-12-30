@@ -444,6 +444,20 @@ fn signals_do_not_cross_users_and_carry_the_real_uid() {
 }
 
 #[test]
+fn a_leader_still_running_after_the_group_exit_is_killed() {
+    let mut table = ProcTable::new();
+    table.register(10, 0, 10, 10, 1, true, true);
+    assert!(!table.has_unblocked_signals(10, 0, 0));
+    // Another thread's `exit_group` records the leader's status before the
+    // leader has run again, and the parent may reap it first.
+    table.mark_exit(10, 0, 0, RUsage::default());
+    assert!(table.has_unblocked_signals(10, !0, 0));
+    assert_eq!(table.take_run_exit(10), Some((0, 1)));
+    assert!(table.has_unblocked_signals(10, !0, 0));
+    assert_eq!(table.take_unblocked_signals(10, !0)[0].0, 9);
+}
+
+#[test]
 fn a_group_reports_its_session_only_while_alive() {
     let mut table = ProcTable::new();
     table.register(10, 0, 10, 10, 1, true, true);

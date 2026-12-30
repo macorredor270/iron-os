@@ -62,10 +62,23 @@ cp "$OUT/provision-libs" "$OUT/iso/boot/provision-libs"
 
 # Every shared library Node links against, by base name.
 libs="$(ldd "$node_bin" | awk '/=>/ { print $3 } /^\// { print $1 }' | sort -u)"
+# Native npm addons also link the glibc stubs that Node itself no longer needs.
+for name in libdl.so.2 libpthread.so.0 librt.so.1; do
+    libs="$libs $(gcc -print-file-name="$name")"
+done
+libs="$(printf '%s\n' $libs | awk -F/ '!seen[$NF]++')"
 for lib in $libs; do
     [ -f "$lib" ] || continue
     cp "$lib" "$OUT/iso/boot/$(basename "$lib")"
 done
+
+web= memory=1536M limit=600s net=()
+if [[ -n "${IRON_TEST_PUBLIC:-}" ]]; then
+    web="${IRON_H9_STEPS:-install typescript vite express astro react next}"
+    memory=4G limit=3000s
+    net=(-netdev user,id=n0 -device virtio-net-pci,disable-modern=on,netdev=n0)
+    cp "$ROOT/tools/tests/h9-web.js" "$OUT/iso/boot/h9-web.js"
+fi
 
 {
     echo 'set timeout=0'
@@ -77,6 +90,7 @@ done
     echo '    module2 /boot/ld-linux-x86-64.so.2 ld-linux-x86-64.so.2'
     echo '    module2 /boot/hello-node.js hello-node.js'
     echo '    module2 /boot/node-real.js node-real.js'
+    [ -z "$web" ] || echo '    module2 /boot/h9-web.js h9-web.js'
     [ -z "$modules" ] || echo '    module2 /boot/npm.tar npm.tar'
     for lib in $libs; do
         [ -f "$lib" ] || continue
@@ -93,7 +107,7 @@ accel=tcg
 [ ! -w /dev/kvm ] || accel=kvm
 mkfifo "$OUT/keys"
 : >"$log"
-timeout 600s qemu-system-x86_64 -machine pc,accel=$accel -cpu max -m 1536M \
+timeout "$limit" qemu-system-x86_64 -machine pc,accel=$accel -cpu max -m "$memory" "${net[@]}" \
     -cdrom "$OUT/test.iso" -boot d -device virtio-rng-pci -display none \
     -monitor none -serial stdio -no-reboot <"$OUT/keys" >"$log" 2>&1 &
 qemu=$!
@@ -108,8 +122,14 @@ wait_for() {
     done
 }
 wait_for '❯' 1
+commands=(provision-libs 'node --version' 'node /bin/hello-node.js' 'node /bin/node-real.js')
+if [ -n "$web" ]; then
+    wait_for 'Network: IPv4' 1
+    commands=(provision-libs 'node --version')
+    for step in $web; do commands+=("node /bin/h9-web.js $step"); done
+fi
 count=0
-for command in provision-libs 'node --version' 'node /bin/hello-node.js' 'node /bin/node-real.js'; do
+for command in "${commands[@]}"; do
     printf 'run %s\r' "$command" >&3
     count=$((count + 1))
     wait_for '[exit code ' "$count"
@@ -117,6 +137,13 @@ done
 kill "$qemu" 2>/dev/null || true
 wait "$qemu" 2>/dev/null || true
 exec 3>&-
+
+if [ -n "$web" ]; then
+    for step in $web; do
+        expect "x86_64 Node.js from the npm registry: $step" "$log" "WEB-OK $step"
+    done
+    exit 0
+fi
 
 expect "x86_64 loader tree for Node (ld-linux, libc and dependencies)" "$log" \
     "PROVISION: " \
