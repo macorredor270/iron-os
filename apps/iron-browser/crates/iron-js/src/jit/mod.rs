@@ -29,6 +29,7 @@ use crate::vm::{Engine, Exit, Frame, Unwind};
 
 #[cfg(jit)]
 use alloc::boxed::Box;
+#[cfg(jit)]
 use alloc::rc::Rc;
 #[cfg(jit)]
 use alloc::vec;
@@ -1394,12 +1395,12 @@ extern "C" fn helper_loop_env(ctx: *mut JitContext, ip: u32) -> u32 {
 const MAX_ARGS: usize = 16;
 
 /// What became of a call that compiled code might do.
+#[cfg_attr(not(jit), allow(dead_code))]
 pub(crate) enum Tried {
     No,
     Done,
     /// Not over: the interpreter goes on with these, the last one first.
-    #[cfg_attr(not(jit), allow(dead_code))]
-    Frames(Vec<Box<Frame>>),
+    Frames(alloc::vec::Vec<alloc::boxed::Box<Frame>>),
 }
 
 /// What a compiled call came to.
