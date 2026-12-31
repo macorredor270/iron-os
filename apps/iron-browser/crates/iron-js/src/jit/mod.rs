@@ -14,13 +14,19 @@ mod asm;
 #[allow(dead_code)]
 mod asm_a64;
 #[cfg(jit)]
+mod calls;
+#[cfg(jit)]
 mod compile;
 #[cfg(jit)]
 mod direct;
 #[cfg(jit)]
 mod mem;
 #[cfg(jit)]
+pub(crate) use calls::{Quick, Went, door};
+#[cfg(jit)]
 pub(crate) use compile::{Guard, State};
+#[cfg(jit)]
+pub(crate) use mem::CodeBuf;
 
 #[cfg(jit)]
 use crate::bytecode::{Chunk, Constant};
@@ -1189,6 +1195,34 @@ extern "C" fn helper_call(
         }
     }
 
+    // A built-in with nothing of its own runs right here.
+    if let Some(function) = engine.jit_plain_native(callee_id) {
+        let other = |item: &JitVal| item.tag == TAG_OTHER;
+        if arg_slots.iter().any(other) || this_slot.as_ref().is_some_and(other) {
+            return 0;
+        }
+        let value = |item: &JitVal| decode(&engine.jit_held, caller_chunk, item.bits, item.tag);
+        let this = this_slot.as_ref().map_or(Value::Undefined, value);
+        // Nearly all take so few.
+        let result = match arg_slots {
+            [] => engine.jit_call_native(function, this, &[]),
+            [one] => {
+                let args = [value(one)];
+                engine.jit_call_native(function, this, &args)
+            }
+            [one, two] => {
+                let args = [value(one), value(two)];
+                engine.jit_call_native(function, this, &args)
+            }
+            list if list.len() <= 8 => {
+                let args: Vec<Value> = list.iter().map(value).collect();
+                engine.jit_call_native(function, this, &args)
+            }
+            _ => return 0,
+        };
+        return deliver(ctx, engine, result, out_bits);
+    }
+
     // `f.call(…)` and `f.apply(…)` are the call they stand for.
     if let Some(function) = this_slot
         && function.tag == TAG_OBJ
@@ -1303,31 +1337,6 @@ extern "C" fn helper_call(
         };
         engine.jit_held.truncate(mark);
         return deliver(ctx, engine, result, out_bits);
-    }
-
-    // Fast path 2: pure stateless native (e.g. Math.sqrt, Math.floor, Array.prototype.push, etc.)
-    if let Some(native_fn) = engine.jit_plain_native(callee_id) {
-        if arg_slots.iter().any(|s| s.tag == TAG_OTHER) {
-            return 0;
-        }
-        let this_val = if method {
-            let s = unsafe { *slots };
-            if s.tag == TAG_OTHER {
-                return 0;
-            }
-            decode(&engine.jit_held, caller_chunk, s.bits, s.tag)
-        } else {
-            Value::Undefined
-        };
-        let mut args_stack = [const { Value::Undefined }; 8];
-        if arg_slots.len() <= args_stack.len() {
-            for (i, s) in arg_slots.iter().enumerate() {
-                args_stack[i] = decode(&engine.jit_held, caller_chunk, s.bits, s.tag);
-            }
-            let args_slice = &args_stack[..arg_slots.len()];
-            let result = engine.jit_call_native(native_fn, this_val, args_slice);
-            return deliver(ctx, engine, result, out_bits);
-        }
     }
 
     0
@@ -2426,6 +2435,24 @@ pub(crate) fn try_call(
         && !matches!(this, Value::Object(_) | Value::Undefined | Value::Null)
     {
         return None;
+    }
+    if !takes_lists(proto)
+        && let held = engine.jit_held.len()
+        && let Some(mut quick) = Quick::new(engine, id, this, made)
+    {
+        engine.jit_goes_on(quick.context());
+        let mut result = Value::Undefined;
+        let went = quick.call(engine, args, &mut result);
+        engine.jit_runs.pop();
+        engine.jit_held.truncate(held);
+        match went {
+            Went::Well if made && !matches!(result, Value::Object(_)) => {
+                return Some(Ok(this.clone()));
+            }
+            Went::Well => return Some(Ok(result)),
+            Went::Wrong => return Some(Err(quick.thrown())),
+            Went::Nowhere => {}
+        }
     }
     let taken = args.len().min(params(proto));
     if taken > MAX_ARGS || takes_lists(proto) && !engine.jit_can_alloc() {

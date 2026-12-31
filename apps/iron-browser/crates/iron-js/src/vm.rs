@@ -633,7 +633,7 @@ pub struct Engine {
     /// cannot see, so it may collect while the script runs.
     safe: bool,
     /// The innermost `run` is such a one.
-    collectable: bool,
+    pub(crate) collectable: bool,
     /// What the host job being run holds in Rust locals.
     job: Vec<Value>,
     /// The time while it is held, and how often a script looked at it.
@@ -662,6 +662,9 @@ pub struct Engine {
     /// one is where the run started.
     #[cfg(jit)]
     pub(crate) jit_runs: Vec<(usize, *const crate::jit::JitContext)>,
+    /// See [`crate::jit::door`].
+    #[cfg(jit)]
+    jit_door: Option<Option<crate::jit::CodeBuf>>,
     /// Values of compiled code that do not fit in a word.
     #[cfg(jit)]
     pub(crate) jit_held: Vec<Value>,
@@ -766,6 +769,8 @@ impl Engine {
             jit_depth: 0,
             #[cfg(jit)]
             jit_runs: Vec::new(),
+            #[cfg(jit)]
+            jit_door: None,
             #[cfg(jit)]
             jit_held: Vec::new(),
             #[cfg(jit)]
@@ -4248,6 +4253,22 @@ impl Engine {
     }
 
     #[cfg(jit)]
+    pub(crate) fn jit_proto(&self, id: ObjId) -> Option<Rc<crate::bytecode::FunctionProto>> {
+        match self.heap.get(id)? {
+            Object::Function { proto, .. } => Some(proto.clone()),
+            _ => None,
+        }
+    }
+
+    /// The way from Rust into compiled functions; `None` if there is none.
+    #[cfg(jit)]
+    #[inline]
+    pub(crate) fn jit_door(&mut self) -> Option<*const u8> {
+        let door = self.jit_door.get_or_insert_with(crate::jit::door);
+        door.as_ref().map(|code| code.entry(0))
+    }
+
+    #[cfg(jit)]
     pub(crate) fn jit_simple_closure_raw(
         &self,
         id: ObjId,
@@ -4271,13 +4292,14 @@ impl Engine {
         if !self.jit_can_alloc() || !self.is_constructor(&callee) {
             return None;
         }
+        if let Some(prototype) = self.heap.maker(id) {
+            return Some(self.heap.alloc_with(prototype));
+        }
         let prototype = match self.get_known(&callee, Known::Prototype).ok()? {
             Value::Object(id) if !matches!(self.heap.get(id), Some(Object::Symbol { .. })) => id,
             _ => Proto::Object.id(),
         };
-        let object = self.heap.alloc_plain();
-        self.heap.set_prototype(object, prototype);
-        Some(object)
+        Some(self.heap.alloc_with(prototype))
     }
 
     /// Runs the getter that a read of compiled code met.

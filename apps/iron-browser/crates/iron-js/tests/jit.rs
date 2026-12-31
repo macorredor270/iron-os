@@ -512,3 +512,56 @@ fn garbage_of_functions_called_once_by_compiled_ones_is_collected() {
         assert_eq!(value, Ok(Value::Number(4_049_955_000.0)), "{source}");
     }
 }
+
+#[test]
+fn built_ins_call_compiled_functions_many_times() {
+    let mut engine = Engine::new(Limits::default());
+    let out = engine
+        .eval(
+            "const list = Array.from({ length: 200 }, (_, i) => i), out = [];
+             // What it is given changes type half way: it is compiled again.
+             out.push([...list, ...list.map(String)].map(x => x + x).slice(198, 202).join());
+             out.push(list.reduce((a, x) => a + x));
+             // Texts go in and come out.
+             out.push(list.map(x => 'n' + x).filter(x => x.length < 3).map(x => x + '!').at(-1));
+             // One that throws, inside of one that catches.
+             let caught = 0;
+             list.forEach(x => {
+                 try { [x].forEach(y => { if (y % 3 == 0) throw new Error('at ' + y) }) }
+                 catch (e) { caught += e.message.length }
+             });
+             out.push(caught);
+             try { list.forEach(function late(x) { if (x == 150) throw new Error('late') }) }
+             catch (e) { out.push(e.message, e.stack.split('late').length) }
+             // `this` of each kind, and functions that keep their variables.
+             const seen = new Set;
+             list.forEach(function () { seen.add(typeof this) }, 'text');
+             list.forEach(function () { 'use strict'; seen.add(typeof this) }, 'text');
+             list.forEach(function () { seen.add(this === globalThis) });
+             out.push([...seen].join());
+             out.push(list.map(x => () => x).reduce((a, f) => a + f(), 0));
+             // With arguments, a rest, a default, a name of its own.
+             out.push(list.map(function () { return arguments.length }).at(-1));
+             out.push(list.map((x, ...rest) => rest.length).at(-1));
+             out.push(list.map(function me(x, i, all, more = 7) { return x && me ? more : 0 }).at(-1));
+             // Sorting, replacing, and going over a map that grows.
+             out.push(list.slice().sort((a, b) => b % 7 - a % 7 || a - b).slice(0, 3).join());
+             out.push('a1b2c3'.repeat(20).replace(/[a-z](\\d)/g, (all, d, at, text) =>
+                 d * 2 + (at + text.length) % 2).slice(-6));
+             const map = new Map([[0, 0]]);
+             map.forEach((v, k) => { if (k < 100) map.set(k + 1, v + k) });
+             out.push(map.size, map.get(100));
+             // Recursion through a built-in.
+             const depth = n => n ? [n].map(x => depth(x - 1))[0] + 1 : 0;
+             for (let i = 0; i < 40; i++) depth(5);
+             out.push(depth(60));
+             class P { constructor(x) { this.x = x } }
+             out.push(list.map(x => new P(x)).filter(p => p instanceof P).length);
+             out.push(list.map(x => Reflect.construct(P, [x]).x).at(-1));
+             out.join('|')",
+        )
+        .unwrap();
+    let expected = "396,398,00,11|19900|n9!|364|late|3|object,string,true|19900|3|2|7|6,13,20|\
+                    246246|101|4950|60|200|199";
+    assert_eq!(out, iron_js::Value::str(expected));
+}
