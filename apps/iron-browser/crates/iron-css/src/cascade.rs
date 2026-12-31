@@ -411,7 +411,7 @@ impl Buckets {
                 if selector.never() {
                     continue;
                 }
-                index.deps.add(selector);
+                index.deps.add(&rule.selectors, i as u32);
                 let entry = (at as u32, i as u32);
                 found.clear();
                 let keyed = selector

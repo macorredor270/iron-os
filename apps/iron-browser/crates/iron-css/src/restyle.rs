@@ -29,19 +29,71 @@ pub(crate) struct Deps {
     of: Names,
     has: BTreeSet<Has>,
     /// What the style of the elements below depends on: names asked of another
-    /// element than the subject, or read from above it, each with a name of the
-    /// subjects; `None` if one of those has none.
-    above: BTreeMap<(u8, String), Option<Names>>,
-    /// A name of each such element that looks at its siblings or position.
-    positional: Names,
-    /// One of those has no name: it may be any element.
-    above_any: bool,
+    /// element than the subject, or read from above it, each with who asks.
+    above: BTreeMap<(u8, String), Askers>,
+    /// The same for a name of each such element that looks at its siblings,
+    /// its position or what is in it.
+    positional: BTreeMap<(u8, String), Askers>,
+    /// For those without one: it may be any element.
+    above_any: Askers,
     /// Names of the elements that an element put after their siblings can
     /// restyle: matching there counts from the end.
     forward: Names,
     /// The same, for those only named by their parent: `.list > :last-child`.
     forward_under: Names,
     forward_any: bool,
+}
+
+/// Which elements some selectors are about.
+#[derive(Default, Clone)]
+struct Askers {
+    /// A name of each.
+    keys: Keys,
+    /// The selectors about elements without one.
+    unnamed: Vec<(Rc<Vec<Selector>>, u32)>,
+}
+
+/// With more selectors to try than these on each element, everything under a
+/// change is styled again.
+const MANY: usize = 40;
+
+impl Askers {
+    fn add(&mut self, (list, at): (&Rc<Vec<Selector>>, u32)) {
+        let subject = list[at as usize].parts.first().and_then(|(_, c)| key(c));
+        match subject {
+            Some((kind, name)) => drop(self.keys.0[usize::from(kind)].insert(name)),
+            None => self.add_unnamed(list, at),
+        }
+    }
+
+    fn add_unnamed(&mut self, list: &Rc<Vec<Selector>>, at: u32) {
+        let same = |(l, a): &(Rc<Vec<Selector>>, u32)| *a == at && Rc::ptr_eq(l, list);
+        if self.unnamed.len() <= MANY && !self.unnamed.iter().any(same) {
+            self.unnamed.push((list.clone(), at));
+        }
+    }
+
+    fn join(&mut self, other: &Askers) {
+        for (mine, names) in self.keys.0.iter_mut().zip(&other.keys.0) {
+            mine.extend(names.iter().cloned());
+        }
+        for (list, at) in &other.unnamed {
+            self.add_unnamed(list, *at);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.unnamed.is_empty() && self.keys.0.iter().all(BTreeSet::is_empty)
+    }
+
+    /// Whether one of them is, or was, about `node`.
+    fn ask(&self, old: &Document, new: &Document, node: NodeId, e: &ElementData) -> bool {
+        self.keys.any_of(e)
+            || self.unnamed.iter().any(|(list, at)| {
+                let selector = &list[*at as usize];
+                selector.matches(new, node) || node.0 < old.len() && selector.matches(old, node)
+            })
+    }
 }
 
 /// One `:has()`, as far as a change can reach it.
@@ -139,10 +191,11 @@ fn names(c: &Compound, out: &mut Names) {
 }
 
 impl Deps {
-    pub(crate) fn add(&mut self, selector: &Selector) {
+    /// Adds the selector at `at` in `list`.
+    pub(crate) fn add(&mut self, list: &Rc<Vec<Selector>>, at: u32) {
+        let selector = &list[at as usize];
         self.add_inside(selector, None);
-        let subject = selector.parts.first().and_then(|(_, c)| key(c));
-        self.add_above(selector, false, subject.as_ref());
+        self.add_above(selector, false, (list, at));
         self.add_forward(selector);
     }
 
@@ -244,9 +297,15 @@ fn positioned(c: &Compound) -> bool {
 }
 
 impl Deps {
-    /// Whether a change of `e`'s position can restyle what is under it.
-    fn moves_below(&self, e: &ElementData) -> bool {
-        self.above_any || !own_names(e).is_disjoint(&self.positional)
+    /// Who asks about what is under `e` when its position changes.
+    fn moved(&self, e: &ElementData) -> Askers {
+        let mut out = self.above_any.clone();
+        for name in own_names(e) {
+            if let Some(askers) = self.positional.get(&name) {
+                out.join(askers);
+            }
+        }
+        out
     }
 
     fn add_forward(&mut self, selector: &Selector) {
@@ -280,44 +339,38 @@ impl Deps {
         }
     }
 
-    fn note_above(&mut self, c: &Compound, subject: Option<&(u8, String)>) {
-        let mut found = Names::new();
-        names(c, &mut found);
-        for name in found {
-            let subjects = self.above.entry(name).or_insert_with(|| Some(Names::new()));
-            match (subject, subjects.as_mut()) {
-                (Some(subject), Some(all)) => drop(all.insert(subject.clone())),
-                (None, _) => *subjects = None,
-                _ => {}
+    /// `whole` is the selector that `selector` is in, or itself.
+    fn add_above(&mut self, selector: &Selector, outer: bool, whole: (&Rc<Vec<Selector>>, u32)) {
+        let note = |above: &mut BTreeMap<_, Askers>, c: &Compound| {
+            let mut found = Names::new();
+            names(c, &mut found);
+            for name in found {
+                above.entry(name).or_default().add(whole);
             }
-        }
-    }
-
-    /// `subject` is a name of the element that the whole selector is about.
-    fn add_above(&mut self, selector: &Selector, outer: bool, subject: Option<&(u8, String)>) {
+        };
         // The subject comes first.
         for (i, (_, c)) in selector.parts.iter().enumerate() {
             let above = outer || i > 0;
             if above {
-                self.note_above(c, subject);
+                note(&mut self.above, c);
                 let sibling = selector
                     .parts
                     .get(i + 1)
                     .is_some_and(|(how, _)| matches!(how, Combinator::Next | Combinator::Later));
                 if sibling || positioned(c) {
                     match key(c) {
-                        Some(name) => drop(self.positional.insert(name)),
-                        None => self.above_any = true,
+                        Some(name) => self.positional.entry(name).or_default().add(whole),
+                        None => self.above_any.add(whole),
                     }
                 }
             }
             for p in &c.pseudos {
                 // States and languages may come from an ancestor.
                 if matches!(p, PseudoClass::State(_) | PseudoClass::Lang(_)) {
-                    self.note_above(c, subject);
+                    note(&mut self.above, c);
                 }
                 for s in nested(p) {
-                    self.add_above(s, above, subject);
+                    self.add_above(s, above, whole);
                 }
             }
         }
@@ -398,20 +451,20 @@ fn same_subtree(old: &Document, a: NodeId, new: &Document, b: NodeId) -> bool {
 
 /// Marks what may answer differently after a change at `node` to a `:has()`
 /// that `hit` picks: its subjects above the change, or before one of those.
-/// `false` when that is anything.
+/// `None` when that is anything.
 fn mark_subjects(
     new: &Document,
     node: NodeId,
     deps: &Deps,
-    dirty: &mut [bool],
     hit: impl Fn(&Has) -> bool,
-) -> bool {
+) -> Option<Vec<NodeId>> {
+    let mut out = Vec::new();
     let hits: Vec<&Has> = deps.has.iter().filter(|h| hit(h)).collect();
     if hits.is_empty() {
-        return true;
+        return Some(out);
     }
     if hits.iter().any(|h| h.anchor.is_none()) {
-        return false;
+        return None;
     }
     // Without building its names: this runs for every sibling up the tree.
     let anchor = |n: NodeId, sideways_only: bool| {
@@ -440,17 +493,15 @@ fn mark_subjects(
                 false => sideways && !after && anchor(c, true),
             };
             if subject {
-                dirty[c.0] = true;
+                out.push(c);
                 if deps.structural {
-                    elements(new, parent)
-                        .skip_while(|&s| s != c)
-                        .for_each(|s| dirty[s.0] = true);
+                    out.extend(elements(new, parent).skip_while(|&s| s != c).skip(1));
                 }
             }
             after |= c == n;
         }
     }
-    true
+    Some(out)
 }
 
 /// The names of the elements in the subtrees at `roots`.
@@ -487,8 +538,20 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
     if unchanged(old, new) {
         return Some((dirty, deep));
     }
-    // Names of the elements to style again under some that changed.
-    let mut below: BTreeMap<usize, Names> = BTreeMap::new();
+    // What to ask of the elements under some that changed.
+    let mut below: BTreeMap<usize, Askers> = BTreeMap::new();
+    fn ask(below: &mut BTreeMap<usize, Askers>, node: NodeId, askers: &Askers) {
+        if !askers.is_empty() {
+            below.entry(node.0).or_default().join(askers);
+        }
+    }
+    // Its place among its siblings, or what is in it, may count.
+    let moved = |below: &mut BTreeMap<usize, Askers>, dirty: &mut [bool], c: NodeId| {
+        dirty[c.0] = true;
+        if let Some(e) = new.element(c) {
+            ask(below, c, &deps.moved(e));
+        }
+    };
     for node in new.descendants(Document::ROOT) {
         let element = new.element(node);
         if element.is_none() && node != Document::ROOT {
@@ -520,15 +583,8 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
             let names = changed(was, is);
             // The parts of a table read its attributes.
             // Those of a shadow tree read its host, and it styles the parts.
-            let mut asked = Names::new();
-            for subjects in names.iter().filter_map(|name| deps.above.get(name)) {
-                match subjects {
-                    Some(subjects) => asked.extend(subjects.iter().cloned()),
-                    None => deep[node.0] = true,
-                }
-            }
-            if !asked.is_empty() {
-                below.insert(node.0, asked);
+            for askers in names.iter().filter_map(|name| deps.above.get(name)) {
+                ask(&mut below, node, askers);
             }
             deep[node.0] |= new.hosted(node) != 0
                 || matches!(is.tag.as_str(), "table" | "colgroup" | "col" | "tr");
@@ -538,18 +594,15 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
                 !names.is_disjoint(&h.names)
                     && (h.only.as_ref()).is_none_or(|only| only.iter().any(named))
             };
-            if !mark_subjects(new, node, deps, &mut deep, hit) {
-                return None;
+            for c in mark_subjects(new, node, deps, hit)? {
+                moved(&mut below, &mut dirty, c);
             }
             if let Some(parent) = new.parent(node) {
                 if !names.is_disjoint(&deps.of) {
                     deep[parent.0] = true;
                 } else if !names.is_disjoint(&deps.sibling) {
                     let later = elements(new, parent).skip_while(|&c| c != node);
-                    later.for_each(|c| {
-                        dirty[c.0] = true;
-                        deep[c.0] |= new.element(c).is_some_and(|e| deps.moves_below(e));
-                    });
+                    later.for_each(|c| moved(&mut below, &mut dirty, c));
                 }
             }
         }
@@ -580,51 +633,53 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
                     {
                         continue;
                     }
-                    dirty[c.0] = true;
-                    deep[c.0] |= new.element(c).is_some_and(|e| deps.moves_below(e));
+                    moved(&mut below, &mut dirty, c);
                 }
             }
             if has {
                 let before: BTreeSet<usize> = elements(old, node).map(|c| c.0).collect();
                 let after: BTreeSet<usize> = elements(new, node).map(|c| c.0).collect();
-                let mut moved = names_under(old, before.difference(&after));
-                moved.extend(names_under(new, after.difference(&before)));
-                let hit = |h: &Has| h.any || h.last.as_ref().is_none_or(|n| moved.contains(n));
-                if !mark_subjects(new, node, deps, &mut deep, hit) {
-                    return None;
+                let mut gone = names_under(old, before.difference(&after));
+                gone.extend(names_under(new, after.difference(&before)));
+                let hit = |h: &Has| h.any || h.last.as_ref().is_none_or(|n| gone.contains(n));
+                for c in mark_subjects(new, node, deps, hit)? {
+                    moved(&mut below, &mut dirty, c);
                 }
             }
         }
         if (deps.empty || has) && is_empty(old, node) != is_empty(new, node) {
-            if !mark_subjects(new, node, deps, &mut deep, |h| h.any) {
-                return None;
+            for c in mark_subjects(new, node, deps, |h| h.any)? {
+                moved(&mut below, &mut dirty, c);
             }
-            dirty[node.0] = true;
-            deep[node.0] |= element.is_some_and(|e| deps.moves_below(e));
+            moved(&mut below, &mut dirty, node);
             if deps.structural
                 && let Some(parent) = new.parent(node)
             {
                 for c in elements(new, parent) {
-                    dirty[c.0] = true;
-                    deep[c.0] |= new.element(c).is_some_and(|e| deps.moves_below(e));
+                    moved(&mut below, &mut dirty, c);
                 }
             }
         }
     }
     if !below.is_empty() {
-        let mut asked: Vec<Option<Rc<Keys>>> = alloc::vec![None; new.len()];
+        let mut asked: Vec<Option<Rc<Askers>>> = alloc::vec![None; new.len()];
         for node in new.descendants(Document::ROOT) {
             let from = new.parent(node).and_then(|p| asked[p.0].clone());
-            if let (Some(keys), Some(e)) = (&from, new.element(node)) {
-                dirty[node.0] |= keys.any_of(e);
+            if let (Some(askers), Some(e)) = (&from, new.element(node))
+                && !dirty[node.0]
+            {
+                dirty[node.0] = askers.ask(old, new, node, e);
             }
             asked[node.0] = match below.remove(&node.0) {
-                Some(names) => {
-                    let mut keys = from.as_deref().cloned().unwrap_or_default();
-                    for (kind, name) in names {
-                        keys.0[usize::from(kind)].insert(name);
+                Some(mut askers) => {
+                    if let Some(from) = &from {
+                        askers.join(from);
                     }
-                    Some(Rc::new(keys))
+                    // Those of a shadow tree see their host in other ways.
+                    if askers.unnamed.len() > MANY || new.hosted(node) != 0 {
+                        deep[node.0] = true;
+                    }
+                    Some(Rc::new(askers))
                 }
                 None => from,
             };
