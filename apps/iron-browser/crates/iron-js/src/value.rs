@@ -2602,6 +2602,12 @@ impl Heap {
         }
     }
 
+    /// Adds a plain property to an array nobody else has seen yet.
+    pub(crate) fn add_to_array(&mut self, id: ObjId, key: &Text, value: Value) {
+        let shapes = self.shapes.clone();
+        self.make_extras(id).put(key, value, Attr::data(), &shapes);
+    }
+
     /// A property that never shows up in enumerations.
     pub fn set_hidden_property(&mut self, id: ObjId, key: &str, value: Value) {
         self.define(id, key, value, Attr::hidden());

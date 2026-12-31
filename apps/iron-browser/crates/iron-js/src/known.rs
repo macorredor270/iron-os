@@ -38,6 +38,14 @@ known! {
     Flags = "flags",
     Source = "source",
     Match = "@@match",
+    MatchAll = "@@matchAll",
+    Replace = "@@replace",
+    Search = "@@search",
+    Split = "@@split",
+    Exec = "exec",
+    Index = "index",
+    Input = "input",
+    Groups = "groups",
 }
 
 /// The texts of every [`Known`], in order.

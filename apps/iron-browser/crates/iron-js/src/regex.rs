@@ -10,10 +10,11 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ops::Range;
 
 use crate::regex_data as data;
-use crate::units::{code_of, from_code, pair, units};
+use crate::units::{Text, code_of, from_code, pair, units};
 
 /// Instructions one search may execute, on top of an allowance per character.
 const MATCH_BUDGET: u64 = 20_000_000;
@@ -31,12 +32,104 @@ pub struct Regex {
     /// One of these must match the first character of any match.
     first: Option<Vec<Unit>>,
     /// The ASCII characters that may start a match, when `first` is known.
-    first_ascii: u128,
+    first_ascii: Ascii,
+    /// The ASCII letters every match starts with, as they are.
+    prefix: Vec<u8>,
+    /// Those that may start each branch and each iteration.
+    firsts: Vec<Ascii>,
+    /// The greedy run every match starts with, if there is one.
+    lead: usize,
+    /// Kept from one search to the next.
+    scratch: RefCell<Scratch>,
     /// Starts with `^` without the `m` flag.
     anchored: bool,
     unicode: bool,
     slots: usize,
     pub groups: usize,
+}
+
+/// A set of ASCII characters.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ascii([u64; 2]);
+
+impl Ascii {
+    fn of(test: impl Fn(u32) -> bool) -> Ascii {
+        let mut map = Ascii::default();
+        for code in (0..128).filter(|code| test(*code)) {
+            map.0[code as usize >> 6] |= 1 << (code & 63);
+        }
+        map
+    }
+
+    /// Whether `code`, below 128, is in the set.
+    #[inline(always)]
+    fn has(&self, code: u32) -> bool {
+        self.0[(code >> 6 & 1) as usize] >> (code & 63) & 1 != 0
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Scratch {
+    slots: Vec<usize>,
+    stack: Vec<Frame>,
+}
+
+/// What a search goes over: units, each a byte when the text is ASCII.
+pub trait Subject: Copy {
+    /// Whether every unit is ASCII.
+    const PLAIN: bool;
+    fn size(self) -> usize;
+    fn unit(self, at: usize) -> Option<u32>;
+    /// Where `prefix` is, from `from` on.
+    fn seek(self, prefix: &[u8], from: usize) -> Option<usize>;
+}
+
+impl Subject for &[char] {
+    const PLAIN: bool = false;
+
+    #[inline(always)]
+    fn size(self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn unit(self, at: usize) -> Option<u32> {
+        self.get(at).map(|c| u32::from(*c))
+    }
+
+    fn seek(self, prefix: &[u8], from: usize) -> Option<usize> {
+        let same = |(c, byte): (&char, &u8)| *c == char::from(*byte);
+        let mut windows = self.get(from..)?.windows(prefix.len());
+        windows
+            .position(|part| part.iter().zip(prefix).all(same))
+            .map(|at| from + at)
+    }
+}
+
+/// An ASCII text.
+impl Subject for &str {
+    const PLAIN: bool = true;
+
+    #[inline(always)]
+    fn size(self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn unit(self, at: usize) -> Option<u32> {
+        self.as_bytes().get(at).map(|c| u32::from(*c))
+    }
+
+    fn seek(self, prefix: &[u8], mut from: usize) -> Option<usize> {
+        let first = char::from(*prefix.first()?);
+        loop {
+            from += self.get(from..)?.find(first)?;
+            if self.as_bytes()[from..].starts_with(prefix) {
+                return Some(from);
+            }
+            from += 1;
+        }
+    }
 }
 
 /// A match: character offsets plus the capture positions.
@@ -77,7 +170,7 @@ struct Set {
     /// complement is taken.
     closed: bool,
     /// The answers for ASCII, worked out once.
-    ascii: u128,
+    ascii: Ascii,
 }
 
 #[derive(Clone, Debug)]
@@ -138,9 +231,14 @@ enum Inst {
         max: u32,
         greedy: bool,
         back: bool,
+        /// What follows never matches after giving some back.
+        sure: bool,
     },
     /// Continue here, and at the target on failure.
     Split(usize),
+    /// The same, when the next character is one the first way can start with
+    /// (`firsts` at the second number); else only the target.
+    Branch(usize, usize),
     Jump(usize),
     Assert(Assert),
     Save(usize),
@@ -154,6 +252,8 @@ enum Inst {
         max: u32,
         greedy: bool,
         exit: usize,
+        /// What an iteration starts with, in `firsts`; or `UNSET`.
+        first: usize,
     },
     Mark(usize),
     Again {
@@ -224,21 +324,29 @@ impl Regex {
             program: Vec::new(),
             names: &parser.names,
             slots: 2 * (parser.groups + 1),
+            firsts: Vec::new(),
         };
         compiler.emit(&root, false).map_err(fail)?;
         compiler.program.push(Inst::Accept);
         let (program, slots) = (compiler.program, compiler.slots);
+        let firsts = compiler.firsts;
         let anchored = match &root {
             Node::Concat(items) => matches!(items.first(), Some(Node::Assert(Assert::Start))),
             node => matches!(node, Node::Assert(Assert::Start)),
         };
         let first = first_units(&root);
+        let mut prefix = Vec::new();
+        literal_prefix(&root, &mut prefix);
         let mut regex = Regex {
             source: escaped(source),
             flags: String::from(flags),
             program,
             first: None,
-            first_ascii: u128::MAX,
+            first_ascii: Ascii::default(),
+            prefix,
+            firsts: Vec::new(),
+            lead: UNSET,
+            scratch: RefCell::default(),
             anchored,
             unicode: parser.unicode,
             slots,
@@ -247,19 +355,26 @@ impl Regex {
             sets: parser.sets,
         };
         for index in 0..regex.sets.len() {
-            regex.sets[index].ascii = (0..128)
-                .filter(|code| regex.in_set(index, *code))
-                .fold(0, |map, code| map | 1 << code);
+            regex.sets[index].ascii = Ascii::of(|code| regex.in_set(index, code));
         }
-        if let Some(units) = &first {
-            regex.first_ascii = units.iter().fold(0, |map, unit| match *unit {
-                // One letter needs no search, and most patterns start so.
-                Unit::Char(code) => map | u128::from(code < 128) << (code % 128),
-                unit => (0..128)
-                    .filter(|code| regex.accepts(unit, *code))
-                    .fold(map, |map, code| map | 1 << code),
-            });
+        let start = |units: &[Unit]| {
+            // One letter needs no search, and most patterns start so.
+            if let [Unit::Char(expected)] = *units {
+                return Ascii::of(|code| code == expected);
+            }
+            Ascii::of(|code| units.iter().any(|unit| regex.accepts(*unit, code)))
+        };
+        let starts = firsts.iter().map(|units| start(units)).collect();
+        let first_ascii = first.as_deref().map(start).unwrap_or_default();
+        regex.firsts = starts;
+        regex.first_ascii = first_ascii;
+        for at in 0..regex.program.len() {
+            let settled = regex.settles(at);
+            if let Inst::Run { sure, .. } = &mut regex.program[at] {
+                *sure = settled;
+            }
         }
+        regex.lead = regex.leading_run();
         regex.first = first;
         Ok(regex)
     }
@@ -292,44 +407,139 @@ impl Regex {
     /// First match at or after `from` (character offset).
     pub fn find(&self, text: &str, from: usize) -> Option<Match> {
         let chars: Vec<char> = units(text).collect();
-        self.find_in(&chars, from)
+        self.find_in(&chars[..], from)
     }
 
-    pub fn find_in(&self, chars: &[char], from: usize) -> Option<Match> {
-        let sticky = self.is_sticky();
+    /// Whether the greedy run at `at` never does better by giving back some of
+    /// what it took: what follows cannot match any of it, or always matches.
+    fn settles(&self, at: usize) -> bool {
+        let Inst::Run {
+            unit,
+            greedy: true,
+            back: run_back,
+            ..
+        } = self.program[at]
+        else {
+            return false;
+        };
+        let refuses = |code: u32| !self.accepts(unit, code);
+        let mut next = at + 1;
+        for _ in 0..16 {
+            match self.program[next] {
+                Inst::Save(_) => next += 1,
+                Inst::Jump(target) => next = target,
+                Inst::One(Unit::Char(code), back)
+                | Inst::Run {
+                    unit: Unit::Char(code),
+                    min: 1..,
+                    back,
+                    ..
+                } => return back == run_back && refuses(code),
+                Inst::One(Unit::Fold(code), back) => {
+                    return back == run_back && case_variants(code).into_iter().all(refuses);
+                }
+                Inst::Assert(Assert::End) => return !run_back,
+                Inst::Assert(Assert::LineEnd) => {
+                    return !run_back && [0x0a, 0x0d, 0x2028, 0x2029].into_iter().all(refuses);
+                }
+                Inst::Accept => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The run without end that starts every match. When a match that starts
+    /// somewhere fails, so does one that starts further into the same run: it
+    /// could go on only from places the first one tried.
+    fn leading_run(&self) -> usize {
+        let start = self
+            .program
+            .iter()
+            .position(|inst| !matches!(inst, Inst::Save(_)));
+        // What a group holds depends on where it started.
+        let remembers = |inst: &Inst| matches!(inst, Inst::Backref(..));
+        match start.map(|at| (at, &self.program[at])) {
+            Some((
+                at,
+                Inst::Run {
+                    max: u32::MAX,
+                    greedy: true,
+                    back: false,
+                    ..
+                },
+            )) if !self.program.iter().any(remembers) => at,
+            _ => UNSET,
+        }
+    }
+
+    /// [`Regex::find_in`] over an ASCII text or its units.
+    pub(crate) fn find_text(&self, text: &Text, units: &[char], from: usize) -> Option<Match> {
+        match text.plain() {
+            Some(plain) => self.find_in(plain, from),
+            None => self.find_in(units, from),
+        }
+    }
+
+    pub fn find_in<S: Subject>(&self, chars: S, from: usize) -> Option<Match> {
+        let mut scratch = self.scratch.take();
+        scratch.slots.clear();
+        scratch.slots.resize(self.slots, UNSET);
         let mut vm = Vm {
             regex: self,
             chars,
-            slots: vec![UNSET; self.slots],
-            stack: Vec::new(),
-            steps: MATCH_BUDGET + 64 * chars.len() as u64,
+            slots: scratch.slots,
+            stack: scratch.stack,
+            steps: MATCH_BUDGET + 64 * chars.size() as u64,
+            lead_end: 0,
         };
+        let found = self.search(&mut vm, from);
+        vm.stack.clear();
+        // What one long search needed is not kept for ever.
+        vm.stack.shrink_to(1024);
+        self.scratch.replace(Scratch {
+            slots: vm.slots,
+            stack: vm.stack,
+        });
+        found
+    }
+
+    fn search<S: Subject>(&self, vm: &mut Vm<S>, from: usize) -> Option<Match> {
+        let chars = vm.chars;
+        let once = self.anchored || self.is_sticky();
         let mut start = from;
         // A search never starts inside a pair.
         if self.unicode
+            && !S::PLAIN
             && start > 0
-            && let (Some(high), Some(low)) = (chars.get(start - 1), chars.get(start))
-            && pair(*high, *low).is_some()
+            && let (Some(high), Some(low)) = (chars.unit(start - 1), chars.unit(start))
+            && whole(high, low).is_some()
         {
             start += 1;
         }
-        while start <= chars.len() {
-            // Past the ASCII characters that cannot start a match, each of
-            // which is a whole step.
-            if !sticky && !self.anchored && self.first.is_some() {
-                while let Some(&c) = chars.get(start)
-                    && c.is_ascii()
-                    && self.first_ascii & (1 << u32::from(c)) == 0
+        while start <= chars.size() {
+            if !once && !self.prefix.is_empty() {
+                start = chars.seek(&self.prefix, start)?;
+            } else if !once && self.first.is_some() {
+                // Past the ASCII characters that cannot start a match, each
+                // of which is a whole step.
+                while let Some(code) = chars.unit(start)
+                    && code < 128
+                    && !self.first_ascii.has(code)
                 {
                     start += 1;
                 }
             }
             let possible = match &self.first {
-                Some(units) => vm
-                    .next_to(start, false)
-                    .is_some_and(|(code, _)| units.iter().any(|unit| self.accepts(*unit, code))),
+                Some(units) => vm.next_to(start, false).is_some_and(|(code, _)| {
+                    if code < 128 {
+                        return self.first_ascii.has(code);
+                    }
+                    units.iter().any(|unit| self.accepts(*unit, code))
+                }),
                 None => true,
             };
+            vm.lead_end = start;
             if possible {
                 if let Some(end) = vm.run(start) {
                     let groups = vm.slots[2..2 * (self.groups + 1)]
@@ -344,10 +554,11 @@ impl Regex {
                     return None;
                 }
             }
-            if sticky || self.anchored {
+            if once {
                 return None;
             }
-            start = vm.next_to(start, false).map_or(start + 1, |(_, next)| next);
+            let next = vm.next_to(start, false).map_or(start + 1, |(_, next)| next);
+            start = next.max(vm.lead_end);
         }
         None
     }
@@ -360,7 +571,7 @@ impl Regex {
         let chars: Vec<char> = units(text).collect();
         let mut out = Vec::new();
         let mut at = 0;
-        while let Some(found) = self.find_in(&chars, at) {
+        while let Some(found) = self.find_in(&chars[..], at) {
             // An empty match must not be found again.
             at = found.end + usize::from(found.start == found.end);
             out.push(found);
@@ -376,7 +587,7 @@ impl Regex {
             Unit::Dot => !is_line_end(code),
             Unit::Set(index) => {
                 if code < 128 {
-                    self.sets[index].ascii & (1 << code) != 0
+                    self.sets[index].ascii.has(code)
                 } else {
                     self.in_set(index, code)
                 }
@@ -945,7 +1156,7 @@ impl Parser {
             negated,
             fold: self.fold,
             closed: self.fold && self.sets_mode,
-            ascii: 0,
+            ascii: Ascii::default(),
         });
         Node::Unit(Unit::Set(self.sets.len() - 1))
     }
@@ -1517,9 +1728,20 @@ struct Compiler<'a> {
     program: Vec<Inst>,
     names: &'a [(String, usize)],
     slots: usize,
+    firsts: Vec<Vec<Unit>>,
 }
 
 impl Compiler<'_> {
+    /// Keeps what a match of `node` starts with, if that is known; its place.
+    fn first(&mut self, node: &Node, back: bool) -> Option<usize> {
+        // An easy way out for the patterns that nest without end.
+        let units = (!back).then(|| first_units(node)).flatten()?;
+        (units.len() <= 64).then(|| {
+            self.firsts.push(units);
+            self.firsts.len() - 1
+        })
+    }
+
     /// Appends the code for `node`; `back` runs it right to left (lookbehind).
     fn emit(&mut self, node: &Node, back: bool) -> Parsed<()> {
         let at = self.program.len();
@@ -1546,6 +1768,7 @@ impl Compiler<'_> {
                 for (i, branch) in branches.iter().enumerate() {
                     let split = self.program.len();
                     let last = i + 1 == branches.len();
+                    let first = if last { None } else { self.first(branch, back) };
                     if !last {
                         self.program.push(Inst::Split(0));
                     }
@@ -1553,7 +1776,11 @@ impl Compiler<'_> {
                     if !last {
                         jumps.push(self.program.len());
                         self.program.push(Inst::Jump(0));
-                        self.program[split] = Inst::Split(self.program.len());
+                        let other = self.program.len();
+                        self.program[split] = match first {
+                            Some(first) => Inst::Branch(other, first),
+                            None => Inst::Split(other),
+                        };
                     }
                 }
                 for jump in jumps {
@@ -1588,9 +1815,11 @@ impl Compiler<'_> {
                         max,
                         greedy,
                         back,
+                        sure: false,
                     });
                     return Ok(());
                 }
+                let first = self.first(node, back).unwrap_or(UNSET);
                 let counter = self.slots;
                 self.slots += 2;
                 self.program.push(Inst::Set(counter, 0));
@@ -1609,6 +1838,7 @@ impl Compiler<'_> {
                     max,
                     greedy,
                     exit: self.program.len(),
+                    first,
                 };
             }
             Node::Backref(index, fold) => {
@@ -1652,6 +1882,33 @@ fn first_units(node: &Node) -> Option<Vec<Unit>> {
     }
 }
 
+/// Adds the ASCII letters a match of `node` starts with; false where what comes
+/// after them is not known to follow.
+fn literal_prefix(node: &Node, prefix: &mut Vec<u8>) -> bool {
+    match node {
+        Node::Empty => true,
+        // These look around the place and take nothing.
+        Node::Assert(_) | Node::Look { .. } => prefix.is_empty(),
+        Node::Unit(Unit::Char(code @ 0..128)) => {
+            prefix.push(*code as u8);
+            true
+        }
+        Node::Group(_, inner) => literal_prefix(inner, prefix),
+        Node::Concat(items) => items.iter().all(|item| literal_prefix(item, prefix)),
+        Node::Repeat { node, min: 1.., .. } => {
+            literal_prefix(node, prefix);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The character two units make.
+fn whole(high: u32, low: u32) -> Option<char> {
+    pair(char::from_u32(high)?, char::from_u32(low)?)
+}
+
+#[derive(Clone, Debug)]
 enum Frame {
     /// Resume at `pc`.
     Retry { pc: usize, pos: usize },
@@ -1673,25 +1930,75 @@ enum Frame {
     },
 }
 
-struct Vm<'a> {
+struct Vm<'a, S> {
     regex: &'a Regex,
-    chars: &'a [char],
+    chars: S,
     slots: Vec<usize>,
     stack: Vec<Frame>,
     steps: u64,
+    /// Where the leading run got to.
+    lead_end: usize,
 }
 
-impl Vm<'_> {
+impl<S: Subject> Vm<'_, S> {
+    /// Whether the character after `pos` is one of `firsts` at `first`.
+    #[inline(always)]
+    fn may_start(&self, first: usize, pos: usize) -> bool {
+        match self.chars.unit(pos) {
+            // The others are for the units themselves to look at.
+            Some(code) => code >= 128 || self.regex.firsts[first].has(code),
+            None => false,
+        }
+    }
+
+    /// How far `unit` goes from `pos`, up to `most` times, and how many.
+    #[inline]
+    fn reach(&self, unit: Unit, mut pos: usize, most: u32) -> (usize, u32) {
+        let start = pos;
+        let end = self.chars.size().min(pos.saturating_add(most as usize));
+        // The ASCII ones, a unit each.
+        match unit {
+            Unit::Any | Unit::Dot if S::PLAIN => {
+                let any = matches!(unit, Unit::Any);
+                while pos < end
+                    && let Some(code) = self.chars.unit(pos)
+                    && (any || !matches!(code, 0x0a | 0x0d))
+                {
+                    pos += 1;
+                }
+            }
+            Unit::Set(index) => {
+                let set = self.regex.sets[index].ascii;
+                while pos < end
+                    && let Some(code) = self.chars.unit(pos)
+                    && code < 128
+                    && set.has(code)
+                {
+                    pos += 1;
+                }
+            }
+            _ => {}
+        }
+        let mut count = (pos - start) as u32;
+        while count < most
+            && let Some(next) = self.step(unit, pos, false)
+        {
+            pos = next;
+            count += 1;
+        }
+        (pos, count)
+    }
+
     /// The character next to `pos` and the position after it.
+    #[inline(always)]
     fn next_to(&self, pos: usize, back: bool) -> Option<(u32, usize)> {
         let (index, next) = if back {
             (pos.checked_sub(1)?, pos - 1)
         } else {
             (pos, pos + 1)
         };
-        let c = *self.chars.get(index)?;
-        let code = u32::from(c);
-        if code < 0x10000 {
+        let code = self.chars.unit(index)?;
+        if S::PLAIN || code < 0x10000 {
             return Some((code, next));
         }
         if self.regex.unicode {
@@ -1700,33 +2007,38 @@ impl Vm<'_> {
             } else {
                 (Some(pos), Some(next), next + 1)
             };
-            let at = |place: Option<usize>| place.and_then(|place| self.chars.get(place));
+            let at = |place: Option<usize>| place.and_then(|place| self.chars.unit(place));
             if let (Some(high), Some(low)) = (at(high), at(low))
-                && let Some(whole) = pair(*high, *low)
+                && let Some(whole) = whole(high, low)
             {
                 return Some((whole.into(), past));
             }
         }
-        Some((code_of(c), next))
+        Some((code_of(char::from_u32(code)?), next))
     }
 
     /// Position after the unit, if it matches next to `pos`.
+    #[inline(always)]
     fn step(&self, unit: Unit, pos: usize, back: bool) -> Option<usize> {
         let (code, next) = self.next_to(pos, back)?;
         self.regex.accepts(unit, code).then_some(next)
     }
 
+    #[inline(always)]
     fn set_slot(&mut self, slot: usize, value: usize) {
         let old = self.slots[slot];
-        if old != value {
+        // With nowhere to go back to, a failure ends this start.
+        if old != value && self.stack.is_empty() {
+            self.slots[slot] = value;
+        } else if old != value {
             self.stack.push(Frame::Undo { slot, value: old });
             self.slots[slot] = value;
         }
     }
 
     fn holds(&self, assert: Assert, pos: usize) -> bool {
-        let before = pos.checked_sub(1).map(|i| u32::from(self.chars[i]));
-        let after = self.chars.get(pos).map(|&c| u32::from(c));
+        let before = pos.checked_sub(1).and_then(|at| self.chars.unit(at));
+        let after = self.chars.unit(pos);
         match assert {
             Assert::Start => before.is_none(),
             Assert::LineStart => before.is_none_or(is_line_end),
@@ -1755,9 +2067,15 @@ impl Vm<'_> {
         };
         let length = end - start;
         let from = if back { pos.checked_sub(length)? } else { pos };
-        let actual = self.chars.get(from..from + length)?;
-        let same = self.chars[start..end].iter().zip(actual).all(|(&a, &b)| {
-            a == b || (fold && same_letter(a.into(), b.into(), self.regex.unicode))
+        if from + length > self.chars.size() {
+            return None;
+        }
+        let same = (0..length).all(|at| {
+            let units = (self.chars.unit(start + at), self.chars.unit(from + at));
+            let (Some(a), Some(b)) = units else {
+                return false;
+            };
+            a == b || (fold && same_letter(a, b, self.regex.unicode))
         });
         same.then_some(if back { from } else { from + length })
     }
@@ -1788,7 +2106,35 @@ impl Vm<'_> {
                     max,
                     greedy,
                     back,
+                    sure,
                 } => {
+                    if greedy && !back {
+                        let (end, count) = self.reach(unit, pos, max);
+                        self.steps = self.steps.saturating_sub(u64::from(count));
+                        if at == regex.lead {
+                            self.lead_end = end;
+                        }
+                        if count < min {
+                            (pc, pos) = self.backtrack()?;
+                            continue;
+                        }
+                        if !sure && count > min {
+                            // A unit is a character, but for the pairs.
+                            let limit = if S::PLAIN || !regex.unicode {
+                                pos + min as usize
+                            } else {
+                                self.reach(unit, pos, min).0
+                            };
+                            self.stack.push(Frame::Shorter {
+                                pc,
+                                pos: end,
+                                limit,
+                                back,
+                            });
+                        }
+                        pos = end;
+                        continue;
+                    }
                     let mut count = 0;
                     let goal = if greedy { max } else { min };
                     let mut limit = pos;
@@ -1818,6 +2164,13 @@ impl Vm<'_> {
                     }
                 }
                 &Inst::Split(other) => self.stack.push(Frame::Retry { pc: other, pos }),
+                &Inst::Branch(other, first) => {
+                    if self.may_start(first, pos) {
+                        self.stack.push(Frame::Retry { pc: other, pos });
+                    } else {
+                        pc = other;
+                    }
+                }
                 &Inst::Jump(target) => pc = target,
                 &Inst::Assert(assert) => ok = self.holds(assert, pos),
                 &Inst::Save(slot) => self.set_slot(slot, pos),
@@ -1837,11 +2190,14 @@ impl Vm<'_> {
                     max,
                     greedy,
                     exit,
+                    first,
                 } => {
                     let count = self.slots[counter];
                     if count < min as usize {
                         // Another iteration is required.
-                    } else if max != u32::MAX && count >= max as usize {
+                    } else if (max != u32::MAX && count >= max as usize)
+                        || (first != UNSET && !self.may_start(first, pos))
+                    {
                         pc = exit;
                     } else if greedy {
                         self.stack.push(Frame::Retry { pc: exit, pos });

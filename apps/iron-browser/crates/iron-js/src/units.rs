@@ -518,6 +518,20 @@ impl Text {
         }
     }
 
+    /// The text, if a unit of it is a byte.
+    #[inline]
+    pub(crate) fn plain(&self) -> Option<&str> {
+        self.is_plain().then_some(&**self)
+    }
+
+    /// Adds the units from `from` up to `to` to `out`.
+    pub(crate) fn push_units(&self, from: usize, to: usize, out: &mut String) {
+        match self.plain() {
+            Some(text) => out.push_str(&text[from..to]),
+            None => out.push_str(&self.slice_units(from, to)),
+        }
+    }
+
     /// Whether a unit is a byte.
     #[inline]
     fn is_plain(&self) -> bool {

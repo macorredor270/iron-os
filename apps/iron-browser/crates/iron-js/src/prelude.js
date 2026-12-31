@@ -464,10 +464,12 @@
   // The protocol methods are loaded on first use; the native ones they fall
   // back on are kept from now.
   (function () {
-    var proto = RegExp.prototype, plain = proto.$plain;
+    var proto = RegExp.prototype, plain = proto.$plain, keep = proto.$keep;
     delete proto.$plain;
+    delete proto.$keep;
+    keep(proto.exec);
     var keys = [Symbol.match, Symbol.matchAll, Symbol.replace, Symbol.search, Symbol.split];
-    var natives = { exec: proto.exec, test: proto.test, plain: plain,
+    var natives = { exec: proto.exec, plain: plain, keep: keep,
       match: proto[Symbol.match], replace: proto[Symbol.replace],
       search: proto[Symbol.search], split: proto[Symbol.split],
       // What the methods use of the page's globals, before it can patch them.
@@ -475,7 +477,7 @@
       slice: ''.slice, includes: ''.includes, codePointAt: ''.codePointAt,
       iterator: Object.create(Object.getPrototypeOf(
         Object.getPrototypeOf([][Symbol.iterator]()))) };
-    lazily(9, [[proto, ['test', 'flags'].concat(keys)]], { natives, tag });
+    lazily(9, [[proto, ['flags'].concat(keys)]], { natives, tag });
   })();
 
   // ------------------------------------------------------------------ legacy
