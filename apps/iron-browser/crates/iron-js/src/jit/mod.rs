@@ -118,6 +118,9 @@ pub(crate) struct JitSlot {
     deopts: Cell<u8>,
     #[cfg(jit)]
     compiles: Cell<u8>,
+    /// Calls of it that compiled code left to the interpreter below.
+    #[cfg(jit)]
+    lent: Cell<u8>,
     /// Operators that met something other than numbers.
     #[cfg(jit)]
     wide: RefCell<Vec<u32>>,
@@ -165,6 +168,16 @@ impl JitSlot {
         }
         self.hits.set(n + 1);
         n + 1 >= TIER_UP
+    }
+
+    /// Whether compiled code that calls this one, which is not compiled, should
+    /// stop for it: a function that runs only a few times may well be the one
+    /// that does all the work, and garbage is only collected below.
+    pub(crate) fn lend(&self) -> bool {
+        const MOST: u8 = 64;
+        let n = self.lent.get();
+        self.lent.set((n + 1).min(MOST));
+        n < MOST
     }
 
     /// Compiled code gave up at `ip`. An operator that met other types is
@@ -1508,7 +1521,12 @@ extern "C" fn helper_interpret(
         stack[0] = core::mem::replace(&mut engine.jit_grown, Value::Undefined);
     }
     let env = ctx.env_rc.clone();
-    let result = engine.jit_interpret(ctx.chunk, ip as usize, env, stack);
+    let lent = ctx.lend.then_some(&mut ctx.handed);
+    let result = engine.jit_interpret(ctx.chunk, ip as usize, env, stack, lent);
+    if !ctx.handed.is_empty() {
+        ctx.steps_left = engine.jit_steps_left();
+        return 0xff;
+    }
     ctx.steps_left = engine.jit_steps_left();
     match result {
         // It jumps, so what comes next is not the next instruction.
@@ -1894,7 +1912,7 @@ fn settle(
     if made {
         frame.jit_makes();
     }
-    let due = outermost || engine.jit_gc_needed();
+    let due = outermost || engine.jit_gc_needed() || ctx.lend && chunk.jit.lend();
     // Below the interpreter's own loop, where garbage is collected.
     if ctx.lend && thrown.is_none() && (due || !ctx.handed.is_empty()) {
         let mut frames = vec![frame];

@@ -4500,6 +4500,7 @@ impl Engine {
         ip: usize,
         env: Option<Rc<ScopeEnv>>,
         stack: Vec<Value>,
+        lent: Option<&mut Vec<Box<Frame>>>,
     ) -> Result<Option<Value>, Unwind> {
         // The caller's frame or closure has the chunk.
         let chunk = unsafe {
@@ -4524,10 +4525,19 @@ impl Engine {
         }
         let mut done = self.jit_step(&chunk, &mut frame, &chunk.code[ip]);
         if let Ok(Exit::Call(next)) = done {
-            done = self.complete(next).map(|value| {
-                frame.push(value);
-                Exit::Next
-            });
+            done = match lent {
+                Some(lent)
+                    if matches!(chunk.code[ip], Op::Call(_) | Op::CallMethod(_) | Op::New(_))
+                        && next.chunk.jit.lend() =>
+                {
+                    lent.push(next);
+                    Ok(Exit::Next)
+                }
+                _ => self.complete(next).map(|value| {
+                    frame.push(value);
+                    Exit::Next
+                }),
+            };
         }
         self.collectable = prev;
         let value = frame.stack.pop();
