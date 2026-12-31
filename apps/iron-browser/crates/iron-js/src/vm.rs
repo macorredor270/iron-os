@@ -483,6 +483,17 @@ pub(crate) enum Exit {
     Safepoint,
 }
 
+/// The texts `typeof` gives.
+const TYPES: [(&str, Known); 7] = [
+    ("undefined", Known::Undefined),
+    ("object", Known::Object),
+    ("boolean", Known::Boolean),
+    ("number", Known::Number),
+    ("string", Known::String),
+    ("function", Known::Function),
+    ("symbol", Known::Symbol),
+];
+
 /// What a paused frame goes on with.
 #[derive(Clone, Debug)]
 pub enum Resume {
@@ -590,6 +601,8 @@ pub struct Engine {
     pub(crate) array_slice: ObjId,
     /// The texts of [`crate::known::Known`].
     pub(crate) known: Vec<Text>,
+    /// Texts of one ASCII character, once each was asked for.
+    units: Vec<Option<Text>>,
     /// The typed array an array method was just called on for.
     pub(crate) typed_this: Option<ObjId>,
     /// Everything written with `console.log`.
@@ -709,6 +722,7 @@ impl Engine {
             array_species: Default::default(),
             array_slice: ObjId::MAX,
             known: crate::known::texts(),
+            units: vec![None; 128],
             typed_this: None,
             logs: Vec::new(),
             microtasks: VecDeque::new(),
@@ -3187,7 +3201,8 @@ impl Engine {
             }
             Op::Typeof => {
                 let value = frame.pop();
-                frame.push(Value::str(value.typeof_str(&self.heap)));
+                let text = self.typeof_text(&value);
+                frame.push(Value::Str(text));
             }
             Op::Void => {
                 frame.pop();
@@ -3380,7 +3395,7 @@ impl Engine {
                 }
                 if let Some(index) = crate::value::array_index(key) {
                     let found = self.char_at(text, index);
-                    return Ok(found.map_or(Value::Undefined, character));
+                    return Ok(found.map_or(Value::Undefined, |c| Value::Str(self.unit_text(c))));
                 }
                 Proto::String.id()
             }
@@ -3390,6 +3405,43 @@ impl Engine {
             Value::Object(id) => *id,
         };
         self.get_through(start, key, object)
+    }
+
+    /// What `typeof value` gives.
+    pub(crate) fn typeof_text(&self, value: &Value) -> Text {
+        let name = value.typeof_str(&self.heap);
+        let known = TYPES.iter().position(|&(known, _)| known == name);
+        known.map_or_else(
+            || Text::from(name),
+            |at| self.known[TYPES[at].1 as usize].clone(),
+        )
+    }
+
+    /// A text of one unit; those of ASCII are made once.
+    pub(crate) fn unit_text(&mut self, unit: char) -> Text {
+        let Some(kept) = self.units.get_mut(unit as usize) else {
+            return Text::from(&*unit.encode_utf8(&mut [0; 4]));
+        };
+        kept.get_or_insert_with(|| Text::from(&*unit.encode_utf8(&mut [0; 4])))
+            .clone()
+    }
+
+    /// `left + right` of texts and numbers.
+    #[cfg(jit)]
+    pub(crate) fn jit_add(&mut self, left: Value, right: Value) -> Result<Value, Unwind> {
+        self.binary(Op::Add, left, right)
+    }
+
+    /// Whether the next value of an iterator comes from a list or an array.
+    #[cfg(jit)]
+    pub(crate) fn jit_plain_iterator(&self, id: ObjId) -> bool {
+        match self.heap.get(id) {
+            Some(Object::Iterator(IterState::Items(_) | IterState::Done)) => true,
+            Some(Object::Iterator(IterState::Array(array, ..))) => {
+                matches!(self.heap.get(*array), Some(Object::Array(_)))
+            }
+            _ => false,
+        }
     }
 
     /// The characters of a text. The last one is kept: loops ask for the same.
@@ -5714,7 +5766,7 @@ impl Engine {
     }
 
     /// Only an own, writable data property: nothing runs when it is written.
-    fn release_property(&mut self, object: ObjId, name: &str, old: &Text) -> bool {
+    pub(crate) fn release_property(&mut self, object: ObjId, name: &str, old: &Text) -> bool {
         let held = matches!(
             self.heap.own(object, name),
             Some(Slot::Data(Value::Str(text))) if Text::ptr_eq(&text, old)

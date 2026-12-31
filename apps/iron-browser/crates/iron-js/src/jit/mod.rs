@@ -330,6 +330,10 @@ pub(crate) fn encode(held: &mut Vec<Value>, value: &Value) -> (u64, u8) {
         Value::Null => (0, TAG_NULL),
         Value::Tdz => (0, TAG_OTHER),
         _ if held.len() >= MAX_HELD => (0, TAG_OTHER),
+        // The same text again and again, as `typeof` gives it.
+        Value::Str(text) if matches!(held.last(), Some(Value::Str(last)) if Text::ptr_eq(last, text)) => {
+            (held.len() as u64 - 1, TAG_HELD)
+        }
         _ => {
             held.push(value.clone());
             (held.len() as u64 - 1, TAG_HELD)
@@ -1059,7 +1063,8 @@ extern "C" fn helper_call(
             engine.heap.get(function.bits as u32),
             Some(crate::value::Object::Native { .. })
         );
-        // A native reached this way may want to know itself.
+        // Those with properties may want to know themselves.
+        let native = native && engine.jit_plain_native(function.bits as u32).is_none();
         let tag = match native {
             true => 0,
             false => helper_call(ctx, count as u32, 1, moved.as_ptr(), out_bits),
@@ -1252,6 +1257,98 @@ fn plainly_equal(
     }
 }
 
+/// What instructions mostly meet beside numbers and objects, without a frame:
+/// texts, methods of primitives, `typeof` and loops over arrays.
+#[cfg(jit)]
+#[inline(always)]
+fn quick(
+    ctx: &mut JitContext,
+    engine: &mut Engine,
+    chunk: &Chunk,
+    op: &crate::bytecode::Op,
+    operands: &[JitVal],
+    out_bits: *mut u64,
+) -> Option<u32> {
+    use crate::bytecode::Op;
+    match (op, operands) {
+        (Op::Typeof, [item]) => {
+            let value = decode(&engine.jit_held, chunk, item.bits, item.tag);
+            let text = Value::Str(engine.typeof_text(&value));
+            Some(give(engine, &text, out_bits)).filter(|tag| *tag != u32::from(TAG_OTHER))
+        }
+        (Op::ToText, [item]) => {
+            text(engine, chunk, item)?;
+            unsafe { *out_bits = item.bits };
+            Some(u32::from(item.tag))
+        }
+        (Op::Add, [left, right]) => {
+            let short = match text(engine, chunk, left) {
+                // A long one may grow where it is.
+                Some(left) => left.len() <= 32,
+                None => left.tag == TAG_NUM,
+            };
+            if !short || right.tag != TAG_NUM && text(engine, chunk, right).is_none() {
+                return None;
+            }
+            let [left, right] =
+                [left, right].map(|item| decode(&engine.jit_held, chunk, item.bits, item.tag));
+            let sum = engine.jit_add(left, right);
+            Some(deliver(ctx, engine, sum, out_bits))
+        }
+        (Op::GetField(name), [item]) if matches!(item.tag, TAG_NUM | TAG_BOOL) => {
+            let Some(Constant::Str(key)) = chunk.constants.get(*name as usize) else {
+                return None;
+            };
+            let proto = match item.tag {
+                TAG_NUM => Proto::Number,
+                _ => Proto::Boolean,
+            };
+            let site = chunk.hits.get(*name as usize)?;
+            let found = engine.heap.field(proto.id(), key, site)?;
+            (!matches!(found, Value::Undefined)).then(|| give(engine, &found, out_bits))
+        }
+        (Op::GetProp, [item, key]) => {
+            if let Some(index) = fast_index(key.bits, key.tag) {
+                let unit = text(engine, chunk, item)?.unit_at(index)?;
+                let unit = Value::Str(engine.unit_text(unit));
+                let tag = give(engine, &unit, out_bits);
+                return (tag != u32::from(TAG_OTHER)).then_some(tag);
+            }
+            let proto = match item.tag {
+                TAG_NUM => Proto::Number,
+                _ => text(engine, chunk, item).map(|_| Proto::String)?,
+            };
+            let key = text(engine, chunk, key)?.clone();
+            if !key.starts_with(|c: char| c.is_ascii_lowercase()) || &*key == "length" {
+                return None;
+            }
+            match engine.heap.fast_get(proto.id(), &key)? {
+                Slot::Data(value) if !matches!(value, Value::Undefined) => {
+                    Some(give(engine, &value, out_bits)).filter(|tag| *tag != u32::from(TAG_OTHER))
+                }
+                _ => None,
+            }
+        }
+        (Op::IterNext(slot, _) | Op::ForInNext(slot, _), []) => {
+            let Value::Object(iterator) = ctx.env_rc.as_ref()?.get(*slot) else {
+                return None;
+            };
+            if !engine.jit_can_alloc() || !engine.jit_plain_iterator(iterator) {
+                return None;
+            }
+            match engine.iterator_next(iterator) {
+                Ok(Some(value)) => Some(deliver(ctx, engine, Ok(value), out_bits)),
+                Ok(None) => Some(0xfe),
+                Err(err) => {
+                    ctx.pending_err = Some(err);
+                    Some(0xff)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Runs the instruction at `ip` as the interpreter does. `shape` has how many
 /// operands it takes and, from bit 8, how deep the stack is; `slots` are those
 /// operands. Answers 0 if it cannot, 0xfe when an iteration is over and 0xff
@@ -1301,6 +1398,9 @@ extern "C" fn helper_interpret(
     if !ctx.generic {
         return 0;
     }
+    if let Some(tag) = quick(ctx, engine, chunk, op, operands, out_bits) {
+        return tag;
+    }
     if let (Op::Add, [left, _]) = (op, operands)
         && left.tag == TAG_HELD
     {
@@ -1335,6 +1435,20 @@ extern "C" fn helper_interpret(
     }
 }
 
+/// The environment `hops` up from the running function's.
+#[cfg(jit)]
+fn environment(ctx: &JitContext, hops: u32) -> Option<&ScopeEnv> {
+    if ctx.env.is_null() || hops < ctx.hops_bias {
+        return None;
+    }
+    // SAFETY: the running closure keeps its environments.
+    let mut env = unsafe { &*ctx.env };
+    for _ in ctx.hops_bias..hops {
+        env = env.parent.as_deref()?;
+    }
+    Some(env)
+}
+
 /// `text += more`: when nothing but the variable about to be written has the
 /// left text, it is taken out of what is held, so that it grows in place.
 #[cfg(jit)]
@@ -1347,9 +1461,26 @@ fn release_held(
     slots: *const JitVal,
 ) {
     use crate::bytecode::Op;
-    let left = unsafe { *slots };
-    let Some(&(Op::SetReg(target) | Op::PopReg(target))) = chunk.code.get(ip + 1) else {
+    let (left, right) = unsafe { (*slots, *slots.add(1)) };
+    // An object could throw before the store.
+    if !matches!(right.tag, TAG_NUM | TAG_BOOL) && text(engine, chunk, &right).is_none() {
         return;
+    }
+    let register = |ip: usize| match chunk.code.get(ip) {
+        Some(&(Op::SetReg(slot) | Op::PopReg(slot))) => Some(usize::from(slot)),
+        _ => None,
+    };
+    // Where it goes, and for a script its completion value too.
+    let written = match chunk.code.get(ip + 1) {
+        Some(Op::SetReg(_) | Op::PopReg(_)) => [register(ip + 1), None],
+        Some(
+            Op::SetGlobal(_)
+            | Op::SetGlobalStrict(_)
+            | Op::SetLocal(_)
+            | Op::SetOuter(..)
+            | Op::SetField(..),
+        ) => [None, register(ip + 2)],
+        _ => return,
     };
     let same = |bits: u64, tag: u8| tag == TAG_HELD && bits == left.bits;
     let below = depth as usize - 2;
@@ -1362,12 +1493,30 @@ fn release_held(
         )
     };
     let alone = !stack.iter().any(|item| same(item.bits, item.tag))
-        && (0..n).all(|at| at == target as usize || !same(regs[at], tags[at]));
+        && (0..n).all(|at| written.contains(&Some(at)) || !same(regs[at], tags[at]));
     if alone
         && let Some(held) = engine.jit_held.get_mut(left.bits as usize)
         && matches!(held, Value::Str(text) if text.len() > 32)
     {
         let value = core::mem::replace(held, Value::Undefined);
+        match (chunk.code.get(ip + 1), &value) {
+            (Some(Op::SetField(name, _)), Value::Str(old)) => {
+                if let Some(object) = stack.last()
+                    && object.tag == TAG_OBJ
+                    && let Some(Constant::Str(name)) = chunk.constants.get(*name as usize)
+                {
+                    engine.release_property(object.bits as u32, name, old);
+                }
+            }
+            (Some(&Op::SetOuter(hops, slot)), Value::Str(old)) => {
+                if let Some(env) = environment(ctx, hops.into())
+                    && matches!(env.get(slot), Value::Str(held) if Text::ptr_eq(&held, old))
+                {
+                    env.set(slot, Value::Undefined);
+                }
+            }
+            _ => {}
+        }
         engine.jit_grown = value;
     }
 }
