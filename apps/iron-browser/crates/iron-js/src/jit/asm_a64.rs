@@ -477,6 +477,34 @@ impl Asm {
         self.rrr(0xEB00_0000, ZR, a.x(), b.x());
     }
 
+    pub fn cmp32_rr(&mut self, a: Reg, b: Reg) {
+        self.float = false;
+        self.rrr(0x6B00_0000, ZR, a.x(), b.x());
+    }
+
+    pub fn add_ptr(&mut self, dst: Reg, src: Reg) {
+        self.rrr(0x8B00_0000, dst.x(), dst.x(), src.x());
+    }
+
+    pub fn mov_r_ptr(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.mov_r_mem(dst, base, disp);
+    }
+
+    pub fn mov_r_address(&mut self, dst: Reg, address: usize) {
+        self.mov_r_imm64(dst, address as u64);
+    }
+
+    pub fn scale32(&mut self, dst: Reg, by: u32) {
+        if by.is_power_of_two() {
+            // `lsl w, w, #n` is `ubfm w, w, #(-n % 32), #(31 - n)`.
+            let n = by.trailing_zeros();
+            let bits = ((32 - n) % 32) << 16 | (31 - n) << 10;
+            self.word(0x5300_0000 | bits | dst.x() << 5 | dst.x());
+        } else {
+            self.imul32_r_r_imm32(dst, dst, by as i32);
+        }
+    }
+
     pub fn cmp32_r_imm(&mut self, r: Reg, imm: i32) {
         self.float = false;
         if (0..4096).contains(&imm) {

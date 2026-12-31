@@ -20,7 +20,8 @@
 //! ScopeEnv = what a counted pointer holds + COUNTED: +SCOPE_START usize, the
 //!             number of the first slot, +SCOPE_PARENT counted pointer or null,
 //!             +scope_words() pointer to the slots and how many there are
-//! Site: +SITE_SHAPE, +SITE_SLOT, +SITE_HOPS ({id, shape} twice), +SITE_DEPTH, all u32
+//! Site: +SITE_SHAPE, +SITE_SLOT, +SITE_HOPS ({id, shape} twice), +SITE_DEPTH, all u32,
+//!             +SITE_WRITABLE a byte
 //! ```
 //!
 //! A shape id is never given to another shape, and 0 stands for no properties
@@ -100,6 +101,7 @@ pub(crate) const SITE_SHAPE: usize = offset_of!(Site, hit) + offset_of!(Hit, sha
 pub(crate) const SITE_SLOT: usize = offset_of!(Site, hit) + offset_of!(Hit, slot);
 pub(crate) const SITE_HOPS: usize = offset_of!(Site, hit) + offset_of!(Hit, hops);
 pub(crate) const SITE_DEPTH: usize = offset_of!(Site, hit) + offset_of!(Hit, depth);
+pub(crate) const SITE_WRITABLE: usize = offset_of!(Site, hit) + offset_of!(Hit, writable);
 
 /// From the pointer of an `Rc` to what it holds: the two counts go first.
 pub(crate) const COUNTED: usize = 2 * size_of::<usize>();
@@ -115,7 +117,7 @@ const _: () = {
 
 /// Where a `Vec` keeps its pointer and its length: the standard library does
 /// not promise it, so one is looked at.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Words {
     pub(crate) pointer: usize,
     pub(crate) len: usize,

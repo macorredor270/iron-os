@@ -340,8 +340,12 @@ impl Frame {
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_env_ptr(&self) -> *const ScopeEnv {
-        Rc::as_ptr(&self.env)
+    pub(crate) fn jit_env_ptr(&self, parent: bool) -> *const ScopeEnv {
+        match (parent, &self.env.parent) {
+            (false, _) => Rc::as_ptr(&self.env),
+            (true, Some(env)) => Rc::as_ptr(env),
+            (true, None) => core::ptr::null(),
+        }
     }
 
     #[cfg(jit)]

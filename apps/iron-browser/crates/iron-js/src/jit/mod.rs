@@ -288,6 +288,9 @@ pub(crate) struct JitContext {
     pub status: u32,
     pub ret_tag: u8,
     pub this_tag: u8,
+    /// The words with the address of the object table and of the flags.
+    pub objects: *const u8,
+    pub flags: *const u8,
     // Rust-side context for helpers (never accessed by offset from asm):
     pub engine: *mut Engine,
     pub chunk: *const Chunk,
@@ -315,6 +318,13 @@ impl JitContext {
     fn stops(&self, engine: &Engine) -> bool {
         self.lend && engine.jit_gc_needed()
     }
+}
+
+/// Where a list keeps the address of its elements.
+#[cfg(jit)]
+#[inline(always)]
+fn table<T>(list: *const Vec<T>, pointer: usize) -> *const u8 {
+    list.cast::<u8>().wrapping_add(pointer)
 }
 
 /// `value` for compiled code; [`TAG_OTHER`] for a variable without a value yet,
@@ -1692,6 +1702,8 @@ impl Ready {
             status: STATUS_DEOPT,
             ret_tag: TAG_UNDEF,
             this_tag: this.1,
+            objects: table(&raw const engine.heap.objects, compiled.pointer),
+            flags: table(&raw const engine.heap.flags, compiled.pointer),
             engine: engine as *mut Engine,
             chunk: Rc::as_ptr(chunk),
             env: env.as_ref().map_or(parent, Rc::as_ptr),
@@ -1858,7 +1870,8 @@ pub(crate) fn try_osr(
         tags[n_locals + i] = tag;
     }
     let (this_bits, this_tag) = frame.jit_this_encoded(&mut engine.jit_held);
-    let env_ptr = frame.jit_env_ptr();
+    // Without variables of its own there, code starts one environment up.
+    let env_ptr = frame.jit_env_ptr(!compiled.needs_env);
     let env_rc = Some(frame.jit_env_rc());
     let mut spill = core::mem::MaybeUninit::<[JitVal; MAX_SPILL]>::uninit();
     let steps_before = engine.jit_steps_left();
@@ -1882,11 +1895,13 @@ pub(crate) fn try_osr(
         status: STATUS_DEOPT,
         ret_tag: TAG_UNDEF,
         this_tag,
+        objects: table(&raw const engine.heap.objects, compiled.pointer),
+        flags: table(&raw const engine.heap.flags, compiled.pointer),
         engine: engine as *mut Engine,
         chunk: Rc::as_ptr(&chunk),
         env: env_ptr,
         env_rc,
-        hops_bias: 0,
+        hops_bias: u32::from(!compiled.needs_env),
         generic: compiled.promoted_globals.is_empty(),
         call_depth: 0,
         pending_val: None,
