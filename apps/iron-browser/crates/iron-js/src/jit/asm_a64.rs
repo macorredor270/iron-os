@@ -6,8 +6,34 @@
 //! flags follow the last compare, `ucomisd` is unordered on NaN, and
 //! `cvttsd2si32` answers `i32::MIN` for what does not fit.
 //!
-//! `x15`-`x17` are scratch registers of this module. Anything it cannot encode
-//! makes [`Asm::finish`] return `None`, which leaves the code interpreted.
+//! `x15`-`x17` are scratch registers of this module and `x24` holds 1. Anything
+//! it cannot encode makes [`Asm::finish`] return `None`, which leaves the code
+//! interpreted.
+//!
+//! # Adding a method
+//!
+//! - Say in `asm.rs` what the method leaves in registers, memory and flags, then
+//!   give it here with the same name and the same results. Instructions the
+//!   compiler branches on set the flags; say so, as A64 has two of most: `ADDS`
+//!   for `ADD`. A branch may follow only the compare just before it (or another
+//!   branch on it).
+//! - Before emitting what sets the flags call [`Asm::compared`]: [`Asm::jcc`]
+//!   picks other conditions after `FCMP`, where unordered sets `C` and `V`.
+//! - Registers go through [`Reg::x`] and [`Xmm::d`], memory through
+//!   [`Asm::mem`], constants through [`Asm::imm`], sums through [`Asm::add`]:
+//!   those know the ranges of the immediates. `mem` and `add` use `x17` when a
+//!   number does not fit, so a value kept across them belongs in `x15`.
+//! - 32-bit operations clear the upper half, as on x86. Shifts of a `W` register
+//!   take the count modulo 32 like x86.
+//! - Number 31 is `SP` as the base of a load and in `ADD` with an immediate, but
+//!   the zero register everywhere else.
+//! - `SP` has to stay a multiple of 16, whatever is in the frame.
+//! - Where x86 needs a sequence that A64 has an instruction for (or the other way
+//!   round), prefer one method for the whole sequence: see `to_int32`,
+//!   `truncate32` and `rem_const`, with their x86 form in `compile.rs`.
+//! - Add the method to `sample` below and look at the words with
+//!   `IRON_A64_DUMP=file cargo test every_form` and `llvm-objdump`; then run
+//!   `tests/suite.sh`, which runs the code.
 
 use alloc::vec::Vec;
 
@@ -122,6 +148,9 @@ const LE: u32 = 13;
 const VAL: u32 = 15;
 const ADDR: u32 = 16;
 const OFF: u32 = 17;
+/// Holds 1 inside compiled code: the tag of numbers, `true`, and "written".
+const ONE: u32 = 24;
+const SP: u32 = 31;
 const ZR: u32 = 31;
 
 // Unscaled (`LDUR`/`STUR`) forms; the size in the top two bits gives the scale.
@@ -144,6 +173,26 @@ struct Fixup {
     conditional: bool,
 }
 
+/// How far back a conditional branch may wait for its target before an island
+/// takes it further: well within its 1 MiB.
+const ISLAND: usize = 700 << 10;
+
+/// What a branch that comes next can make use of.
+#[derive(Clone, Copy, PartialEq)]
+enum Hint {
+    None,
+    /// The compare of a register (64 bits if `wide`) with zero that starts at
+    /// this offset, or that was left out when it equals `at`'s end.
+    Zero {
+        at: usize,
+        reg: u32,
+        wide: bool,
+        dropped: bool,
+    },
+    /// A branch taken if the numbers are unordered came just before.
+    Ordered,
+}
+
 pub struct Asm {
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
@@ -152,6 +201,18 @@ pub struct Asm {
     float: bool,
     /// Something could not be encoded.
     failed: bool,
+    hint: Hint,
+    /// Where `hint` holds: the end of the code when it was noted.
+    hint_at: usize,
+    /// Where the last label is: what is before it cannot be merged with what
+    /// comes after.
+    bound_at: usize,
+    /// Fixups before this one need no island.
+    settled: usize,
+    /// Bytes from `SP` up to the frame pointer; 0 outside of the frame.
+    frame: i32,
+    /// `ONE` is set.
+    pinned: bool,
 }
 
 #[allow(dead_code)]
@@ -163,6 +224,12 @@ impl Asm {
             fixups: Vec::new(),
             float: false,
             failed: false,
+            hint: Hint::None,
+            hint_at: 0,
+            bound_at: 0,
+            settled: 0,
+            frame: 0,
+            pinned: false,
         }
     }
 
@@ -178,6 +245,7 @@ impl Asm {
 
     pub fn bind(&mut self, label: Label) {
         self.labels[label.0] = Some(self.code.len());
+        self.bound_at = self.code.len();
     }
 
     pub fn finish(mut self) -> Option<Vec<u8>> {
@@ -209,19 +277,63 @@ impl Asm {
         self.word(op | m << 16 | n << 5 | d);
     }
 
-    /// Loads an integer constant with `MOVZ`/`MOVK`.
+    /// Loads an integer constant with `MOVZ` or `MOVN` and then `MOVK`.
     fn imm(&mut self, rd: u32, value: u64) {
-        self.word(0xD280_0000 | ((value & 0xffff) as u32) << 5 | rd);
-        for half in 1..4u32 {
-            let bits = (value >> (16 * half) & 0xffff) as u32;
-            if bits != 0 {
-                self.word(0xF280_0000 | half << 21 | bits << 5 | rd);
+        let half = |i: u32| (value >> (16 * i) & 0xffff) as u32;
+        let count = |what: u32| (0..4).filter(|&i| half(i) == what).count();
+        // Halves that the first instruction leaves right.
+        let filler = if count(0xffff) > count(0) { 0xffff } else { 0 };
+        let first = (0..4).find(|&i| half(i) != filler).unwrap_or(0);
+        let (op, bits) = match filler {
+            0 => (0xD280_0000, half(first)),
+            _ => (0x9280_0000, half(first) ^ 0xffff),
+        };
+        self.word(op | first << 21 | bits << 5 | rd);
+        for i in first + 1..4 {
+            if half(i) != filler {
+                self.word(0xF280_0000 | i << 21 | half(i) << 5 | rd);
             }
         }
     }
 
+    /// A register that holds `value`: a scratch one if no other does.
+    fn small(&mut self, value: u64) -> u32 {
+        match value {
+            0 => ZR,
+            1 if self.pinned => ONE,
+            _ => {
+                self.imm(VAL, value);
+                VAL
+            }
+        }
+    }
+
+    /// New flags, of a floating point compare or not.
+    fn compared(&mut self, float: bool) {
+        self.float = float;
+        self.hint = Hint::None;
+    }
+
+    /// Notes something for the branch that comes next.
+    fn note(&mut self, hint: Hint) {
+        self.hint = hint;
+        self.hint_at = self.code.len();
+    }
+
+    /// What was noted, if nothing was emitted or bound since.
+    fn hint(&self) -> Hint {
+        if self.hint_at == self.code.len() && self.bound_at != self.hint_at {
+            return self.hint;
+        }
+        Hint::None
+    }
+
     /// A load or store of `[x(base) + disp]`; `op` is the unscaled form.
-    fn mem(&mut self, op: u32, rt: u32, base: u32, disp: i32) {
+    fn mem(&mut self, op: u32, rt: u32, mut base: u32, mut disp: i32) {
+        // Offsets up from `SP` reach further than down from the frame pointer.
+        if base == Reg::Rbp.x() && disp < 0 && disp >= -self.frame {
+            (base, disp) = (SP, disp + self.frame);
+        }
         // The size field, except that `D` registers reuse 0b11 like `X`.
         let scale = op >> 30;
         let step = 1i32 << scale;
@@ -240,37 +352,46 @@ impl Asm {
     /// `rd = rn + value`, setting the flags when `flags` (never with `SP`).
     fn add(&mut self, rd: u32, rn: u32, value: i32, flags: bool) {
         let magnitude = value.unsigned_abs();
+        let set = if flags { 0x2000_0000 } else { 0 };
+        // Subtracts what is negative, so that `sub` leaves the carry `jcc` expects.
+        let minus = if value < 0 { 0x4000_0000 } else { 0 };
         if magnitude < 4096 {
-            let mut op = if value < 0 { 0xD100_0000 } else { 0x9100_0000 };
-            if flags {
-                op |= 0x2000_0000;
-            }
-            self.word(op | magnitude << 10 | rn << 5 | rd);
+            self.word(0x9100_0000 | minus | set | magnitude << 10 | rn << 5 | rd);
+        } else if magnitude < 1 << 24 && magnitude & 0xfff == 0 {
+            self.word(0x9140_0000 | minus | set | magnitude >> 12 << 10 | rn << 5 | rd);
         } else if rd == ZR || rn == ZR {
             // Register 31 means zero, not `SP`, in the register form.
             self.failed = true;
         } else {
-            self.imm(OFF, value as i64 as u64);
-            let op = if flags { 0xAB00_0000 } else { 0x8B00_0000 };
-            self.rrr(op, rd, rn, OFF);
+            self.imm(OFF, u64::from(magnitude));
+            self.rrr(0x8B00_0000 | minus | set, rd, rn, OFF);
         }
     }
 
-    /// `x(base) + x(index) * scale` into `ADDR`.
-    fn index(&mut self, base: Reg, index: Reg, scale: u8) {
-        if !matches!(scale, 1 | 2 | 4 | 8) {
+    /// A load or store of `[base + index * scale + disp]`.
+    fn indexed(&mut self, op: u32, rt: u32, base: Reg, index: Reg, scale: u8, disp: i32) {
+        if !matches!(scale, 1 | 2 | 4 | 8) || base == Reg::Rsp {
             self.failed = true;
         }
         let shift = scale.trailing_zeros();
-        self.word(0x8B00_0000 | index.x() << 16 | shift << 10 | base.x() << 5 | ADDR);
+        let place = index.x() << 16 | base.x() << 5;
+        if disp == 0 && (shift == 0 || shift == op >> 30) {
+            let scaled = if shift == 0 { 0 } else { 0x1000 };
+            self.word(op | 0x0020_6800 | scaled | place | rt);
+        } else {
+            self.word(0x8B00_0000 | shift << 10 | place | ADDR);
+            self.mem(op, rt, ADDR, disp);
+        }
     }
 
     // ------------------------------------------------------------- stack / flow
 
-    /// The first push is the frame pointer, which here saves `LR` with it.
+    /// The first push is the frame pointer, which here saves `LR` with it. Each
+    /// takes 16 bytes: there is room for one more register, `ONE` with `Rbx`.
     pub fn push(&mut self, r: Reg) {
         match r {
             Reg::Rbp => self.word(0xA9BF_7BFD),  // stp x29, x30, [sp, #-16]!
+            Reg::Rbx => self.word(0xA9BF_63F3),  // stp x19, x24, [sp, #-16]!
             _ => self.word(0xF81F_0FE0 | r.x()), // str xr, [sp, #-16]!
         }
     }
@@ -278,6 +399,7 @@ impl Asm {
     pub fn pop(&mut self, r: Reg) {
         match r {
             Reg::Rbp => self.word(0xA8C1_7BFD),  // ldp x29, x30, [sp], #16
+            Reg::Rbx => self.word(0xA8C1_63F3),  // ldp x19, x24, [sp], #16
             _ => self.word(0xF841_07E0 | r.x()), // ldr xr, [sp], #16
         }
     }
@@ -293,39 +415,147 @@ impl Asm {
             conditional: false,
         });
         self.word(0x1400_0000);
+        self.island();
     }
 
-    fn branch(&mut self, cond: u32, label: Label) {
+    /// After a jump, where nothing runs into it: jumps for the conditional
+    /// branches further back whose target may end up out of their reach.
+    fn island(&mut self) {
+        let settled =
+            |asm: &Asm, fix: &Fixup| !fix.conditional || asm.labels[fix.label.0].is_some();
+        while let Some(fix) = self.fixups.get(self.settled) {
+            if settled(self, fix) {
+                self.settled += 1;
+            } else if self.code.len() - fix.at < ISLAND {
+                return;
+            } else {
+                break;
+            }
+        }
+        for i in self.settled..self.fixups.len() {
+            if settled(self, &self.fixups[i]) {
+                continue;
+            }
+            let here = self.label();
+            self.bind(here);
+            let label = core::mem::replace(&mut self.fixups[i].label, here);
+            self.fixups.push(Fixup {
+                at: self.code.len(),
+                label,
+                conditional: false,
+            });
+            self.word(0x1400_0000);
+        }
+    }
+
+    /// The conditional branch `op`, which jumps on the opposite with the bit
+    /// `inverse` changed.
+    fn branch_op(&mut self, op: u32, inverse: u32, label: Label) {
+        let far = |at: usize| self.code.len() - at >= ISLAND;
+        if self.labels[label.0].is_some_and(far) {
+            self.word((op ^ inverse) | 2 << 5); // over the next one
+            self.fixups.push(Fixup {
+                at: self.code.len(),
+                label,
+                conditional: false,
+            });
+            self.word(0x1400_0000);
+            return;
+        }
         self.fixups.push(Fixup {
             at: self.code.len(),
             label,
             conditional: true,
         });
-        self.word(0x5400_0000 | cond);
+        self.word(op);
     }
 
+    fn branch(&mut self, cond: u32, label: Label) {
+        self.branch_op(0x5400_0000 | cond, 1, label);
+    }
+
+    /// Whether the branch just before goes to `label` too; if so it is undone.
+    fn undo_branch(&mut self, label: Label) -> bool {
+        let at = self.code.len() - 4;
+        let same = |fix: &Fixup| fix.conditional && fix.at == at && fix.label == label;
+        let undone = self.fixups.last().is_some_and(same);
+        if undone {
+            self.fixups.pop();
+            self.code.truncate(at);
+        }
+        undone
+    }
+
+    /// Branches on the compare just before, which may be left out when the
+    /// branch itself can do it. Several may follow one compare.
     pub fn jcc(&mut self, cond: Cond, label: Label) {
+        let hint = self.hint();
         if self.float {
+            let ordered = hint == Hint::Ordered;
             // After `FCMP`, unordered is `C` and `V`.
             match cond {
                 Cond::A => self.branch(GT, label),
                 Cond::Ae => self.branch(GE, label),
                 Cond::B => self.branch(LT, label),
                 Cond::Be => self.branch(LE, label),
-                Cond::P => self.branch(VS, label),
+                Cond::P => {
+                    self.branch(VS, label);
+                    self.note(Hint::Ordered);
+                }
                 Cond::Np => self.branch(VC, label),
+                Cond::E if ordered => self.branch(EQ, label),
+                // `NE` holds for unordered too.
+                Cond::Ne if ordered => {
+                    self.undo_branch(label);
+                    self.branch(NE, label);
+                }
                 // x86 counts unordered as equal.
                 Cond::E => {
                     self.branch(EQ, label);
                     self.branch(VS, label);
                 }
                 Cond::Ne => {
-                    self.word(0x5400_0000 | 2 << 5 | VS); // skip the next one
+                    let skip = self.label();
+                    self.branch(VS, skip);
                     self.branch(NE, label);
+                    self.bind(skip);
                 }
                 Cond::L | Cond::Ge | Cond::Le | Cond::G => self.failed = true,
             }
             return;
+        }
+        if let Hint::Zero {
+            at,
+            reg,
+            wide,
+            dropped,
+        } = hint
+        {
+            let size = if wide { 1 << 31 } else { 0 };
+            let zero = match cond {
+                Cond::E => Some(0x3400_0000),
+                Cond::Ne => Some(0x3500_0000),
+                _ => None,
+            };
+            if let Some(op) = zero {
+                if !dropped {
+                    self.code.truncate(at);
+                }
+                self.branch_op(op | size | reg, 1 << 24, label);
+                self.note(Hint::Zero {
+                    at,
+                    reg,
+                    wide,
+                    dropped: true,
+                });
+                return;
+            }
+            if dropped {
+                self.zero(reg, wide);
+            }
+        } else if matches!(self.hint, Hint::Zero { dropped: true, .. }) {
+            // The compare this one is for is gone.
+            self.failed = true;
         }
         let code = match cond {
             Cond::B => LO,
@@ -364,6 +594,9 @@ impl Asm {
         } else {
             self.rrr(0xAA00_03E0, dst.x(), 0, src.x());
         }
+        if dst == Reg::Rsp {
+            self.frame = 0;
+        }
     }
 
     pub fn mov_r_imm64(&mut self, dst: Reg, imm: u64) {
@@ -384,8 +617,8 @@ impl Asm {
     }
 
     pub fn mov_mem_imm32(&mut self, base: Reg, disp: i32, imm: i32) {
-        self.imm(VAL, imm as i64 as u64);
-        self.mem(STR_X, VAL, base.x(), disp);
+        let value = self.small(imm as i64 as u64);
+        self.mem(STR_X, value, base.x(), disp);
     }
 
     pub fn mov32_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
@@ -393,8 +626,8 @@ impl Asm {
     }
 
     pub fn mov32_mem_imm(&mut self, base: Reg, disp: i32, imm: u32) {
-        self.imm(VAL, u64::from(imm));
-        self.mem(STR_W, VAL, base.x(), disp);
+        let value = self.small(u64::from(imm));
+        self.mem(STR_W, value, base.x(), disp);
     }
 
     pub fn mov32_r_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
@@ -410,8 +643,8 @@ impl Asm {
     }
 
     pub fn mov8_mem_imm(&mut self, base: Reg, disp: i32, imm: u8) {
-        self.imm(VAL, u64::from(imm));
-        self.mem(STR_B, VAL, base.x(), disp);
+        let value = self.small(u64::from(imm));
+        self.mem(STR_B, value, base.x(), disp);
     }
 
     pub fn lea_r_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
@@ -419,24 +652,21 @@ impl Asm {
     }
 
     pub fn mov_r_sib(&mut self, dst: Reg, base: Reg, index: Reg, scale: u8, disp: i32) {
-        self.index(base, index, scale);
-        self.mem(LDR_X, dst.x(), ADDR, disp);
+        self.indexed(LDR_X, dst.x(), base, index, scale, disp);
     }
 
     pub fn mov_sib_r(&mut self, base: Reg, index: Reg, scale: u8, disp: i32, src: Reg) {
-        self.index(base, index, scale);
-        self.mem(STR_X, src.x(), ADDR, disp);
+        self.indexed(STR_X, src.x(), base, index, scale, disp);
     }
 
     pub fn mov8_sib_r(&mut self, base: Reg, index: Reg, scale: u8, disp: i32, src: Reg) {
-        self.index(base, index, scale);
-        self.mem(STR_B, src.x(), ADDR, disp);
+        self.indexed(STR_B, src.x(), base, index, scale, disp);
     }
 
     // --------------------------------------------------------- integer ALU
 
     pub fn add_r_imm32(&mut self, dst: Reg, imm: i32) {
-        self.float = false;
+        self.compared(false);
         self.add(dst.x(), dst.x(), imm, true);
     }
 
@@ -446,10 +676,13 @@ impl Asm {
             return;
         };
         if dst == Reg::Rsp {
-            // `SP` stays 16-byte aligned.
-            self.add(ZR, ZR, -((imm + 15) & !15), false);
+            // Makes the frame, just below the frame pointer; 16-byte aligned.
+            self.frame = (imm + 15) & !15;
+            self.add(SP, SP, -self.frame, false);
+            self.pinned = true;
+            self.imm(ONE, 1);
         } else {
-            self.float = false;
+            self.compared(false);
             self.add(dst.x(), dst.x(), negated, true);
         }
     }
@@ -459,27 +692,29 @@ impl Asm {
             self.failed = true;
             return;
         };
-        self.float = false;
+        self.compared(false);
         self.mem(LDR_X, VAL, base.x(), disp);
         self.add(VAL, VAL, negated, true);
         self.mem(STR_X, VAL, base.x(), disp);
     }
 
     pub fn cmp8_mem_imm(&mut self, base: Reg, disp: i32, imm: u8) {
-        self.float = false;
+        self.compared(false);
         self.mem(LDR_B, VAL, base.x(), disp);
         // subs wzr, w15, #imm
         self.word(0x7100_0000 | u32::from(imm) << 10 | VAL << 5 | ZR);
     }
 
     pub fn cmp_rr(&mut self, a: Reg, b: Reg) {
-        self.float = false;
+        self.compared(false);
         self.rrr(0xEB00_0000, ZR, a.x(), b.x());
     }
 
     pub fn cmp32_r_imm(&mut self, r: Reg, imm: i32) {
-        self.float = false;
-        if (0..4096).contains(&imm) {
+        self.compared(false);
+        if imm == 0 {
+            self.zero(r.x(), false);
+        } else if (0..4096).contains(&imm) {
             self.word(0x7100_0000 | (imm as u32) << 10 | r.x() << 5 | ZR);
         } else {
             self.imm(OFF, u64::from(imm as u32));
@@ -487,14 +722,35 @@ impl Asm {
         }
     }
 
+    /// Compares a register with zero: the flags of `test` with itself.
+    fn zero(&mut self, reg: u32, wide: bool) {
+        let at = self.code.len();
+        let size = if wide { 1 << 31 } else { 0 };
+        self.word(0x7100_0000 | size | reg << 5 | ZR);
+        self.note(Hint::Zero {
+            at,
+            reg,
+            wide,
+            dropped: false,
+        });
+    }
+
     pub fn test32_rr(&mut self, a: Reg, b: Reg) {
-        self.float = false;
-        self.rrr(0x6A00_0000, ZR, a.x(), b.x());
+        self.compared(false);
+        if a == b {
+            self.zero(a.x(), false);
+        } else {
+            self.rrr(0x6A00_0000, ZR, a.x(), b.x());
+        }
     }
 
     pub fn test_rr(&mut self, a: Reg, b: Reg) {
-        self.float = false;
-        self.rrr(0xEA00_0000, ZR, a.x(), b.x());
+        self.compared(false);
+        if a == b {
+            self.zero(a.x(), true);
+        } else {
+            self.rrr(0xEA00_0000, ZR, a.x(), b.x());
+        }
     }
 
     pub fn xor32_rr(&mut self, dst: Reg, src: Reg) {
@@ -538,12 +794,10 @@ impl Asm {
         self.word(0x9340_7C00 | src.x() << 5 | dst.x());
     }
 
-    /// `asr w2, w9, #31`
-    pub fn cdq(&mut self) {
-        self.word(0x131F_7C00 | Reg::Rax.x() << 5 | Reg::Rdx.x());
-    }
+    /// Nothing: [`Asm::idiv32`] takes 32 bits.
+    pub fn cdq(&mut self) {}
 
-    /// Divides `Rax` (which `cdq` sign-extended): quotient in `Rax`,
+    /// Divides `Rax`: quotient in `Rax`,
     /// remainder in `Rdx`.
     pub fn idiv32(&mut self, src: Reg) {
         let (rax, rdx) = (Reg::Rax.x(), Reg::Rdx.x());
@@ -567,7 +821,7 @@ impl Asm {
     }
 
     pub fn sub32_rr(&mut self, dst: Reg, src: Reg) {
-        self.float = false;
+        self.compared(false);
         self.rrr(0x6B00_0000, dst.x(), dst.x(), src.x());
     }
 
@@ -610,7 +864,7 @@ impl Asm {
     }
 
     pub fn ucomisd(&mut self, a: Xmm, b: Xmm) {
-        self.float = true;
+        self.compared(true);
         self.rrr(0x1E60_2000, 0, a.d(), b.d()); // fcmp
     }
 
@@ -621,13 +875,61 @@ impl Asm {
     /// `FCVTZS` saturates and turns NaN into 0, x86 answers `i32::MIN` for
     /// both, and the compiler relies on it. Clobbers the flags.
     pub fn cvttsd2si32(&mut self, dst: Reg, src: Xmm) {
-        self.float = false;
+        self.compared(false);
         self.word(0x9E78_0000 | src.d() << 5 | ADDR); // fcvtzs x16, d
         self.word(0x52B0_0000 | OFF); // mov w17, #0x8000_0000
         self.word(0xEB20_C000 | ADDR << 16 | ADDR << 5 | ZR); // cmp x16, w16, sxtw
         self.rrr(0x1A80_0000 | EQ << 12, ADDR, ADDR, OFF); // csel w16
         self.rrr(0x1E60_2000, 0, src.d(), src.d()); // fcmp d, d
         self.rrr(0x1A80_0000 | VS << 12, dst.x(), OFF, ADDR); // csel dst
+    }
+
+    /// The integer part of `src` if it is an `i32`; anything otherwise, so that
+    /// only a caller that converts it back and compares can use it.
+    pub fn truncate32(&mut self, dst: Reg, src: Xmm) {
+        self.word(0x1E78_0000 | src.d() << 5 | dst.x()); // fcvtzs w, d
+    }
+
+    /// `ToInt32(src)` in `dst`, and to `done`; goes on if it takes more work.
+    /// Below 2^63 the low half of the integer is the answer, and NaN gives 0.
+    pub fn to_int32(&mut self, dst: Reg, src: Xmm, done: Label) {
+        self.compared(false);
+        self.word(0x9E78_0000 | src.d() << 5 | ADDR); // fcvtzs x16, d
+        self.rrr(0x2A00_03E0, dst.x(), 0, ADDR); // mov w, w16
+        // `V` if it saturated: x16 - 1 or x16 + 1 overflows.
+        self.word(0xF100_0400 | ADDR << 5 | ZR); // cmp x16, #1
+        self.word(0xBA41_0801 | VC << 12 | ADDR << 5); // ccmn x16, #1, #v, vc
+        self.branch(VC, done);
+    }
+
+    /// `dst = src % divisor`, both 32 bits, not negative.
+    pub fn rem_const(&mut self, dst: Reg, src: Reg, divisor: i32) {
+        if divisor.count_ones() == 1 && divisor > 1 {
+            let ones = divisor.trailing_zeros();
+            // and w, w, #(divisor - 1)
+            self.word(0x1200_0000 | (ones - 1) << 10 | src.x() << 5 | dst.x());
+            return;
+        }
+        self.imm(OFF, divisor as u64);
+        self.rrr(0x1AC0_0C00, ADDR, src.x(), OFF); // sdiv w16, src, w17
+        // msub dst, w16, w17, src
+        self.word(0x1B00_8000 | OFF << 16 | src.x() << 10 | ADDR << 5 | dst.x());
+    }
+
+    /// Loads a constant. Changes `Rax`.
+    pub fn mov_x_f64(&mut self, dst: Xmm, value: f64) {
+        let bits = value.to_bits();
+        // ±(16..=31) / 16 * 2^(-3..=4) has a form of its own.
+        let exponent = (bits >> 52 & 0x7ff) as i32 - 1023;
+        if bits << 16 == 0 && (-3..=4).contains(&exponent) {
+            let short = (bits >> 63) << 7 | ((exponent + 3) as u64 ^ 4) << 4 | (bits >> 48 & 15);
+            self.word(0x1E60_1000 | (short as u32) << 13 | dst.d()); // fmov d, #
+        } else if bits == 0 {
+            self.xorpd(dst, dst);
+        } else {
+            self.imm(Reg::Rax.x(), bits);
+            self.movq_x_r(dst, Reg::Rax);
+        }
     }
 
     pub fn cvtsi2sd32(&mut self, dst: Xmm, src: Reg) {
@@ -651,9 +953,9 @@ mod tests {
         a.bind(top);
         a.push(Rbp);
         a.push(R12);
+        a.push(Rbx);
         a.mov_rr(Rbp, Rsp);
         a.sub_r_imm32(Rsp, 1576);
-        a.mov_rr(Rsp, Rbp);
         a.mov_rr(Rbx, Rdi);
         a.mov_r_imm64(Rax, 0x1234_0000_ffff_0001);
         a.mov32_r_imm(Rsi, 0x8000_0000);
@@ -731,15 +1033,130 @@ mod tests {
         a.jmp(top);
         a.call_r(Rax);
         a.jmp_r(Rsi);
+        a.truncate32(Rcx, Xmm::Xmm9);
+        let done = a.label();
+        a.to_int32(Rcx, Xmm::Xmm1, done);
+        a.bind(done);
+        a.rem_const(R8, Rax, 1_000_003);
+        a.rem_const(R8, Rax, 1024);
+        for value in [1.0, -1.0, 0.125, 31.0, 0.0, -0.0, 0.1, 1e6] {
+            a.mov_x_f64(Xmm::Xmm9, value);
+        }
+        for value in [
+            0,
+            1,
+            u64::MAX,
+            !5,
+            5 << 32,
+            i64::MIN as u64,
+            0xffff_0000_1234_ffff,
+        ] {
+            a.mov_r_imm64(Rdx, value);
+        }
+        a.add_r_imm32(Rsi, -8192);
+        a.test32_rr(Rax, Rax);
+        a.jcc(Cond::E, top);
+        a.jcc(Cond::L, top);
+        a.test_rr(Rax, Rcx);
+        a.jcc(Cond::Ne, top);
+        a.cmp32_r_imm(Rcx, 0);
+        a.jcc(Cond::Ne, top);
+        a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+        a.jcc(Cond::P, top);
+        a.jcc(Cond::Ne, top);
+        a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+        a.jcc(Cond::P, done);
+        a.jcc(Cond::E, top);
+        a.mov8_mem_imm(R15, 3, 0);
+        a.mov32_mem_imm(R15, 4, 0);
+        a.mov_mem_imm32(R15, 8, 3);
+        a.mov_rr(Rsp, Rbp);
+        a.pop(Rbx);
         a.pop(R12);
         a.pop(Rbp);
         a.ret();
         a.finish().expect("everything encodes")
     }
 
-    /// Running the code takes an AArch64 machine: `tests/qemu.sh` does that.
+    /// Running the code takes an AArch64 machine: `tests/suite.sh` does that.
     #[test]
     fn every_form_encodes() {
-        assert_eq!(sample().len() % 4, 0);
+        extern crate std;
+        let code = sample();
+        assert_eq!(code.len() % 4, 0);
+        // For `llvm-objdump`, as `.inst` lines of an assembly file.
+        if let Ok(path) = std::env::var("IRON_A64_DUMP") {
+            let words = code
+                .chunks(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+            let text: std::vec::Vec<_> = words.map(|w| std::format!(".inst {w:#010x}")).collect();
+            std::fs::write(path, text.join("\n") + "\n").unwrap();
+        }
+    }
+
+    /// Follows the branch at `at`, and the ones it leads to.
+    fn follow(code: &[u8], mut at: usize) -> usize {
+        loop {
+            let word = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+            let (bits, shift) = match word >> 24 {
+                0x54 | 0x34 | 0x35 | 0xb4 | 0xb5 => (19, 5),
+                0x14..=0x17 => (26, 0),
+                _ => return at,
+            };
+            let field = (word >> shift << (32 - bits)) as i32 >> (32 - bits);
+            at = at.checked_add_signed(field as isize * 4).unwrap();
+        }
+    }
+
+    #[test]
+    fn conditional_branches_reach_any_distance() {
+        let mut a = Asm::new();
+        let (start, end) = (a.label(), a.label());
+        a.bind(start);
+        a.ret();
+        let mut forward = alloc::vec::Vec::new();
+        for i in 0..2000 {
+            a.test_rr(Reg::Rax, Reg::Rax);
+            forward.push(a.offset() - 4);
+            a.jcc(Cond::E, end);
+            let next = a.label();
+            a.jmp(next);
+            for _ in 0..300 {
+                a.mov_rr(Reg::Rax, Reg::Rcx);
+            }
+            a.bind(next);
+            if i % 500 == 499 {
+                a.cmp_rr(Reg::Rax, Reg::Rcx);
+                a.jcc(Cond::Ne, start);
+            }
+        }
+        a.bind(end);
+        let last = a.offset();
+        a.ret();
+        a.cmp_rr(Reg::Rax, Reg::Rcx);
+        let back = a.offset();
+        a.jcc(Cond::L, start);
+        a.ret();
+        let code = a.finish().expect("in reach");
+        assert!(last > 2 << 20);
+        for at in forward {
+            assert_eq!(follow(&code, at), last);
+        }
+        // The opposite condition jumps over the long branch.
+        assert_eq!(code[back], 0x4a);
+        assert_eq!(follow(&code, back), back + 8);
+        assert_eq!(follow(&code, back + 4), 0);
+    }
+
+    #[test]
+    fn a_compare_that_is_gone_is_not_branched_on() {
+        let mut a = Asm::new();
+        let label = a.label();
+        a.bind(label);
+        a.test_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cond::E, label);
+        a.mov_rr(Reg::Rcx, Reg::Rax);
+        a.jcc(Cond::L, label);
+        assert!(a.finish().is_none());
     }
 }

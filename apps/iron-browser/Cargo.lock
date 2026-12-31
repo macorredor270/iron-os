@@ -96,6 +96,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "iron-js-check"
+version = "0.1.0"
+dependencies = [
+ "iron-js",
+ "iron-rt",
+]
+
+[[package]]
 name = "iron-layout"
 version = "0.1.0"
 dependencies = [

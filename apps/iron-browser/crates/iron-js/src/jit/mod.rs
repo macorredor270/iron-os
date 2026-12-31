@@ -1361,7 +1361,10 @@ fn release_held(
             core::slice::from_raw_parts(ctx.tags, n),
         )
     };
-    let alone = !stack.iter().any(|item| same(item.bits, item.tag))
+    // `text += text` needs it on the right too.
+    let right = unsafe { *slots.add(1) };
+    let alone = !same(right.bits, right.tag)
+        && !stack.iter().any(|item| same(item.bits, item.tag))
         && (0..n).all(|at| at == target as usize || !same(regs[at], tags[at]));
     if alone
         && let Some(held) = engine.jit_held.get_mut(left.bits as usize)

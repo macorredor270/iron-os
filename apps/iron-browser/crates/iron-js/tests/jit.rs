@@ -410,3 +410,29 @@ fn calls_with_lists_of_arguments_are_compiled() {
          6|9|5||2|9||1|true|none|2|none|6|4"
     );
 }
+
+#[test]
+fn a_text_added_to_itself_is_whole_on_both_sides() {
+    assert_eq!(
+        eval(
+            "(function () {
+                var a = 's';
+                for (var i = 0; i < 24; i++) {
+                    a += i;
+                    if (a.length > 4000) a = 's';
+                    a += a;
+                }
+                return a.length + a.includes('undefined') + a.slice(-6);
+            })()"
+        ),
+        eval(
+            "var a = 's';
+             for (var i = 0; i < 24; i++) {
+                a = [a, i].join('');
+                if (a.length > 4000) a = 's';
+                a = [a, a].join('');
+             }
+             a.length + a.includes('undefined') + a.slice(-6)"
+        )
+    );
+}

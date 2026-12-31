@@ -2,6 +2,7 @@
 # The engine crates are `#![no_std]` + `alloc`; only `iron-browser-linux`
 # uses `std`. `iron-browser-iron` is the IRON OS user-space ELF and is built
 # by `tools/user_build.rs` for each kernel target, never for the host.
+# `iron-js-check` is the tests of iron-js as such a program, in no image.
 [workspace]
 resolver = "3"
 members = [
@@ -22,6 +23,7 @@ members = [
     "crates/iron-desktop",
     "crates/iron-browser-linux",
     "crates/iron-browser-iron",
+    "crates/iron-js-check",
 ]
 default-members = [
     "crates/iron-dom",
