@@ -339,6 +339,12 @@ impl Frame {
         self.env = env;
     }
 
+    /// It is a call by `new`.
+    #[cfg(jit)]
+    pub(crate) fn jit_makes(&mut self) {
+        self.construct = Some(self.env.clone());
+    }
+
     #[cfg(jit)]
     pub(crate) fn jit_env_ptr(&self, parent: bool) -> *const ScopeEnv {
         match (parent, &self.env.parent) {
@@ -4204,6 +4210,22 @@ impl Engine {
             Rc::as_ptr(proto),
             env.as_deref().map_or(core::ptr::null(), |e| e),
         ))
+    }
+
+    /// What `new` gives to the function `id`.
+    #[cfg(jit)]
+    pub(crate) fn jit_new_object(&mut self, id: ObjId) -> Option<ObjId> {
+        let callee = Value::Object(id);
+        if !self.jit_can_alloc() || !self.is_constructor(&callee) {
+            return None;
+        }
+        let prototype = match self.get_known(&callee, Known::Prototype).ok()? {
+            Value::Object(id) if !matches!(self.heap.get(id), Some(Object::Symbol { .. })) => id,
+            _ => Proto::Object.id(),
+        };
+        let object = self.heap.alloc_plain();
+        self.heap.set_prototype(object, prototype);
+        Some(object)
     }
 
     /// The same for `new`: a function or a class that extends nothing.

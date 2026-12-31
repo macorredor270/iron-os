@@ -15,7 +15,7 @@ use core::mem::offset_of;
 
 use crate::bytecode::{Chunk, Constant, FunctionProto, Op};
 use crate::jit::asm::{Asm, Cond, Label, Reg, Xmm};
-use crate::jit::direct::NOT_THIS_WAY;
+use crate::jit::direct::{MAKES, METHOD, NOT_THIS_WAY, PLAIN};
 use crate::jit::mem::CodeBuf;
 use crate::jit::{
     JitContext, JitHelpers, JitSlot, JitVal, STATUS_DEOPT, STATUS_RETURN, STATUS_STEP_LIMIT,
@@ -1058,6 +1058,27 @@ impl<'a> Compiler<'a> {
             .mov_r_ptr(Reg::Rdx, Reg::Rdx, self.array.pointer as i32);
         self.asm.scale32(Reg::Rsi, layout::VALUE_SIZE as u32);
         self.asm.add_ptr(Reg::Rdx, Reg::Rsi);
+    }
+
+    /// Calls the function in `callee`, its id in `RCX`, as `direct` says; to
+    /// `other` if it cannot be called so.
+    fn emit_direct(&mut self, (callee, argc, how): (usize, u8, u32), other: Label) {
+        self.emit_object(Reg::Rdi, Reg::Rcx);
+        self.asm.cmp8_mem_imm(Reg::Rdi, 0, kind::FUNCTION);
+        self.asm.jcc(Cond::Ne, other);
+        self.asm.mov_r_ptr(Reg::Rax, Reg::Rdi, layout::CODE as i32);
+        let chunk = layout::COUNTED + offset_of!(FunctionProto, chunk);
+        self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, chunk as i32);
+        let direct = layout::COUNTED + offset_of!(Chunk, jit) + JitSlot::DIRECT;
+        self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, direct as i32);
+        self.asm.test_rr(Reg::Rax, Reg::Rax);
+        self.asm.jcc(Cond::E, other);
+        self.asm
+            .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(callee));
+        self.asm.mov32_r_imm(Reg::Rdx, argc.into());
+        self.asm.mov32_r_imm(Reg::Rcx, how);
+        self.asm.call_r(Reg::Rax);
+        self.invalidate_all_xmm();
     }
 
     /// Has the interpreter run the instruction at `ip`, which takes the top
@@ -2832,6 +2853,43 @@ impl<'a> Compiler<'a> {
                     self.slot_tag_known[d] = TAG_OBJ;
                     ip += 1;
                 }
+                Op::New(argc) => {
+                    let base = d - usize::from(argc) - 1;
+                    let [slow, resume] = self.slow_label(ip, ip + 1, d, usize::from(argc) + 1);
+                    let after = self.deopt_label(ip + 1, base, STATUS_DEOPT);
+                    let [given, done] = [self.asm.label(), self.asm.label()];
+                    let result = offset_of!(JitContext, ret_bits) as i32;
+                    self.emit_id(base, Reg::Rsi, slow);
+                    self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
+                    self.call_helper(offset_of!(JitHelpers, construct) as i32);
+                    self.asm.test32_rr(Reg::Rax, Reg::Rax);
+                    self.asm.jcc(Cond::E, slow);
+                    self.asm.movsd_x_mem(Xmm::Xmm0, Reg::Rbx, result);
+                    self.asm
+                        .movsd_mem_x(Reg::Rbp, self.scratch_out(), Xmm::Xmm0);
+                    self.asm
+                        .mov32_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(base));
+                    self.emit_direct((base, argc, MAKES), slow);
+                    self.asm.cmp32_r_imm(Reg::Rax, NOT_THIS_WAY);
+                    self.asm.jcc(Cond::E, slow);
+                    self.asm.cmp32_r_imm(Reg::Rax, 0xff);
+                    self.asm.jcc(Cond::E, after);
+                    self.asm.cmp32_r_imm(Reg::Rax, TAG_OBJ.into());
+                    self.asm.jcc(Cond::E, given);
+                    self.asm
+                        .movsd_x_mem(Xmm::Xmm0, Reg::Rbp, self.scratch_out());
+                    self.asm.jmp(done);
+                    self.asm.bind(given);
+                    self.asm.movsd_x_mem(Xmm::Xmm0, Reg::Rbx, result);
+                    self.asm.bind(done);
+                    self.asm
+                        .movsd_mem_x(Reg::Rbp, self.slot_bits(base), Xmm::Xmm0);
+                    self.asm
+                        .mov8_mem_imm(Reg::Rbp, self.slot_tag(base), TAG_OBJ);
+                    self.asm.bind(resume);
+                    self.slot_tag_known[base..d].fill(0);
+                    ip += 1;
+                }
                 Op::Call(argc) | Op::CallMethod(argc) => {
                     let is_method = matches!(op, Op::CallMethod(_));
                     let total = argc as usize + 1 + usize::from(is_method);
@@ -2841,21 +2899,8 @@ impl<'a> Compiler<'a> {
                     let [call, done] = [self.asm.label(), self.asm.label()];
                     let callee = base + usize::from(is_method);
                     self.emit_id(callee, Reg::Rcx, call);
-                    self.emit_object(Reg::Rdi, Reg::Rcx);
-                    self.asm.cmp8_mem_imm(Reg::Rdi, 0, kind::FUNCTION);
-                    self.asm.jcc(Cond::Ne, call);
-                    self.asm.mov_r_ptr(Reg::Rax, Reg::Rdi, layout::CODE as i32);
-                    let chunk = layout::COUNTED + offset_of!(FunctionProto, chunk);
-                    self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, chunk as i32);
-                    let direct = layout::COUNTED + offset_of!(Chunk, jit) + JitSlot::DIRECT;
-                    self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, direct as i32);
-                    self.asm.test_rr(Reg::Rax, Reg::Rax);
-                    self.asm.jcc(Cond::E, call);
-                    self.asm
-                        .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(callee));
-                    self.asm.mov32_r_imm(Reg::Rdx, u32::from(argc));
-                    self.asm.mov32_r_imm(Reg::Rcx, u32::from(is_method));
-                    self.asm.call_r(Reg::Rax);
+                    let how = if is_method { METHOD } else { PLAIN };
+                    self.emit_direct((callee, argc, how), call);
                     self.asm.cmp32_r_imm(Reg::Rax, NOT_THIS_WAY);
                     self.asm.jcc(Cond::E, call);
                     self.asm.cmp32_r_imm(Reg::Rax, 0xff);

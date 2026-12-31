@@ -24,6 +24,12 @@ use crate::value::layout;
 /// What it returns when it did nothing: the caller goes the long way.
 pub(super) const NOT_THIS_WAY: i32 = 0xfe;
 
+/// How a function is called: just so, with a `this` that is before it, or by
+/// `new`, the object in the context where results go.
+pub(super) const PLAIN: u32 = 0;
+pub(super) const METHOD: u32 = 1;
+pub(super) const MAKES: u32 = 2;
+
 /// The caller's side of a context, while a function it called runs.
 #[repr(C)]
 pub(crate) struct Call {
@@ -40,6 +46,8 @@ pub(crate) struct Call {
     hops_bias: u32,
     /// The function called.
     pub(super) id: u32,
+    /// One of the ways below.
+    pub(super) how: u32,
 }
 
 /// How to call a function.
@@ -131,8 +139,8 @@ impl Emitter {
         self.asm.ret();
     }
 
-    /// `this` for a call that gives `RCX != 0` if there is one before the
-    /// function at `RSI`: its type to `RAX`, its bits to `XMM0`.
+    /// `this` for a call the way `RCX` says of the function at `RSI`: its type to
+    /// `RAX`, its bits to `XMM0`.
     fn this(&mut self, proto: &FunctionProto, needs_env: bool, bail: Label) {
         const BITS: i32 = -(size_of::<JitVal>() as i32);
         const TAG: i32 = BITS + offset_of!(JitVal, tag) as i32;
@@ -140,6 +148,14 @@ impl Emitter {
         let as_given = proto.strict || !looks;
         let [none, done] = [self.asm.label(), self.asm.label()];
         if !proto.is_arrow {
+            let called = self.asm.label();
+            self.asm.cmp32_r_imm(Reg::Rcx, MAKES as i32);
+            self.asm
+                .jcc(Cond::Ne, if proto.is_class { bail } else { called });
+            self.asm.movsd_x_mem(Xmm::Xmm0, Reg::Rbx, ctx!(ret_bits));
+            self.asm.mov32_r_imm(Reg::Rax, TAG_OBJ.into());
+            self.asm.jmp(done);
+            self.asm.bind(called);
             self.asm.test32_rr(Reg::Rcx, Reg::Rcx);
             self.asm.jcc(Cond::E, none);
             self.asm.movsd_x_mem(Xmm::Xmm0, Reg::Rsi, BITS);
@@ -168,7 +184,7 @@ impl Emitter {
     }
 
     /// In: `RDI` the function, `RSI` its slot (the arguments go on from there),
-    /// `RDX` how many, `RCX` whether a `this` is before it. Out: `RAX` the type
+    /// `RDX` how many, `RCX` the way it is called. Out: `RAX` the type
     /// of the result, whose bits are in the context; what `helper_call` says
     /// otherwise.
     fn emit(mut self, proto: &FunctionProto, direct: &Direct) -> Option<CodeBuf> {
@@ -194,6 +210,7 @@ impl Emitter {
             .sub_r_imm32(Reg::Rsp, (-regs as u32).next_multiple_of(16) as i32);
         self.asm.sub_mem_imm32(Reg::Rbx, ctx!(steps_left), 8);
         self.asm.jcc(Cond::Le, bail);
+        self.asm.mov32_mem_r(Reg::Rbp, call!(how), Reg::Rcx);
         // The environment around the function.
         let none = self.asm.label();
         self.asm.mov_r_ptr(Reg::Rax, Reg::Rdi, layout::ENV as i32);

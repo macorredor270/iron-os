@@ -248,6 +248,8 @@ pub(crate) struct JitHelpers {
     pub truthy: extern "C" fn(*mut JitContext, u64, u32) -> u32,
     pub typeof_is: extern "C" fn(*mut JitContext, u64, u32, u32) -> u32,
     pub loop_env: extern "C" fn(*mut JitContext, u32) -> u32,
+    /// The object that `new` makes for a function that [`direct`] can call.
+    pub construct: extern "C" fn(*mut JitContext, u32) -> u32,
     /// Around the body of a function called by [`direct`].
     pub enter: extern "C" fn(*mut JitContext),
     pub drop_env: extern "C" fn(*mut JitContext),
@@ -287,6 +289,7 @@ static HELPERS: JitHelpers = JitHelpers {
     truthy: helper_truthy,
     typeof_is: helper_typeof_is,
     loop_env: helper_loop_env,
+    construct: helper_construct,
     enter: helper_enter,
     drop_env: helper_drop_env,
     leave: helper_leave,
@@ -1633,7 +1636,7 @@ impl Ready {
     #[inline(always)]
     fn open(&self, proto: &crate::bytecode::FunctionProto) {
         let slot = &proto.chunk.jit;
-        if slot.direct.get().is_some() || takes_lists(proto) || proto.is_class {
+        if slot.direct.get().is_some() || takes_lists(proto) {
             return;
         }
         if let Some(direct) = direct::Direct::new(proto, &self.0) {
@@ -1792,7 +1795,8 @@ impl Ready {
             compiled,
             (id, chunk, this),
             (regs, tags),
-            call_depth == 0,
+            // Who asked for an object keeps it.
+            (call_depth == 0, false),
         );
         engine.jit_leave_call();
         *steps_left = engine.jit_steps_left();
@@ -1808,7 +1812,7 @@ fn settle(
     compiled: &compile::CompiledChunk,
     (id, chunk, this): (u32, &Chunk, (u64, u8)),
     (regs, tags): (&[u64], &[u8]),
-    outermost: bool,
+    (outermost, made): (bool, bool),
 ) -> Result<Done, Unwind> {
     if ctx.status == STATUS_DEOPT
         && ctx.pending_err.is_none()
@@ -1841,13 +1845,16 @@ fn settle(
         .map(|(&bits, &tag)| decode(held, chunk, bits, tag))
         .collect();
     let this = decode(held, chunk, this.0, this.1);
-    let frame = engine.jit_frame(
+    let mut frame = engine.jit_frame(
         id,
         (ctx.env_rc.take(), this),
         registers,
         (ctx.exit_ip, state),
         stack,
     )?;
+    if made {
+        frame.jit_makes();
+    }
     let due = outermost || engine.jit_gc_needed();
     // Below the interpreter's own loop, where garbage is collected.
     if ctx.lend && thrown.is_none() && (due || !ctx.handed.is_empty()) {
@@ -1856,6 +1863,30 @@ fn settle(
         return Ok(Done::Frames(frames));
     }
     engine.jit_resume(frame, thrown).map(Done::Value)
+}
+
+#[cfg(jit)]
+extern "C" fn helper_construct(ctx: *mut JitContext, id: u32) -> u32 {
+    let ctx = unsafe { &mut *ctx };
+    let engine = unsafe { &mut *ctx.engine };
+    let Some((proto, _)) = engine.jit_constructor_raw(id) else {
+        return 0;
+    };
+    let proto = unsafe { &*proto };
+    if proto.chunk.jit.direct.get().is_none() {
+        let Some(ready) = Ready::of(proto) else {
+            return 0;
+        };
+        ready.open(proto);
+        if proto.chunk.jit.direct.get().is_none() {
+            return 0;
+        }
+    }
+    let Some(made) = engine.jit_new_object(id) else {
+        return 0;
+    };
+    ctx.ret_bits = u64::from(made);
+    1
 }
 
 /// Makes the environment of the function that starts, when closures reach some
@@ -1870,6 +1901,9 @@ extern "C" fn helper_enter(ctx: *mut JitContext) {
     if !direct.is_arrow {
         let this = decode(&engine.jit_held, chunk, ctx.this_bits, ctx.this_tag);
         env.set(0, this);
+        if call.how == direct::MAKES {
+            env.set(2, Value::Object(call.id));
+        }
     }
     let (first, count) = direct.params;
     for slot in first..(first + count).min(usize::from(chunk.n_locals)) {
@@ -1917,7 +1951,15 @@ extern "C" fn helper_leave(ctx: *mut JitContext, call: *const direct::Call) -> u
             };
             let this = (ctx.this_bits, ctx.this_tag);
             let compiled = &direct.compiled;
-            let result = settle(engine, ctx, compiled, (call.id, chunk, this), slots, false);
+            let made = call.how == direct::MAKES;
+            let result = settle(
+                engine,
+                ctx,
+                compiled,
+                (call.id, chunk, this),
+                slots,
+                (false, made),
+            );
             ctx.steps_left = engine.jit_steps_left();
             ctx.env_rc = None;
             result
