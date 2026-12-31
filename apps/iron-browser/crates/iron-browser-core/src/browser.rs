@@ -1737,10 +1737,11 @@ impl Browser {
             })
         });
         let css = iron_css::collect_author_css(dom);
-        let new_rules = look.author.update_from(&css, self.script_sheets());
-        if new_rules {
+        let before = look.author.clone();
+        if look.author.update_from(&css, self.script_sheets()) {
             look.rules = Default::default();
         }
+        let change = look.author.since(&before);
         let author = look.author.sheets();
         let env = iron_css::Environment {
             width: view.width,
@@ -1749,7 +1750,7 @@ impl Browser {
         };
         // The last styles serve for what did not change since.
         let size = (view.width, view.height);
-        let previous = (!new_rules && look.size == size).then_some((&look.dom, &look.styles));
+        let previous = (change.is_some() && look.size == size).then_some((&look.dom, &look.styles));
         let sizes = BTreeMap::new();
         let styles = iron_css::cascade_after(
             dom,
@@ -1758,6 +1759,7 @@ impl Browser {
             &env,
             &sizes,
             previous,
+            &change.unwrap_or_default(),
             &mut look.rules,
         );
         let declared = author

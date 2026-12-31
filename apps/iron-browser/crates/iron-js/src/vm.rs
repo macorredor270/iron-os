@@ -1174,17 +1174,17 @@ impl Engine {
     fn running(&self) -> impl Iterator<Item = &Chunk> {
         #[cfg(jit)]
         let mut runs = self.jit_runs.iter().rev().peekable();
-        let trace = self.trace.iter().enumerate().rev();
-        trace.flat_map(move |(_at, chunk)| {
+        // Compiled code may be all there is: a timer calls it with no trace.
+        (0..=self.trace.len()).rev().flat_map(move |at| {
             let mut list: Vec<&Chunk> = Vec::new();
             #[cfg(jit)]
-            while let Some((_, ctx)) = runs.next_if(|(len, _)| *len == _at + 1) {
+            while let Some((_, ctx)) = runs.next_if(|(len, _)| *len == at) {
                 // SAFETY: a run takes itself off before its context goes.
                 let run = unsafe { &**ctx };
                 list.extend(run.chunks());
                 list.pop();
             }
-            list.push(chunk);
+            list.extend(at.checked_sub(1).map(|at| &*self.trace[at]));
             list
         })
     }
@@ -4307,6 +4307,23 @@ impl Engine {
     pub(crate) fn jit_getter(&mut self, getter: Value, this: Value) -> Result<Value, Unwind> {
         let prev = core::mem::replace(&mut self.collectable, false);
         let res = self.call_value(getter, this, Vec::new());
+        self.collectable = prev;
+        res
+    }
+
+    /// Any read of a property, which may run any code.
+    #[cfg(jit)]
+    pub(crate) fn jit_member(&mut self, id: ObjId, name: Text) -> Result<Value, Unwind> {
+        let prev = core::mem::replace(&mut self.collectable, false);
+        let res = self.member(&Value::Object(id), &Value::Str(name));
+        self.collectable = prev;
+        res
+    }
+
+    #[cfg(jit)]
+    pub(crate) fn jit_iterator_close(&mut self, id: ObjId) -> Result<(), Unwind> {
+        let prev = core::mem::replace(&mut self.collectable, false);
+        let res = self.iterator_close(id);
         self.collectable = prev;
         res
     }

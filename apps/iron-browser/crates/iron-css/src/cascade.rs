@@ -18,7 +18,9 @@ use crate::hints::presentational_hints;
 use crate::media::Environment;
 use crate::restyle::Deps;
 use crate::selector::{Compound, Names, PseudoClass, PseudoElement, Selector, Specificity};
-use crate::sheet::{Declaration, Rule, SHEET_END, SHEET_TREES, Stylesheet, parse_declarations};
+use crate::sheet::{
+    Declaration, Rule, SHEET_END, SHEET_TREES, SheetChange, Stylesheet, parse_declarations,
+};
 use crate::style::{ComputedStyle, Container, Display, Style};
 use crate::syntax::{call, find_top, is_ident_char, split_outside, step, string};
 use crate::values::{Units, expand_calc, expand_units, find_math};
@@ -409,7 +411,7 @@ impl Buckets {
                 if selector.never() {
                     continue;
                 }
-                index.deps.add(selector);
+                index.deps.add(&rule.selectors, i as u32);
                 let entry = (at as u32, i as u32);
                 found.clear();
                 let keyed = selector
@@ -684,6 +686,40 @@ impl Context<'_> {
     }
 }
 
+/// Marks the elements of `doc` that some rule of `sheets` matches.
+fn mark_matching(doc: &Document, sheets: &[Stylesheet], env: &Environment, dirty: &mut [bool]) {
+    let rules = applying(sheets.iter().map(|s| (Level::Author, s)), env);
+    if rules.is_empty() {
+        return;
+    }
+    let buckets = &Buckets::new(&rules);
+    let index = RuleIndex { rules, buckets };
+    let mut names = alloc::vec![Names::default(); doc.len()];
+    for node in doc.descendants(Document::ROOT) {
+        let Some(element) = doc.element(node) else {
+            continue;
+        };
+        let above = doc.parent(node).map_or_else(Names::default, |p| names[p.0]);
+        names[node.0] = above.with(element);
+        let Some(mark) = dirty.get_mut(node.0).filter(|mark| !**mark) else {
+            continue;
+        };
+        let candidates = index.candidates(element, doc.hosted(node) != 0);
+        *mark = candidates.into_iter().any(|(at, i)| {
+            let rule = index.rules[at as usize].1;
+            let selector: &Selector = &rule.selectors[i as usize];
+            selector.fits(&above)
+                && !matches!(selector.pseudo, Some(PseudoElement::Other))
+                && (selector.trees_reached(doc, node).into_iter().flatten()).any(|(tree, _)| {
+                    (match &rule.trees[..] {
+                        [] => tree == 0,
+                        trees => trees.binary_search(&tree).is_ok(),
+                    }) && selector.matches_in(doc, node, tree)
+                })
+        });
+    }
+}
+
 /// Runs the cascade over `doc` with the user-agent sheet and `author` sheets.
 ///
 /// `@media` queries are evaluated for a 1024×768 viewport; callers that know
@@ -737,7 +773,9 @@ pub fn cascade_cached(
 }
 
 /// [`cascade_cached`] that takes from `previous`, an earlier document and its
-/// styles under the same sheets and environment, what did not change.
+/// styles under the same environment, what did not change. `change` is what the
+/// sheets are not the same in.
+#[allow(clippy::too_many_arguments)]
 pub fn cascade_after(
     doc: &Document,
     user_agent: &Stylesheet,
@@ -745,10 +783,12 @@ pub fn cascade_after(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
     previous: Option<(&Document, &StyleMap)>,
+    change: &SheetChange,
     cache: &mut RuleCache,
 ) -> StyleMap {
     let all = doc.descendants(Document::ROOT);
-    let styles = cascade_nodes(doc, user_agent, author, env, sizes, &all, previous, cache);
+    let last = previous.map(|(then, styles)| (then, styles, change));
+    let styles = cascade_nodes(doc, user_agent, author, env, sizes, &all, last, cache);
     // For builds that check the browser against pages of the web.
     if option_env!("IRON_CHECK_LAYOUT").is_some() && previous.is_some() {
         let fresh = cascade_nodes(doc, user_agent, author, env, sizes, &all, None, cache);
@@ -802,7 +842,7 @@ fn cascade_nodes(
     env: &Environment,
     sizes: &BTreeMap<usize, (i32, i32)>,
     nodes: &[NodeId],
-    previous: Option<(&Document, &StyleMap)>,
+    previous: Option<(&Document, &StyleMap, &SheetChange)>,
     cached: &mut RuleCache,
 ) -> StyleMap {
     let sheets = core::iter::once((Level::UserAgent, user_agent))
@@ -836,8 +876,14 @@ fn cascade_nodes(
         reused: 0,
     };
     let mut reuse = previous
-        .filter(|(_, old)| old.dark_page == out.dark_page && old.quirks == out.quirks)
-        .and_then(|(then, old)| Some((old, crate::restyle::dirty(then, doc, &buckets.deps)?)));
+        .filter(|(_, old, _)| old.dark_page == out.dark_page && old.quirks == out.quirks)
+        .and_then(|(then, old, change)| {
+            let mut found = crate::restyle::dirty(then, doc, &buckets.deps)?;
+            // Where rules that are gone did match, and where new ones do.
+            mark_matching(then, &change.removed, env, &mut found.0);
+            mark_matching(doc, &change.added, env, &mut found.0);
+            Some((old, found))
+        });
     if let Some((old, (_, deep))) = &mut reuse {
         // What is under a container that changed size is styled again.
         for &node in old.sizes.keys().chain(sizes.keys()) {

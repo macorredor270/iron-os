@@ -273,12 +273,21 @@ fn fingerprint(text: &str) -> (usize, u64) {
 }
 
 /// The author sheets of a page, each one parsed only when it is new.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PageSheets {
     /// The length and hash of each text: a page holds megabytes of CSS, and
     /// the document has the text already.
-    parts: Vec<(usize, u64)>,
-    sheets: Vec<Stylesheet>,
+    parts: Rc<Vec<(usize, u64)>>,
+    sheets: Rc<Vec<Stylesheet>>,
+    /// Which of them name layers.
+    layered: Rc<Vec<usize>>,
+}
+
+/// The sheets that a page lost and got.
+#[derive(Default)]
+pub struct SheetChange {
+    pub(crate) removed: Vec<Stylesheet>,
+    pub(crate) added: Vec<Stylesheet>,
 }
 
 impl PageSheets {
@@ -291,19 +300,20 @@ impl PageSheets {
     pub fn update_from(&mut self, css: &str, other: Option<&PageSheets>) -> bool {
         let css = cut(css);
         let found: Vec<(usize, u64)> = css.split(SHEET_END).map(fingerprint).collect();
-        if self.parts == found {
+        if *self.parts == found {
             return false;
         }
-        let parts = core::mem::take(&mut self.parts);
-        let sheets = core::mem::take(&mut self.sheets);
+        let parts = Rc::unwrap_or_clone(core::mem::take(&mut self.parts));
+        let sheets = Rc::unwrap_or_clone(core::mem::take(&mut self.sheets));
+        let (mut kept, mut keys) = (Vec::new(), Vec::new());
         let mut old: BTreeMap<(usize, u64), Stylesheet> = parts.into_iter().zip(sheets).collect();
         // The order of a layer depends on every sheet that names one.
         let mut layers = Parser::new();
         let mut layered = Vec::new();
         for (part, key) in css.split(SHEET_END).zip(found) {
             let named = |w: &[u8]| w.eq_ignore_ascii_case(b"@layer");
-            self.sheets.push(if part.as_bytes().windows(6).any(named) {
-                layered.push(self.sheets.len());
+            kept.push(if part.as_bytes().windows(6).any(named) {
+                layered.push(kept.len());
                 layers.part(part);
                 core::mem::take(&mut layers.sheet)
             } else {
@@ -318,13 +328,45 @@ impl PageSheets {
                     .or_else(shared)
                     .unwrap_or_else(|| parse_stylesheet(part))
             });
-            self.parts.push(key);
+            keys.push(key);
         }
         let ranks = layers.ranks();
-        for at in layered {
-            self.sheets[at].rank(&ranks);
+        for &at in &layered {
+            let sheet: &mut Stylesheet = &mut kept[at];
+            sheet.rank(&ranks);
         }
+        self.parts = Rc::new(keys);
+        self.sheets = Rc::new(kept);
+        self.layered = Rc::new(layered);
         true
+    }
+
+    /// What changed since `old`; `None` when it may reach elements that none
+    /// of those rules match: the order of layers, registered properties.
+    pub fn since(&self, old: &PageSheets) -> Option<SheetChange> {
+        if self.parts == old.parts {
+            return Some(SheetChange::default());
+        }
+        if old.sheets.is_empty() {
+            return None;
+        }
+        let same = |a: &mut dyn Iterator<Item = (&(usize, u64), &(usize, u64))>| {
+            a.take_while(|(a, b)| a == b).count()
+        };
+        let ahead = same(&mut old.parts.iter().zip(self.parts.iter()));
+        let rest = old.parts.len().min(self.parts.len()) - ahead;
+        let behind = same(&mut (old.parts.iter().rev().zip(self.parts.iter().rev())).take(rest));
+        let between = |page: &PageSheets| {
+            let range = ahead..page.sheets.len() - behind;
+            let sheets = &page.sheets[range.clone()];
+            let plain = !page.layered.iter().any(|at| range.contains(at))
+                && sheets.iter().all(|sheet| sheet.properties.is_empty());
+            plain.then(|| sheets.to_vec())
+        };
+        Some(SheetChange {
+            removed: between(old)?,
+            added: between(self)?,
+        })
     }
 
     pub fn sheets(&self) -> &[Stylesheet] {

@@ -189,7 +189,9 @@ impl JitSlot {
 
     /// Compiled code gave up at `ip`. An operator that met other types is
     /// compiled again to take any.
-    fn note_deopt(&self, chunk: &Chunk, ip: usize) {
+    /// With `promoted` globals in registers it cannot run any instruction:
+    /// the next code has none.
+    fn note_deopt(&self, chunk: &Chunk, ip: usize, promoted: bool) {
         if chunk.code.get(ip) == Some(&crate::bytecode::Op::Throw) {
             return;
         }
@@ -197,7 +199,10 @@ impl JitSlot {
         if self.deopts.get() >= MAX_DEOPTS {
             self.direct.set(None);
         }
-        let found = compile::operators_at(chunk, ip);
+        let mut found = compile::operators_at(chunk, ip);
+        if found.is_empty() && promoted {
+            found.push(u32::MAX);
+        }
         if found.is_empty() || self.compiles.get() >= MAX_COMPILES {
             return;
         }
@@ -518,7 +523,8 @@ extern "C" fn helper_get_field(
         }
         return u32::from(TAG_OTHER);
     }
-    if obj_bits as u32 == engine.jit_global_object_id() {
+    // The globals kept in registers are not there.
+    if !ctx.generic && obj_bits as u32 == engine.jit_global_object_id() {
         return u32::from(TAG_OTHER);
     }
     let (Some(Constant::Str(name)), Some(site)) = (
@@ -547,6 +553,12 @@ extern "C" fn helper_get_field(
                 }
                 deliver(ctx, engine, result, out_bits)
             }
+            _ if ctx.generic && engine.jit_can_nest(NATIVE_DEPTH) => {
+                engine.jit_sync_steps_left(ctx.steps_left);
+                let result = engine.jit_member(id, name.clone());
+                ctx.steps_left = engine.jit_steps_left();
+                deliver(ctx, engine, result, out_bits)
+            }
             _ => u32::from(TAG_OTHER),
         };
     };
@@ -570,7 +582,7 @@ extern "C" fn helper_set_field(
     }
     let ctx = unsafe { &mut *ctx };
     let engine = unsafe { &mut *ctx.engine };
-    if obj.bits as u32 == engine.jit_global_object_id() {
+    if !ctx.generic && obj.bits as u32 == engine.jit_global_object_id() {
         return 0;
     }
     let chunk = unsafe { &*ctx.chunk };
@@ -614,7 +626,7 @@ extern "C" fn helper_get_prop(
     let ctx = unsafe { &mut *ctx };
     let engine = unsafe { &mut *ctx.engine };
     let id = obj.bits as u32;
-    if id == engine.jit_global_object_id() {
+    if !ctx.generic && id == engine.jit_global_object_id() {
         return 0;
     }
     let Some(idx) = fast_index(key.bits, key.tag) else {
@@ -666,7 +678,7 @@ extern "C" fn helper_set_prop(ctx: *mut JitContext, slots: *const JitVal, _stric
     let engine = unsafe { &mut *ctx.engine };
     let chunk = unsafe { &*ctx.chunk };
     let id = obj.bits as u32;
-    if id == engine.jit_global_object_id() {
+    if !ctx.generic && id == engine.jit_global_object_id() {
         return 0;
     }
     let value = decode(&engine.jit_held, chunk, val.bits, val.tag);
@@ -964,13 +976,28 @@ extern "C" fn helper_iter_close(ctx: *mut JitContext, hops: u32, slot: u32) -> u
         };
         cur = parent;
     }
-    let engine = unsafe { &*ctx.engine };
-    match cur.get(slot as u16) {
-        Value::Object(id) => u32::from(!matches!(
-            engine.heap.get(id),
-            Some(crate::value::Object::Iterator(_))
-        )),
-        _ => 1,
+    let Value::Object(id) = cur.get(slot as u16) else {
+        return 1;
+    };
+    let engine = unsafe { &mut *ctx.engine };
+    if !matches!(engine.heap.get(id), Some(crate::value::Object::Iterator(_)))
+        || engine.jit_plain_iterator(id)
+    {
+        return 1;
+    }
+    // A `return()` may run any code.
+    if !ctx.generic || !engine.jit_can_nest(NATIVE_DEPTH) {
+        return 0;
+    }
+    engine.jit_sync_steps_left(ctx.steps_left);
+    let result = engine.jit_iterator_close(id);
+    ctx.steps_left = engine.jit_steps_left();
+    match result {
+        Ok(()) => 1,
+        Err(err) => {
+            ctx.pending_err = Some(err);
+            0
+        }
     }
 }
 
@@ -1073,7 +1100,7 @@ extern "C" fn helper_delete_op(ctx: *mut JitContext, slots: *const JitVal, stric
     }
     let ctx = unsafe { &mut *ctx };
     let engine = unsafe { &mut *ctx.engine };
-    if obj.bits as u32 == engine.jit_global_object_id() {
+    if !ctx.generic && obj.bits as u32 == engine.jit_global_object_id() {
         return 0;
     }
     let Some(name) = constant(key.bits) else {
@@ -1939,7 +1966,7 @@ fn settle(
         && !engine.jit_gc_needed()
         && engine.jit_held.len() < MAX_HELD
     {
-        chunk.jit.note_deopt(chunk, ctx.exit_ip);
+        chunk.jit.note_deopt(chunk, ctx.exit_ip, false);
     }
     engine.jit_sync_steps_left(ctx.steps_left);
     let state = compiled.state(ctx.exit_ip);
@@ -2284,7 +2311,7 @@ pub(crate) fn try_osr(
                 && !engine.jit_gc_needed()
                 && engine.jit_held.len() < MAX_HELD
             {
-                chunk.jit.note_deopt(&chunk, ctx.exit_ip);
+                chunk.jit.note_deopt(&chunk, ctx.exit_ip, !ctx.generic);
             }
             let extra = ctx.pending_val.take();
             frame.jit_restore_state(&engine.jit_held, ctx.exit_ip, spilled_slice, extra);

@@ -23,7 +23,12 @@ keys() { # keys <qemu key name>...
 
 set +e
 (
-    sleep 8
+    # A busy host boots it slowly: what is typed before the shell is lost.
+    for _ in $(seq 60); do
+        grep -aq "to list the commands" "$LOG" 2>/dev/null && break
+        sleep 0.5
+    done
+    sleep 2
     keys e c h o spc u s b o k ret
     sleep 2
     echo "mouse_move 20 10"
@@ -36,7 +41,7 @@ set +e
     keys e c h o spc a g a i n ret
     sleep 3
     echo quit
-) | timeout 60s "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
+) | timeout 90s "${QEMU[@]}" -machine pc,accel=tcg -m 256M \
     -drive "file=$ROOT/build/iron.img,format=raw,if=ide" -boot c \
     -device qemu-xhci,id=xhci -device usb-kbd,id=kbd,bus=xhci.0 \
     -device usb-mouse,bus=xhci.0 \
