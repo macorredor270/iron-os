@@ -1,8 +1,10 @@
 //! ECMAScript 2020 tokenizer.
 //!
-//! Hand written, no dependencies. The input is UTF-8 source text; every token
-//! carries a byte span plus 1-based line and column numbers so later stages can
-//! report errors where they happen.
+//! Hand written, no dependencies. The input is UTF-8 source text, read byte by
+//! byte and token by token as the parser asks. A token is small and owns
+//! nothing: identifiers are [`Name`]s, and the value of a literal is worked out
+//! from its text when the parser wants it. Lines and columns are counted only
+//! for an error.
 //!
 //! The tokenizer is responsible for three things the parser relies on:
 //!
@@ -16,25 +18,12 @@
 //!   tokenizer keeps a brace stack so `}` closing a nested object literal does
 //!   not resume the template too early.
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::JsError;
-
-/// Position of a token in the source text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    /// Byte offset of the first byte of the token.
-    pub start: u32,
-    /// Byte offset one past the last byte of the token.
-    pub end: u32,
-    /// 1-based line of the first character.
-    pub line: u32,
-    /// 1-based column (in characters) of the first character.
-    pub column: u32,
-}
+use crate::names::{Name, Names};
 
 /// Reserved words of the language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,53 +70,17 @@ pub enum Keyword {
 }
 
 impl Keyword {
-    /// Reserved word for `name`, if it is one.
+    /// The reserved word `name` is, if it is one.
     ///
     /// `static`, `of`, `get`, `set`, `async`, `from`, `as` and `target` are
     /// contextual: they stay identifiers and the parser decides.
-    pub fn lookup(name: &str) -> Option<Keyword> {
-        Some(match name {
-            "await" => Keyword::Await,
-            "break" => Keyword::Break,
-            "case" => Keyword::Case,
-            "catch" => Keyword::Catch,
-            "class" => Keyword::Class,
-            "const" => Keyword::Const,
-            "continue" => Keyword::Continue,
-            "debugger" => Keyword::Debugger,
-            "default" => Keyword::Default,
-            "delete" => Keyword::Delete,
-            "do" => Keyword::Do,
-            "else" => Keyword::Else,
-            "enum" => Keyword::Enum,
-            "export" => Keyword::Export,
-            "extends" => Keyword::Extends,
-            "false" => Keyword::False,
-            "finally" => Keyword::Finally,
-            "for" => Keyword::For,
-            "function" => Keyword::Function,
-            "if" => Keyword::If,
-            "import" => Keyword::Import,
-            "in" => Keyword::In,
-            "instanceof" => Keyword::Instanceof,
-            "let" => Keyword::Let,
-            "new" => Keyword::New,
-            "null" => Keyword::Null,
-            "return" => Keyword::Return,
-            "super" => Keyword::Super,
-            "switch" => Keyword::Switch,
-            "this" => Keyword::This,
-            "throw" => Keyword::Throw,
-            "true" => Keyword::True,
-            "try" => Keyword::Try,
-            "typeof" => Keyword::Typeof,
-            "var" => Keyword::Var,
-            "void" => Keyword::Void,
-            "while" => Keyword::While,
-            "with" => Keyword::With,
-            "yield" => Keyword::Yield,
-            _ => return None,
-        })
+    pub fn of(name: Name) -> Option<Keyword> {
+        KEYWORDS.get(name.keyword()? as usize).copied()
+    }
+
+    /// Its name, for where it is a property.
+    pub fn name(self) -> Name {
+        Name::known(self as u32)
     }
 
     /// Source text of the reserved word.
@@ -175,6 +128,49 @@ impl Keyword {
         }
     }
 }
+
+/// All of them, in the order of the first [`Names`].
+const KEYWORDS: [Keyword; 39] = [
+    Keyword::Await,
+    Keyword::Break,
+    Keyword::Case,
+    Keyword::Catch,
+    Keyword::Class,
+    Keyword::Const,
+    Keyword::Continue,
+    Keyword::Debugger,
+    Keyword::Default,
+    Keyword::Delete,
+    Keyword::Do,
+    Keyword::Else,
+    Keyword::Enum,
+    Keyword::Export,
+    Keyword::Extends,
+    Keyword::False,
+    Keyword::Finally,
+    Keyword::For,
+    Keyword::Function,
+    Keyword::If,
+    Keyword::Import,
+    Keyword::In,
+    Keyword::Instanceof,
+    Keyword::Let,
+    Keyword::New,
+    Keyword::Null,
+    Keyword::Return,
+    Keyword::Super,
+    Keyword::Switch,
+    Keyword::This,
+    Keyword::Throw,
+    Keyword::True,
+    Keyword::Try,
+    Keyword::Typeof,
+    Keyword::Var,
+    Keyword::Void,
+    Keyword::While,
+    Keyword::With,
+    Keyword::Yield,
+];
 
 /// Punctuators and operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,34 +300,29 @@ impl Punct {
 }
 
 /// What a token is.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TokenKind {
     /// End of input.
     Eof,
-    /// Identifier, including `$`, `_` and Unicode escapes.
     /// A reserved word written with escapes.
-    Reserved(String),
-    Ident(String),
+    Reserved(Name),
+    /// Identifier, including `$`, `_` and Unicode escapes.
+    Ident(Name),
     /// Reserved word.
     Keyword(Keyword),
-    /// Numeric literal, already converted to `f64`.
-    Number(f64),
-    BigInt(Box<crate::bigint::Big>),
-    /// String literal with its escapes resolved.
-    Str(String),
-    /// Regular expression literal; `pattern` keeps its original source text.
-    Regex {
-        pattern: Box<String>,
-        flags: Box<String>,
-    },
-    /// Piece of a template literal. `tail` is true for the chunk that ends with
-    /// a backtick and false for the one that ends with `${`.
+    /// Numeric literal, see [`number`].
+    Number,
+    /// See [`big_int`].
+    BigInt,
+    /// String literal, see [`string`].
+    Str,
+    /// Regular expression literal, see [`regex`].
+    Regex,
+    /// Piece of a template literal, see [`template`].
     Template {
-        cooked: Box<String>,
-        /// The text as written.
-        raw: Box<String>,
         /// Starts with a backtick, not with the `}` of a substitution.
         head: bool,
+        /// Ends with a backtick, not with `${`.
         tail: bool,
     },
     /// Operator or punctuation.
@@ -339,17 +330,32 @@ pub enum TokenKind {
 }
 
 /// A token and where it came from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Token {
     pub kind: TokenKind,
-    pub span: Span,
+    /// Byte offsets of its first byte and of the one after its last.
+    pub start: u32,
+    pub end: u32,
+    /// For a `(`, how many tokens ahead its `)` is, once somebody has looked.
+    pub partner: u32,
     /// True when a line terminator (or a comment containing one) separates this
     /// token from the previous one. This is what automatic semicolon insertion
     /// looks at.
     pub nl_before: bool,
+    /// The value of a string or template is its text as written.
+    pub plain: bool,
 }
 
 impl Token {
+    pub const EOF: Token = Token {
+        kind: TokenKind::Eof,
+        start: 0,
+        end: 0,
+        partner: 0,
+        nl_before: false,
+        plain: true,
+    };
+
     pub fn is_eof(&self) -> bool {
         matches!(self.kind, TokenKind::Eof)
     }
@@ -359,8 +365,8 @@ impl Token {
 pub struct Lexer<'a> {
     src: &'a str,
     pos: usize,
-    line: u32,
-    column: u32,
+    /// Where it started, from which lines and columns are counted.
+    from: usize,
     /// `b'{'` for an open brace, `b'$'` for a `${` that opens a template
     /// substitution. A `}` only resumes the template when it closes a `${`.
     brace_stack: Vec<u8>,
@@ -377,178 +383,299 @@ pub struct Lexer<'a> {
     nl_pending: bool,
     /// True before the first token has been emitted (for line-start `-->`).
     at_start: bool,
+    /// Nobody will read the errors.
+    quiet: bool,
 }
 
-impl<'a> Lexer<'a> {
-    /// A lexer that starts at byte `start`, where a token begins.
-    pub fn starting_at(src: &'a str, start: usize) -> Lexer<'a> {
-        let mut lex = Lexer::new(src);
-        if start > 0 {
-            lex.pos = start;
-            lex.column = start as u32 + 1;
-            lex.at_start = false;
-        }
-        lex
-    }
+/// What a lexer knows besides its text, to go on later from where it was.
+#[derive(Default)]
+pub struct State {
+    pos: usize,
+    from: usize,
+    brace_stack: Vec<u8>,
+    allow_regex: bool,
+    paren_stack: Vec<bool>,
+    after_control: bool,
+    after_dot: bool,
+    nl_pending: bool,
+    at_start: bool,
+}
 
-    pub fn new(src: &'a str) -> Lexer<'a> {
-        let mut pos = 0;
-        if src.starts_with("#!") {
-            pos = 2;
-            let bytes = src.as_bytes();
-            while pos < bytes.len() {
-                let b = bytes[pos];
-                if b == b'\n' || b == b'\r' {
-                    break;
-                }
-                if b == 0xe2
-                    && pos + 2 < bytes.len()
-                    && bytes[pos + 1] == 0x80
-                    && (bytes[pos + 2] == 0xa8 || bytes[pos + 2] == 0xa9)
-                {
-                    break;
-                }
-                pos += 1;
+impl State {
+    /// Goes on after byte `end`, the last of a function, from somewhere in it.
+    /// `inside` are the tokens since its parameters.
+    pub fn leave(&mut self, inside: &[Token], end: usize) {
+        let (mut braces, mut parens) = (0, 0);
+        for token in inside {
+            match token.kind {
+                TokenKind::Punct(Punct::LBrace)
+                | TokenKind::Template {
+                    head: true,
+                    tail: false,
+                } => braces += 1,
+                TokenKind::Punct(Punct::RBrace)
+                | TokenKind::Template {
+                    head: false,
+                    tail: true,
+                } => braces -= 1,
+                TokenKind::Punct(Punct::LParen) => parens += 1,
+                TokenKind::Punct(Punct::RParen) => parens -= 1,
+                _ => {}
             }
         }
+        let depth = |open: usize, inside: i32| open.saturating_sub(inside.max(0) as usize);
+        let braces = depth(self.brace_stack.len(), braces);
+        let parens = depth(self.paren_stack.len(), parens);
+        self.brace_stack.truncate(braces);
+        self.paren_stack.truncate(parens);
+        self.pos = end;
+        self.allow_regex = true;
+        (self.after_control, self.after_dot, self.nl_pending) = (false, false, false);
+    }
+}
+
+/// Bytes an identifier may go on with, without looking any closer.
+const fn plain_part(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// The bytes that are a token whatever comes after them.
+static SINGLE: [Option<Punct>; 256] = {
+    let mut table = [None; 256];
+    table[b'{' as usize] = Some(Punct::LBrace);
+    table[b'}' as usize] = Some(Punct::RBrace);
+    table[b'(' as usize] = Some(Punct::LParen);
+    table[b')' as usize] = Some(Punct::RParen);
+    table[b'[' as usize] = Some(Punct::LBracket);
+    table[b']' as usize] = Some(Punct::RBracket);
+    table[b';' as usize] = Some(Punct::Semicolon);
+    table[b',' as usize] = Some(Punct::Comma);
+    table[b':' as usize] = Some(Punct::Colon);
+    table[b'~' as usize] = Some(Punct::BitNot);
+    table
+};
+
+static PLAIN_PART: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut at = 0;
+    while at < 256 {
+        table[at] = plain_part(at as u8);
+        at += 1;
+    }
+    table
+};
+
+impl<'a> Lexer<'a> {
+    /// The state of a lexer at byte `start` of `src`, where a token begins.
+    pub fn starting_at(src: &'a str, start: usize) -> State {
+        let from = if start > 0 { start } else { hashbang(src) };
+        State {
+            pos: from,
+            from,
+            allow_regex: true,
+            at_start: start == 0,
+            ..State::default()
+        }
+    }
+
+    pub fn resume(src: &'a str, state: &mut State) -> Lexer<'a> {
+        let state = core::mem::take(state);
         Lexer {
             src,
-            pos,
-            line: 1,
-            column: pos as u32 + 1,
-            brace_stack: Vec::new(),
-            allow_regex: true,
-            paren_stack: Vec::new(),
-            after_control: false,
-            after_dot: false,
-            nl_pending: false,
-            at_start: true,
+            pos: state.pos,
+            from: state.from,
+            brace_stack: state.brace_stack,
+            allow_regex: state.allow_regex,
+            paren_stack: state.paren_stack,
+            after_control: state.after_control,
+            after_dot: state.after_dot,
+            nl_pending: state.nl_pending,
+            at_start: state.at_start,
+            quiet: false,
         }
+    }
+
+    pub fn pause(self) -> State {
+        State {
+            pos: self.pos,
+            from: self.from,
+            brace_stack: self.brace_stack,
+            allow_regex: self.allow_regex,
+            paren_stack: self.paren_stack,
+            after_control: self.after_control,
+            after_dot: self.after_dot,
+            nl_pending: self.nl_pending,
+            at_start: self.at_start,
+        }
+    }
+
+    /// A lexer over the text of one token.
+    fn over(token: &'a str) -> Lexer<'a> {
+        let mut state = State {
+            allow_regex: true,
+            ..State::default()
+        };
+        let mut lexer = Lexer::resume(token, &mut state);
+        lexer.quiet = true;
+        lexer
+    }
+
+    fn byte(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn byte_at(&self, n: usize) -> Option<u8> {
+        self.src.as_bytes().get(self.pos + n).copied()
     }
 
     /// Produce the next token. Returns `Err` on malformed input; never panics.
-    pub fn next_token(&mut self) -> Result<Token, JsError> {
+    #[inline]
+    pub fn next_token(&mut self, names: &mut Names) -> Result<Token, JsError> {
         self.skip_trivia()?;
         self.at_start = false;
 
         let start = self.pos;
-        let line = self.line;
-        let column = self.column;
-        let nl_before = self.nl_pending;
-        self.nl_pending = false;
+        let nl_before = core::mem::take(&mut self.nl_pending);
+        let mut plain = true;
 
-        let kind = match self.peek() {
+        let kind = match self.byte() {
             None => TokenKind::Eof,
-            Some(c) => match c {
-                '"' | '\'' => TokenKind::Str(self.read_string(c)?),
-                '`' => {
-                    self.bump();
-                    self.lex_template_chunk(true)?
+            Some(b) => match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'\\' | 0x80.. => self.word(names)?,
+                b'"' | b'\'' => {
+                    plain = self.skip_string(b)?;
+                    TokenKind::Str
                 }
-                '0'..='9' => self.number_token()?,
-                '.' if matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) => {
-                    TokenKind::Number(self.read_number()?)
+                b'`' => {
+                    self.pos += 1;
+                    self.skip_template_chunk(true, &mut plain)?
                 }
-                '/' if self.allow_regex && !matches!(self.peek_at(1), Some('/') | Some('*')) => {
-                    let (pattern, flags) = self.read_regex()?;
-                    TokenKind::Regex {
-                        pattern: pattern.into(),
-                        flags: flags.into(),
-                    }
+                b'0'..=b'9' => self.number_token()?,
+                b'.' if self.byte_at(1).is_some_and(|d| d.is_ascii_digit()) => {
+                    self.read_number()?;
+                    TokenKind::Number
+                }
+                b'/' if self.allow_regex && !matches!(self.byte_at(1), Some(b'/' | b'*')) => {
+                    self.read_regex()?;
+                    TokenKind::Regex
                 }
                 // shortcut: `#name` is an ordinary property under a hidden
                 // key, so it is not private and `#name in x` does not work.
-                '#' if self
+                b'#' if self
                     .peek_at(1)
                     .is_some_and(|c| is_ident_start(c) || c == '\\') =>
                 {
-                    self.bump();
+                    self.pos += 1;
                     let name = self.read_ident()?;
-                    TokenKind::Ident(format!("@@#{name}"))
-                }
-                c if is_ident_start(c) || c == '\\' => {
-                    let start = self.pos;
-                    let name = self.read_ident()?;
-                    let escaped = self.src[start..self.pos].contains('\\');
-                    match Keyword::lookup(&name) {
-                        // A reserved word spelled with escapes is only a
-                        // property name. `yield` and `await` depend on context.
-                        Some(_) if escaped => TokenKind::Reserved(name),
-                        Some(keyword) => TokenKind::Keyword(keyword),
-                        None => TokenKind::Ident(name),
-                    }
+                    TokenKind::Ident(names.intern(&format!("@@#{name}")))
                 }
                 _ => {
-                    let punct = self.read_punct()?;
-                    if punct == Punct::LBrace {
-                        self.brace_stack.push(b'{');
-                    }
-                    if punct == Punct::RBrace {
+                    let punct = match SINGLE[usize::from(b)] {
+                        Some(punct) => {
+                            self.pos += 1;
+                            punct
+                        }
+                        None => self.read_punct()?,
+                    };
+                    match punct {
+                        Punct::LBrace => self.brace_stack.push(b'{'),
                         // A `}` either closes an object literal, or closes a
                         // `${` and hands control back to the template.
-                        if self.brace_stack.pop() == Some(b'$') {
-                            self.lex_template_chunk(false)?
-                        } else {
-                            TokenKind::Punct(punct)
+                        Punct::RBrace if self.brace_stack.pop() == Some(b'$') => {
+                            let kind = self.skip_template_chunk(false, &mut plain)?;
+                            return Ok(self.token(kind, start, nl_before, plain));
                         }
-                    } else {
-                        TokenKind::Punct(punct)
+                        _ => {}
                     }
+                    TokenKind::Punct(punct)
                 }
             },
         };
-
-        // shortcut: offsets are 32 bits; a script over 4 GB does not fit in
-        // memory anyway.
-        let span = Span {
-            start: start as u32,
-            end: self.pos as u32,
-            line,
-            column,
-        };
-        self.update_allow_regex(&kind);
-        Ok(Token {
-            kind,
-            span,
-            nl_before,
-        })
+        Ok(self.token(kind, start, nl_before, plain))
     }
 
-    /// Tokenize the whole input, ending with a single `Eof` token.
-    pub fn tokenize_all(mut self) -> Result<Vec<Token>, JsError> {
-        let mut tokens = Vec::new();
-        loop {
-            let token = self.next_token()?;
-            let eof = token.is_eof();
-            tokens.push(token);
-            if eof {
-                return Ok(tokens);
-            }
+    #[inline]
+    fn token(&mut self, kind: TokenKind, start: usize, nl_before: bool, plain: bool) -> Token {
+        self.update_allow_regex(kind);
+        // shortcut: offsets are 32 bits; a script over 4 GB does not fit in
+        // memory anyway.
+        Token {
+            kind,
+            start: start as u32,
+            end: self.pos as u32,
+            partner: 0,
+            nl_before,
+            plain,
         }
+    }
+
+    /// An identifier or a reserved word.
+    #[inline]
+    fn word(&mut self, names: &mut Names) -> Result<TokenKind, JsError> {
+        // Most names are plain ASCII: taken in one piece.
+        let rest = &self.src.as_bytes()[self.pos..];
+        let len = rest
+            .iter()
+            .position(|&b| !PLAIN_PART[usize::from(b)])
+            .unwrap_or(rest.len());
+        if !rest.get(len).is_some_and(|&b| b == b'\\' || !b.is_ascii()) {
+            let name = names.intern(&self.src[self.pos..self.pos + len]);
+            self.pos += len;
+            return Ok(match Keyword::of(name) {
+                Some(keyword) => TokenKind::Keyword(keyword),
+                None => TokenKind::Ident(name),
+            });
+        }
+        // Some space that is not ASCII ends a name too, or nothing starts here.
+        if len == 0 && !self.peek().is_some_and(|c| is_ident_start(c) || c == '\\') {
+            return self.read_punct().map(TokenKind::Punct);
+        }
+        let start = self.pos;
+        let name = names.intern(&self.read_ident()?);
+        let escaped = self.src[start..self.pos].contains('\\');
+        Ok(match Keyword::of(name) {
+            // A reserved word spelled with escapes is only a property name.
+            // `yield` and `await` depend on context.
+            Some(_) if escaped => TokenKind::Reserved(name),
+            Some(keyword) => TokenKind::Keyword(keyword),
+            None => TokenKind::Ident(name),
+        })
     }
 
     // ---------------------------------------------------------------- helpers
 
-    /// A number, or the BigInt literal it turns into with an `n` suffix.
+    /// Goes past a number, or the BigInt literal it is with an `n` suffix.
+    #[inline]
     fn number_token(&mut self) -> Result<TokenKind, JsError> {
-        let start = self.pos;
-        let number = self.read_number()?;
-        if self.peek() != Some('n') {
-            return Ok(TokenKind::Number(number));
+        // A short run of digits, with nothing after it that could matter.
+        let rest = &self.src.as_bytes()[self.pos..];
+        let len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let ends = !rest
+            .get(len)
+            .is_some_and(|&b| PLAIN_PART[usize::from(b)] || matches!(b, b'.' | b'\\' | 0x80..));
+        if ends && (rest[0] != b'0' || len == 1) {
+            self.pos += len;
+            return Ok(TokenKind::Number);
         }
-        let text = self.src[start..self.pos].replace('_', "");
+        let start = self.pos;
+        self.read_number()?;
+        if self.peek() != Some('n') {
+            return Ok(TokenKind::Number);
+        }
         self.bump();
-        let legacy = text.len() > 1 && text.starts_with('0') && text.as_bytes()[1].is_ascii_digit();
-        match crate::bigint::parse(&text) {
-            Some(big) if !legacy && !self.peek().is_some_and(is_ident_start) => {
-                Ok(TokenKind::BigInt(Box::new(big)))
-            }
+        let text = &self.src[start..self.pos];
+        let legacy = text.len() > 2 && text.starts_with('0') && text.as_bytes()[1].is_ascii_digit();
+        match big_int(text) {
+            Some(_) if !legacy && !self.peek().is_some_and(is_ident_start) => Ok(TokenKind::BigInt),
             _ => Err(self.error("invalid or too large BigInt literal")),
         }
     }
 
     fn peek(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
+        match self.byte()? {
+            b if b.is_ascii() => Some(b as char),
+            _ => self.src[self.pos..].chars().next(),
+        }
     }
 
     fn peek_at(&self, n: usize) -> Option<char> {
@@ -558,160 +685,144 @@ impl<'a> Lexer<'a> {
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();
-        match c {
-            '\r' => {
-                // A CRLF pair counts as one line terminator.
-                if self.peek() != Some('\n') {
-                    self.line += 1;
-                    self.column = 1;
-                } else {
-                    self.column += 1;
-                }
-            }
-            '\n' | '\u{2028}' | '\u{2029}' => {
-                self.line += 1;
-                self.column = 1;
-            }
-            _ => self.column += 1,
-        }
         Some(c)
     }
 
-    fn eat(&mut self, c: char) -> bool {
-        if self.peek() == Some(c) {
-            self.bump();
-            true
-        } else {
-            false
+    fn eat(&mut self, b: u8) -> bool {
+        let found = self.byte() == Some(b);
+        self.pos += usize::from(found);
+        found
+    }
+
+    #[cold]
+    fn error(&self, message: &str) -> JsError {
+        self.error_at(message, self.pos)
+    }
+
+    #[cold]
+    fn error_at(&self, message: &str, at: usize) -> JsError {
+        if self.quiet {
+            return JsError::new(String::new(), 0, 0);
+        }
+        let (line, column) = place(self.src, self.from, at);
+        JsError::new(message, line, column)
+    }
+
+    /// Goes up to the end of the line.
+    fn skip_line(&mut self) {
+        let bytes = self.src.as_bytes();
+        while let Some(&b) = bytes.get(self.pos) {
+            if matches!(b, b'\n' | b'\r') || is_separator(bytes, self.pos) {
+                break;
+            }
+            self.pos += 1;
         }
     }
 
-    fn error(&self, message: &str) -> JsError {
-        JsError::new(message, self.line, self.column)
-    }
-
+    #[inline]
     fn skip_trivia(&mut self) -> Result<(), JsError> {
         loop {
-            let c = match self.peek() {
-                Some(c) => c,
-                None => return Ok(()),
-            };
-            if is_whitespace(c) {
-                if is_line_terminator(c) {
+            match self.byte() {
+                Some(b' ' | b'\t' | 0x0b | 0x0c) => self.pos += 1,
+                Some(b'\n' | b'\r') => {
                     self.nl_pending = true;
+                    self.pos += 1;
                 }
-                self.bump();
-            } else if c == '/' && self.peek_at(1) == Some('/') {
-                while let Some(c) = self.peek() {
-                    if is_line_terminator(c) {
-                        break;
+                Some(b'/') => match self.byte_at(1) {
+                    Some(b'/') => self.skip_line(),
+                    Some(b'*') => self.skip_block_comment()?,
+                    _ => return Ok(()),
+                },
+                Some(b'<') if self.src[self.pos..].starts_with("<!--") => self.skip_line(),
+                Some(b'-')
+                    if (self.nl_pending || self.at_start)
+                        && self.src[self.pos..].starts_with("-->") =>
+                {
+                    self.skip_line();
+                }
+                Some(0x80..) => match self.peek() {
+                    Some(c) if is_whitespace(c) => {
+                        self.nl_pending |= is_line_terminator(c);
+                        self.pos += c.len_utf8();
                     }
-                    self.bump();
-                }
-            } else if c == '<' && self.src[self.pos..].starts_with("<!--") {
-                while let Some(c) = self.peek() {
-                    if is_line_terminator(c) {
-                        break;
-                    }
-                    self.bump();
-                }
-            } else if c == '-'
-                && (self.nl_pending || self.at_start)
-                && self.src[self.pos..].starts_with("-->")
-            {
-                while let Some(c) = self.peek() {
-                    if is_line_terminator(c) {
-                        break;
-                    }
-                    self.bump();
-                }
-            } else if c == '/' && self.peek_at(1) == Some('*') {
-                let line = self.line;
-                let column = self.column;
-                self.bump();
-                self.bump();
-                let mut closed = false;
-                while let Some(c) = self.bump() {
-                    if is_line_terminator(c) {
-                        // A multi-line comment counts as a line terminator.
-                        self.nl_pending = true;
-                    }
-                    if c == '*' && self.peek() == Some('/') {
-                        self.bump();
-                        closed = true;
-                        break;
-                    }
-                }
-                if !closed {
-                    return Err(JsError::new("unterminated block comment", line, column));
-                }
-            } else {
-                return Ok(());
+                    _ => return Ok(()),
+                },
+                _ => return Ok(()),
             }
         }
     }
 
+    fn skip_block_comment(&mut self) -> Result<(), JsError> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        let mut at = start + 2;
+        loop {
+            match bytes.get(at) {
+                None => return Err(self.error_at("unterminated block comment", start)),
+                Some(b'*') if bytes.get(at + 1) == Some(&b'/') => break,
+                // A multi-line comment counts as a line terminator.
+                Some(b'\n' | b'\r') => self.nl_pending = true,
+                Some(0xe2) if is_separator(bytes, at) => self.nl_pending = true,
+                _ => {}
+            }
+            at += 1;
+        }
+        self.pos = at + 2;
+        Ok(())
+    }
+
     /// Decide whether the next `/` may start a regular expression.
-    fn update_allow_regex(&mut self, kind: &TokenKind) {
+    #[inline]
+    fn update_allow_regex(&mut self, kind: TokenKind) {
         let named = core::mem::replace(
             &mut self.after_dot,
             matches!(kind, TokenKind::Punct(Punct::Dot | Punct::OptChain)),
         );
-        let controlled = self.after_control;
-        self.after_control = match kind {
-            TokenKind::Keyword(Keyword::If | Keyword::While | Keyword::For | Keyword::With) => {
-                !named
-            }
-            // `for await (`
-            TokenKind::Keyword(Keyword::Await) => controlled,
-            _ => false,
-        };
+        let controlled = core::mem::take(&mut self.after_control);
         self.allow_regex = match kind {
-            TokenKind::Keyword(_) if named => false,
-            TokenKind::Punct(Punct::LParen) => {
-                self.paren_stack.push(controlled);
-                true
+            TokenKind::Keyword(k) => {
+                self.after_control = match k {
+                    Keyword::If | Keyword::While | Keyword::For | Keyword::With => !named,
+                    // `for await (`
+                    Keyword::Await => controlled,
+                    _ => false,
+                };
+                !named
+                    && !matches!(
+                        k,
+                        Keyword::This
+                            | Keyword::True
+                            | Keyword::False
+                            | Keyword::Null
+                            | Keyword::Super
+                    )
             }
-            TokenKind::Punct(Punct::RParen) => self.paren_stack.pop().unwrap_or(false),
-            TokenKind::Ident(_)
-            | TokenKind::Reserved(_)
-            | TokenKind::Number(_)
-            | TokenKind::BigInt(_)
-            | TokenKind::Str(_)
-            | TokenKind::Regex { .. } => false,
-            TokenKind::Template { tail, .. } => !*tail,
-            TokenKind::Keyword(k) => !matches!(
-                k,
-                Keyword::This | Keyword::True | Keyword::False | Keyword::Null | Keyword::Super
-            ),
-            TokenKind::Punct(p) => !matches!(p, Punct::RBracket | Punct::Inc | Punct::Dec),
+            TokenKind::Punct(p) => match p {
+                Punct::LParen => {
+                    self.paren_stack.push(controlled);
+                    true
+                }
+                Punct::RParen => self.paren_stack.pop().unwrap_or(false),
+                Punct::RBracket | Punct::Inc | Punct::Dec => false,
+                _ => true,
+            },
+            TokenKind::Template { tail, .. } => !tail,
             TokenKind::Eof => self.allow_regex,
+            _ => false,
         };
     }
 
     // ------------------------------------------------------------- identifiers
 
     fn read_ident(&mut self) -> Result<String, JsError> {
-        // Most names are plain ASCII: taken in one piece, allocated once.
-        let rest = &self.src.as_bytes()[self.pos..];
-        let plain = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
-        let len = rest.iter().position(|b| !plain(b)).unwrap_or(rest.len());
-        let goes_on = rest.get(len).is_some_and(|&b| b == b'\\' || !b.is_ascii());
-        if len > 0 && !goes_on && !rest[0].is_ascii_digit() {
-            let out = String::from(&self.src[self.pos..self.pos + len]);
-            self.pos += len;
-            self.column += len as u32;
-            return Ok(out);
-        }
         let mut out = String::new();
         loop {
             match self.peek() {
                 Some('\\') => {
-                    let line = self.line;
-                    let column = self.column;
+                    let start = self.pos;
                     self.bump();
                     if self.peek() != Some('u') {
-                        return Err(JsError::new("invalid escape in identifier", line, column));
+                        return Err(self.error_at("invalid escape in identifier", start));
                     }
                     self.bump();
                     let cp = self.read_unicode_escape()?;
@@ -721,7 +832,7 @@ impl<'a> Lexer<'a> {
                         is_ident_part
                     };
                     let Some(c) = char::from_u32(cp).filter(|c| allowed(*c)) else {
-                        return Err(JsError::new("invalid escape in identifier", line, column));
+                        return Err(self.error_at("invalid escape in identifier", start));
                     };
                     out.push(c);
                 }
@@ -899,37 +1010,61 @@ impl<'a> Lexer<'a> {
 
     // ----------------------------------------------------------------- strings
 
-    fn read_string(&mut self, quote: char) -> Result<String, JsError> {
-        self.bump();
-        let mut codepoints = Vec::new();
-        loop {
-            let c = match self.peek() {
-                Some(c) => c,
-                None => return Err(self.error("unterminated string literal")),
-            };
-            if c == quote {
-                self.bump();
+    /// Goes past a string literal. Whether its value is the text between the
+    /// quotes.
+    #[inline]
+    fn skip_string(&mut self, quote: u8) -> Result<bool, JsError> {
+        let bytes = self.src.as_bytes();
+        let (mut plain, mut dropped) = (true, String::new());
+        let mut at = self.pos + 1;
+        while let Some(&b) = bytes.get(at) {
+            if b == quote {
+                self.pos = at + 1;
+                return Ok(plain);
+            }
+            if b == b'\\' {
+                plain = false;
+                self.pos = at + 1;
+                self.read_escape(&mut dropped)?;
+                dropped.clear();
+                at = self.pos;
+                continue;
+            }
+            if matches!(b, b'\n' | b'\r') || is_separator(bytes, at) {
                 break;
             }
-            match c {
-                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
-                    return Err(self.error("unterminated string literal"));
-                }
-                '\\' => {
-                    self.bump();
-                    self.read_escape(&mut codepoints)?;
-                }
-                _ => {
-                    self.bump();
-                    codepoints.push(c as u32);
-                }
+            // Half of a pair, which may meet the other.
+            plain &= b != 0xf4;
+            at += 1;
+        }
+        Err(self.error_at("unterminated string literal", at))
+    }
+
+    /// The value of the rest of the text, that of a string or a template.
+    fn read_value(&mut self) -> String {
+        let mut out = String::with_capacity(self.src.len());
+        loop {
+            let rest = &self.src[self.pos..];
+            let run = rest.bytes().position(|b| matches!(b, b'\\' | b'\r'));
+            out.push_str(&rest[..run.unwrap_or(rest.len())]);
+            let Some(run) = run else {
+                return crate::units::joined(&out).unwrap_or(out);
+            };
+            self.pos += run + 1;
+            if rest.as_bytes()[run] == b'\\' {
+                // shortcut: a wrong escape is dropped, as tag functions
+                // may take it raw; plain templates should fail instead.
+                let _ = self.read_escape(&mut out);
+            } else {
+                // Only in a template, which has its lines end in one way.
+                self.eat(b'\n');
+                out.push('\n');
             }
         }
-        Ok(crate::units::from_codes(codepoints))
     }
 
     /// Read the part after a backslash. Line continuations add nothing.
-    fn read_escape(&mut self, out: &mut Vec<u32>) -> Result<(), JsError> {
+    fn read_escape(&mut self, out: &mut String) -> Result<(), JsError> {
         let c = match self.peek() {
             Some(c) => c,
             None => return Err(self.error("unterminated escape sequence")),
@@ -937,49 +1072,49 @@ impl<'a> Lexer<'a> {
         match c {
             'n' => {
                 self.bump();
-                out.push('\n' as u32);
+                out.push('\n');
             }
             't' => {
                 self.bump();
-                out.push('\t' as u32);
+                out.push('\t');
             }
             'r' => {
                 self.bump();
-                out.push('\r' as u32);
+                out.push('\r');
             }
             'b' => {
                 self.bump();
-                out.push(8);
+                out.push('\u{8}');
             }
             'f' => {
                 self.bump();
-                out.push(12);
+                out.push('\u{c}');
             }
             'v' => {
                 self.bump();
-                out.push(11);
+                out.push('\u{b}');
             }
             '0' if !matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) => {
                 self.bump();
-                out.push(0);
+                out.push('\0');
             }
             '1'..='7' => {
                 let value = self.read_legacy_octal(c)?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             '0' => {
                 let value = self.read_legacy_octal(c)?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             'x' => {
                 self.bump();
                 let value = self.read_hex_digits(2)?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             'u' => {
                 self.bump();
                 let value = self.read_unicode_escape()?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             '\r' => {
                 self.bump();
@@ -992,7 +1127,7 @@ impl<'a> Lexer<'a> {
             }
             other => {
                 self.bump();
-                out.push(other as u32);
+                out.push(other);
             }
         }
         Ok(())
@@ -1072,54 +1207,34 @@ impl<'a> Lexer<'a> {
 
     // --------------------------------------------------------------- templates
 
-    /// Read a template chunk. `self.pos` is just after the backtick or the `}`
-    /// that closes a substitution.
-    fn lex_template_chunk(&mut self, head: bool) -> Result<TokenKind, JsError> {
-        let mut codepoints = Vec::new();
-        let start = self.pos;
+    /// Goes past a template chunk. `self.pos` is just after the backtick or the
+    /// `}` that closes a substitution.
+    fn skip_template_chunk(&mut self, head: bool, plain: &mut bool) -> Result<TokenKind, JsError> {
+        let mut dropped = String::new();
         loop {
-            let end = self.pos;
-            let c = match self.peek() {
-                Some(c) => c,
+            match self.byte() {
                 None => return Err(self.error("unterminated template literal")),
-            };
-            match c {
-                '`' => {
-                    self.bump();
-                    return Ok(TokenKind::Template {
-                        cooked: crate::units::from_codes(codepoints).into(),
-                        raw: self.src[start..end].replace("\r\n", "\n").into(),
-                        head,
-                        tail: true,
-                    });
+                Some(b'`') => {
+                    self.pos += 1;
+                    return Ok(TokenKind::Template { head, tail: true });
                 }
-                '$' if self.peek_at(1) == Some('{') => {
-                    self.bump();
-                    self.bump();
+                Some(b'$') if self.byte_at(1) == Some(b'{') => {
+                    self.pos += 2;
                     self.brace_stack.push(b'$');
-                    return Ok(TokenKind::Template {
-                        cooked: crate::units::from_codes(codepoints).into(),
-                        raw: self.src[start..end].replace("\r\n", "\n").into(),
-                        head,
-                        tail: false,
-                    });
+                    return Ok(TokenKind::Template { head, tail: false });
                 }
-                '\\' => {
-                    self.bump();
-                    // shortcut: a wrong escape is dropped, as tag functions
-                    // may take it raw; plain templates should fail instead.
-                    let _ = self.read_escape(&mut codepoints);
+                Some(b'\\') => {
+                    *plain = false;
+                    self.pos += 1;
+                    // A wrong one is judged by who takes the value.
+                    let quiet = core::mem::replace(&mut self.quiet, true);
+                    let _ = self.read_escape(&mut dropped);
+                    self.quiet = quiet;
+                    dropped.clear();
                 }
-                '\r' => {
-                    self.bump();
-                    if self.peek() == Some('\n') {
-                        self.bump();
-                    }
-                    codepoints.push('\n' as u32);
-                }
-                _ => {
-                    self.bump();
-                    codepoints.push(c as u32);
+                Some(b) => {
+                    *plain &= !matches!(b, b'\r' | 0xf4);
+                    self.pos += 1;
                 }
             }
         }
@@ -1127,168 +1242,126 @@ impl<'a> Lexer<'a> {
 
     // ---------------------------------------------------------------- regexes
 
-    fn read_regex(&mut self) -> Result<(String, String), JsError> {
+    /// Goes past a regular expression; the byte after its pattern.
+    fn read_regex(&mut self) -> Result<usize, JsError> {
         self.bump();
-        let mut pattern = String::new();
         let mut in_class = false;
-        loop {
-            let c = match self.peek() {
-                Some(c) => c,
-                None => return Err(self.error("unterminated regular expression")),
-            };
-            match c {
-                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
-                    return Err(self.error("unterminated regular expression"));
-                }
-                '\\' => {
-                    pattern.push(c);
-                    self.bump();
-                    match self.peek() {
-                        Some(next) if !is_line_terminator(next) => {
-                            pattern.push(next);
-                            self.bump();
-                        }
-                        _ => return Err(self.error("unterminated regular expression")),
-                    }
-                }
-                '[' => {
-                    in_class = true;
-                    pattern.push(c);
+        let end = loop {
+            let at = self.pos;
+            match self.bump() {
+                Some('\\') if self.peek().is_some_and(|c| !is_line_terminator(c)) => {
                     self.bump();
                 }
-                ']' => {
-                    in_class = false;
-                    pattern.push(c);
-                    self.bump();
-                }
-                '/' if !in_class => {
-                    self.bump();
-                    break;
-                }
-                _ => {
-                    pattern.push(c);
-                    self.bump();
-                }
+                Some('\\') => return Err(self.error("unterminated regular expression")),
+                Some(c) if !is_line_terminator(c) => match c {
+                    '[' => in_class = true,
+                    ']' => in_class = false,
+                    '/' if !in_class => break at,
+                    _ => {}
+                },
+                _ => return Err(self.error_at("unterminated regular expression", at)),
             }
+        };
+        while self.peek().is_some_and(is_ident_part) {
+            self.bump();
         }
-        let mut flags = String::new();
-        while let Some(c) = self.peek() {
-            if is_ident_part(c) {
-                flags.push(c);
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok((pattern, flags))
+        Ok(end)
     }
 
     // ------------------------------------------------------------- punctuators
 
+    /// One that is not in [`SINGLE`].
     fn read_punct(&mut self) -> Result<Punct, JsError> {
-        let line = self.line;
-        let column = self.column;
-        let c = match self.bump() {
-            Some(c) => c,
-            None => return Err(self.error("unexpected end of input")),
+        let start = self.pos;
+        let Some(b) = self.byte() else {
+            return Err(self.error("unexpected end of input"));
         };
-        Ok(match c {
-            '{' => Punct::LBrace,
-            '}' => Punct::RBrace,
-            '(' => Punct::LParen,
-            ')' => Punct::RParen,
-            '[' => Punct::LBracket,
-            ']' => Punct::RBracket,
-            ';' => Punct::Semicolon,
-            ',' => Punct::Comma,
-            ':' => Punct::Colon,
-            '~' => Punct::BitNot,
-            '.' => {
-                if self.peek() == Some('.') && self.peek_at(1) == Some('.') {
-                    self.bump();
-                    self.bump();
+        self.pos += 1;
+        Ok(match b {
+            b'.' => {
+                if self.byte() == Some(b'.') && self.byte_at(1) == Some(b'.') {
+                    self.pos += 2;
                     Punct::Ellipsis
                 } else {
                     Punct::Dot
                 }
             }
-            '?' => match self.peek() {
-                Some('?') => {
-                    self.bump();
-                    if self.peek() == Some('=') {
-                        self.bump();
+            b'?' => match self.byte() {
+                Some(b'?') => {
+                    self.pos += 1;
+                    if self.eat(b'=') {
                         Punct::NullishAssign
                     } else {
                         Punct::Nullish
                     }
                 }
-                Some('.') if !matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) => {
-                    self.bump();
+                Some(b'.') if !self.byte_at(1).is_some_and(|d| d.is_ascii_digit()) => {
+                    self.pos += 1;
                     Punct::OptChain
                 }
                 _ => Punct::Question,
             },
-            '+' => {
-                if self.eat('+') {
+            b'+' => {
+                if self.eat(b'+') {
                     Punct::Inc
-                } else if self.eat('=') {
+                } else if self.eat(b'=') {
                     Punct::AddAssign
                 } else {
                     Punct::Plus
                 }
             }
-            '-' => {
-                if self.eat('-') {
+            b'-' => {
+                if self.eat(b'-') {
                     Punct::Dec
-                } else if self.eat('=') {
+                } else if self.eat(b'=') {
                     Punct::SubAssign
                 } else {
                     Punct::Minus
                 }
             }
-            '*' => {
-                if self.eat('*') {
-                    if self.eat('=') {
+            b'*' => {
+                if self.eat(b'*') {
+                    if self.eat(b'=') {
                         Punct::PowAssign
                     } else {
                         Punct::StarStar
                     }
-                } else if self.eat('=') {
+                } else if self.eat(b'=') {
                     Punct::MulAssign
                 } else {
                     Punct::Star
                 }
             }
-            '/' => {
-                if self.eat('=') {
+            b'/' => {
+                if self.eat(b'=') {
                     Punct::DivAssign
                 } else {
                     Punct::Slash
                 }
             }
-            '%' => {
-                if self.eat('=') {
+            b'%' => {
+                if self.eat(b'=') {
                     Punct::ModAssign
                 } else {
                     Punct::Percent
                 }
             }
-            '=' => {
-                if self.eat('=') {
-                    if self.eat('=') {
+            b'=' => {
+                if self.eat(b'=') {
+                    if self.eat(b'=') {
                         Punct::StrictEq
                     } else {
                         Punct::Eq
                     }
-                } else if self.eat('>') {
+                } else if self.eat(b'>') {
                     Punct::Arrow
                 } else {
                     Punct::Assign
                 }
             }
-            '!' => {
-                if self.eat('=') {
-                    if self.eat('=') {
+            b'!' => {
+                if self.eat(b'=') {
+                    if self.eat(b'=') {
                         Punct::StrictNe
                     } else {
                         Punct::Ne
@@ -1297,86 +1370,171 @@ impl<'a> Lexer<'a> {
                     Punct::Not
                 }
             }
-            '<' => {
-                if self.eat('<') {
-                    if self.eat('=') {
+            b'<' => {
+                if self.eat(b'<') {
+                    if self.eat(b'=') {
                         Punct::ShlAssign
                     } else {
                         Punct::Shl
                     }
-                } else if self.eat('=') {
+                } else if self.eat(b'=') {
                     Punct::Le
                 } else {
                     Punct::Lt
                 }
             }
-            '>' => {
-                if self.eat('>') {
-                    if self.eat('>') {
-                        if self.eat('=') {
+            b'>' => {
+                if self.eat(b'>') {
+                    if self.eat(b'>') {
+                        if self.eat(b'=') {
                             Punct::UShrAssign
                         } else {
                             Punct::UShr
                         }
-                    } else if self.eat('=') {
+                    } else if self.eat(b'=') {
                         Punct::ShrAssign
                     } else {
                         Punct::Shr
                     }
-                } else if self.eat('=') {
+                } else if self.eat(b'=') {
                     Punct::Ge
                 } else {
                     Punct::Gt
                 }
             }
-            '&' => {
-                if self.eat('&') {
-                    if self.eat('=') {
+            b'&' => {
+                if self.eat(b'&') {
+                    if self.eat(b'=') {
                         Punct::LogicalAndAssign
                     } else {
                         Punct::LogicalAnd
                     }
-                } else if self.eat('=') {
+                } else if self.eat(b'=') {
                     Punct::AndAssign
                 } else {
                     Punct::BitAnd
                 }
             }
-            '|' => {
-                if self.eat('|') {
-                    if self.eat('=') {
+            b'|' => {
+                if self.eat(b'|') {
+                    if self.eat(b'=') {
                         Punct::LogicalOrAssign
                     } else {
                         Punct::LogicalOr
                     }
-                } else if self.eat('=') {
+                } else if self.eat(b'=') {
                     Punct::OrAssign
                 } else {
                     Punct::BitOr
                 }
             }
-            '^' => {
-                if self.eat('=') {
+            b'^' => {
+                if self.eat(b'=') {
                     Punct::XorAssign
                 } else {
                     Punct::BitXor
                 }
             }
-            other => {
-                return Err(JsError::new(
-                    alloc::format!("unexpected character `{other}`"),
-                    line,
-                    column,
-                ));
+            _ => {
+                self.pos = start;
+                let other = self.peek().unwrap_or_default();
+                return Err(self.error(&format!("unexpected character `{other}`")));
             }
         })
     }
 }
 
+/// Where the text of a script starts, after its `#!` line.
+fn hashbang(src: &str) -> usize {
+    if !src.starts_with("#!") {
+        return 0;
+    }
+    let bytes = src.as_bytes();
+    let ends = |&at: &usize| matches!(bytes[at], b'\n' | b'\r') || is_separator(bytes, at);
+    (2..bytes.len()).find(ends).unwrap_or(bytes.len())
+}
+
+/// Whether U+2028 or U+2029, which end a line, is at byte `at`.
+fn is_separator(bytes: &[u8], at: usize) -> bool {
+    bytes[at] == 0xe2 && matches!(bytes.get(at + 1..at + 3), Some([0x80, 0xa8 | 0xa9]))
+}
+
+/// The line and the column, both from 1, of byte `at`. The text before `from`
+/// was not read: it counts as columns of the first line.
+#[cold]
+fn place(src: &str, from: usize, at: usize) -> (u32, u32) {
+    let (mut line, mut column) = (1, from as u32 + 1);
+    let mut chars = src[from..at.max(from)].chars().peekable();
+    while let Some(c) = chars.next() {
+        // A CRLF pair counts as one line terminator.
+        let half = c == '\r'
+            && (src.as_bytes().get(at) == Some(&b'\n') && chars.peek().is_none()
+                || chars.peek() == Some(&'\n'));
+        if is_line_terminator(c) && !half {
+            (line, column) = (line + 1, 1);
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+/// [`place`] of a token in the script or function whose text starts at `from`.
+#[cold]
+pub fn position(src: &str, from: usize, at: usize) -> (u32, u32) {
+    place(src, if from > 0 { from } else { hashbang(src) }, at)
+}
+
+/// The value of a numeric literal.
+pub fn number(text: &str) -> f64 {
+    let digits = text.as_bytes();
+    if digits.len() < 16
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits[0] != b'0' || digits.len() == 1)
+    {
+        let value = digits.iter().fold(0, |n, b| n * 10 + u64::from(b - b'0'));
+        return value as f64;
+    }
+    Lexer::over(text).read_number().unwrap_or(f64::NAN)
+}
+
+/// The value of a BigInt literal with its `n`, unless it is too large.
+pub fn big_int(text: &str) -> Option<crate::bigint::Big> {
+    crate::bigint::parse(&text[..text.len() - 1].replace('_', ""))
+}
+
+/// The value of a string literal with its quotes.
+pub fn string(text: &str) -> String {
+    Lexer::over(&text[1..text.len() - 1]).read_value()
+}
+
+/// The pattern and the flags of a regular expression literal.
+pub fn regex(text: &str) -> (&str, &str) {
+    let end = Lexer::over(text).read_regex().unwrap_or(text.len() - 1);
+    (&text[1..end], &text[end + 1..])
+}
+
+/// The text of a template chunk without its delimiters.
+pub fn template_text(text: &str, tail: bool) -> &str {
+    &text[1..text.len() - if tail { 1 } else { 2 }]
+}
+
+/// The value of that text.
+pub fn template(text: &str) -> String {
+    Lexer::over(text).read_value()
+}
+
 /// Tokenize `src` completely.
 #[cfg(test)]
-pub fn tokenize(src: &str) -> Result<Vec<Token>, JsError> {
-    Lexer::new(src).tokenize_all()
+fn tokenize(src: &str, names: &mut Names) -> Result<Vec<Token>, JsError> {
+    let mut lexer = Lexer::resume(src, &mut Lexer::starting_at(src, 0));
+    let mut tokens = Vec::new();
+    loop {
+        tokens.push(lexer.next_token(names)?);
+        if tokens.last().is_some_and(Token::is_eof) {
+            return Ok(tokens);
+        }
+    }
 }
 
 // ------------------------------------------------------------------ utilities
@@ -1437,20 +1595,72 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    fn kinds(src: &str) -> Vec<TokenKind> {
-        tokenize(src)
-            .expect("source should tokenize")
-            .into_iter()
-            .map(|t| t.kind)
-            .collect()
+    /// The tokens of a text, with the names and values they stand for.
+    #[derive(Debug, PartialEq)]
+    enum Shown {
+        Eof,
+        Ident(String),
+        Keyword(Keyword),
+        Number(f64),
+        Str(String),
+        Regex(String, String),
+        Template {
+            cooked: String,
+            raw: String,
+            head: bool,
+            tail: bool,
+        },
+        Punct(Punct),
+        Other,
     }
 
-    fn ident(name: &str) -> TokenKind {
-        TokenKind::Ident(String::from(name))
+    fn tokenize(src: &str) -> Result<Vec<Token>, JsError> {
+        super::tokenize(src, &mut Names::new())
     }
 
-    fn punct(p: Punct) -> TokenKind {
-        TokenKind::Punct(p)
+    fn kinds(src: &str) -> Vec<Shown> {
+        let mut names = Names::new();
+        let tokens = super::tokenize(src, &mut names).expect("source should tokenize");
+        let show = |token: Token| {
+            let text = &src[token.start as usize..token.end as usize];
+            match token.kind {
+                TokenKind::Eof => Shown::Eof,
+                TokenKind::Ident(name) => Shown::Ident(names.str(name).into()),
+                TokenKind::Keyword(keyword) => Shown::Keyword(keyword),
+                TokenKind::Number => Shown::Number(number(text)),
+                TokenKind::Str => {
+                    let value = string(text);
+                    assert!(!token.plain || value == text[1..text.len() - 1]);
+                    Shown::Str(value)
+                }
+                TokenKind::Regex => {
+                    let (pattern, flags) = regex(text);
+                    Shown::Regex(pattern.into(), flags.into())
+                }
+                TokenKind::Template { head, tail } => {
+                    let text = template_text(text, tail);
+                    let cooked = template(text);
+                    assert!(!token.plain || cooked == text);
+                    Shown::Template {
+                        cooked,
+                        raw: text.into(),
+                        head,
+                        tail,
+                    }
+                }
+                TokenKind::Punct(p) => Shown::Punct(p),
+                TokenKind::Reserved(_) | TokenKind::BigInt => Shown::Other,
+            }
+        };
+        tokens.into_iter().map(show).collect()
+    }
+
+    fn ident(name: &str) -> Shown {
+        Shown::Ident(name.into())
+    }
+
+    fn punct(p: Punct) -> Shown {
+        Shown::Punct(p)
     }
 
     #[test]
@@ -1458,28 +1668,28 @@ mod tests {
         assert_eq!(
             kinds("var x = 1 + 2;"),
             vec![
-                TokenKind::Keyword(Keyword::Var),
+                Shown::Keyword(Keyword::Var),
                 ident("x"),
                 punct(Punct::Assign),
-                TokenKind::Number(1.0),
+                Shown::Number(1.0),
                 punct(Punct::Plus),
-                TokenKind::Number(2.0),
+                Shown::Number(2.0),
                 punct(Punct::Semicolon),
-                TokenKind::Eof,
+                Shown::Eof,
             ]
         );
     }
 
     #[test]
     fn numbers_in_every_radix() {
-        assert_eq!(kinds("0x1F")[0], TokenKind::Number(31.0));
-        assert_eq!(kinds("0o17")[0], TokenKind::Number(15.0));
-        assert_eq!(kinds("0b101")[0], TokenKind::Number(5.0));
-        assert_eq!(kinds("1_000_000")[0], TokenKind::Number(1_000_000.0));
-        assert_eq!(kinds("1.5e2")[0], TokenKind::Number(150.0));
-        assert_eq!(kinds(".5")[0], TokenKind::Number(0.5));
-        assert_eq!(kinds("0777")[0], TokenKind::Number(511.0));
-        assert_eq!(kinds("1e-2")[0], TokenKind::Number(0.01));
+        assert_eq!(kinds("0x1F")[0], Shown::Number(31.0));
+        assert_eq!(kinds("0o17")[0], Shown::Number(15.0));
+        assert_eq!(kinds("0b101")[0], Shown::Number(5.0));
+        assert_eq!(kinds("1_000_000")[0], Shown::Number(1_000_000.0));
+        assert_eq!(kinds("1.5e2")[0], Shown::Number(150.0));
+        assert_eq!(kinds(".5")[0], Shown::Number(0.5));
+        assert_eq!(kinds("0777")[0], Shown::Number(511.0));
+        assert_eq!(kinds("1e-2")[0], Shown::Number(0.01));
     }
 
     #[test]
@@ -1497,17 +1707,17 @@ mod tests {
     fn string_escapes() {
         assert_eq!(
             kinds(r#""a\u0041\x42\n\t\0""#)[0],
-            TokenKind::Str(String::from("aAB\n\t\0"))
+            Shown::Str(String::from("aAB\n\t\0"))
         );
         assert_eq!(
             kinds(r#""\u{1F600}""#)[0],
-            TokenKind::Str(String::from("\u{1F600}"))
+            Shown::Str(String::from("\u{1F600}"))
         );
         assert_eq!(
             kinds("\"one\\\ntwo\"")[0],
-            TokenKind::Str(String::from("onetwo"))
+            Shown::Str(String::from("onetwo"))
         );
-        assert_eq!(kinds(r#"'it\'s'"#)[0], TokenKind::Str(String::from("it's")));
+        assert_eq!(kinds(r#"'it\'s'"#)[0], Shown::Str(String::from("it's")));
     }
 
     #[test]
@@ -1530,27 +1740,27 @@ mod tests {
         assert_eq!(
             kinds("`a${b}c${d}e`"),
             vec![
-                TokenKind::Template {
-                    cooked: String::from("a").into(),
-                    raw: String::from("a").into(),
+                Shown::Template {
+                    cooked: String::from("a"),
+                    raw: String::from("a"),
                     head: true,
                     tail: false
                 },
                 ident("b"),
-                TokenKind::Template {
-                    cooked: String::from("c").into(),
-                    raw: String::from("c").into(),
+                Shown::Template {
+                    cooked: String::from("c"),
+                    raw: String::from("c"),
                     head: false,
                     tail: false
                 },
                 ident("d"),
-                TokenKind::Template {
-                    cooked: String::from("e").into(),
-                    raw: String::from("e").into(),
+                Shown::Template {
+                    cooked: String::from("e"),
+                    raw: String::from("e"),
                     head: false,
                     tail: true
                 },
-                TokenKind::Eof,
+                Shown::Eof,
             ]
         );
     }
@@ -1560,26 +1770,26 @@ mod tests {
         assert_eq!(
             kinds("`x${ {a: 1}.a }y`"),
             vec![
-                TokenKind::Template {
-                    cooked: String::from("x").into(),
-                    raw: String::from("x").into(),
+                Shown::Template {
+                    cooked: String::from("x"),
+                    raw: String::from("x"),
                     head: true,
                     tail: false
                 },
                 punct(Punct::LBrace),
                 ident("a"),
                 punct(Punct::Colon),
-                TokenKind::Number(1.0),
+                Shown::Number(1.0),
                 punct(Punct::RBrace),
                 punct(Punct::Dot),
                 ident("a"),
-                TokenKind::Template {
-                    cooked: String::from("y").into(),
-                    raw: String::from("y").into(),
+                Shown::Template {
+                    cooked: String::from("y"),
+                    raw: String::from("y"),
                     head: false,
                     tail: true
                 },
-                TokenKind::Eof,
+                Shown::Eof,
             ]
         );
     }
@@ -1588,9 +1798,9 @@ mod tests {
     fn template_keeps_newlines_and_escapes() {
         assert_eq!(
             kinds("`a\n\\`b`")[0],
-            TokenKind::Template {
-                cooked: String::from("a\n`b").into(),
-                raw: String::from("a\n\\`b").into(),
+            Shown::Template {
+                cooked: String::from("a\n`b"),
+                raw: String::from("a\n\\`b"),
                 head: true,
                 tail: true
             }
@@ -1608,7 +1818,7 @@ mod tests {
                 ident("b"),
                 punct(Punct::Slash),
                 ident("c"),
-                TokenKind::Eof
+                Shown::Eof
             ]
         );
         assert_eq!(
@@ -1616,23 +1826,17 @@ mod tests {
             vec![
                 ident("x"),
                 punct(Punct::Assign),
-                TokenKind::Regex {
-                    pattern: String::from("ab+c").into(),
-                    flags: String::from("gi").into()
-                },
+                Shown::Regex(String::from("ab+c"), String::from("gi")),
                 punct(Punct::Semicolon),
-                TokenKind::Eof
+                Shown::Eof
             ]
         );
         assert_eq!(
             kinds("return /x/"),
             vec![
-                TokenKind::Keyword(Keyword::Return),
-                TokenKind::Regex {
-                    pattern: String::from("x").into(),
-                    flags: String::new().into()
-                },
-                TokenKind::Eof
+                Shown::Keyword(Keyword::Return),
+                Shown::Regex(String::from("x"), String::new()),
+                Shown::Eof
             ]
         );
         // A slash inside a character class does not end the pattern.
@@ -1641,11 +1845,8 @@ mod tests {
             vec![
                 ident("q"),
                 punct(Punct::Assign),
-                TokenKind::Regex {
-                    pattern: String::from("[/]").into(),
-                    flags: String::new().into()
-                },
-                TokenKind::Eof
+                Shown::Regex(String::from("[/]"), String::new()),
+                Shown::Eof
             ]
         );
     }
@@ -1654,7 +1855,7 @@ mod tests {
     fn comments_do_not_become_tokens() {
         assert_eq!(
             kinds("a /* x */ b // fin\nc"),
-            vec![ident("a"), ident("b"), ident("c"), TokenKind::Eof]
+            vec![ident("a"), ident("b"), ident("c"), Shown::Eof]
         );
         assert!(tokenize("a /* sin cerrar").is_err());
     }
@@ -1673,11 +1874,27 @@ mod tests {
     }
 
     #[test]
-    fn line_and_column_are_tracked() {
-        let tokens = tokenize("a\n  b").unwrap();
-        assert_eq!(tokens[1].span.line, 2);
-        assert_eq!(tokens[1].span.column, 3);
-        assert_eq!(tokens[1].span.start, 4);
+    fn lines_and_columns_are_counted() {
+        let error = |src: &str| {
+            let error = tokenize(src).unwrap_err();
+            (error.line, error.column)
+        };
+        assert_eq!(position("a\n  b", 0, 4), (2, 3));
+        assert_eq!(position("a\r\nñ b", 0, 6), (2, 3));
+        assert_eq!(position("a\r\nb", 0, 2), (1, 3));
+        assert_eq!(position("#!x\nb", 0, 4), (2, 1));
+        assert_eq!(position("ab cd", 3, 4), (1, 5));
+        assert_eq!(error("a\n /* b"), (2, 2));
+        assert_eq!(error("x = 'a\n'"), (1, 7));
+    }
+
+    #[test]
+    fn every_reserved_word_has_its_name() {
+        let mut names = Names::new();
+        for keyword in KEYWORDS {
+            assert_eq!(names.intern(keyword.as_str()), keyword.name());
+            assert_eq!(Keyword::of(keyword.name()), Some(keyword));
+        }
     }
 
     #[test]
@@ -1726,8 +1943,8 @@ mod tests {
 
     #[test]
     fn reserved_words() {
-        assert_eq!(kinds("class")[0], TokenKind::Keyword(Keyword::Class));
-        assert_eq!(kinds("typeof")[0], TokenKind::Keyword(Keyword::Typeof));
+        assert_eq!(kinds("class")[0], Shown::Keyword(Keyword::Class));
+        assert_eq!(kinds("typeof")[0], Shown::Keyword(Keyword::Typeof));
         // Contextual words stay identifiers.
         assert_eq!(kinds("static")[0], ident("static"));
         assert_eq!(kinds("of")[0], ident("of"));
@@ -1749,8 +1966,8 @@ mod tests {
 
     #[test]
     fn empty_input_has_only_eof() {
-        assert_eq!(kinds(""), vec![TokenKind::Eof]);
-        assert_eq!(kinds("   \n\t "), vec![TokenKind::Eof]);
+        assert_eq!(kinds(""), vec![Shown::Eof]);
+        assert_eq!(kinds("   \n\t "), vec![Shown::Eof]);
     }
 
     #[test]

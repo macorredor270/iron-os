@@ -5,6 +5,8 @@
 //! is written for clarity and correctness first. Every jump is relative and
 //! counted in instructions, not bytes.
 
+use crate::ast::Script;
+use crate::names::{Name, NameMap, Names};
 use crate::units::Text;
 use crate::value::Site;
 use alloc::boxed::Box;
@@ -373,13 +375,30 @@ pub struct FunctionProto {
 /// What compiling a function on its first call needs.
 #[derive(Debug, PartialEq)]
 pub struct Lazy {
-    /// (name, environments up from the function's own, slot, `let`, `const`).
-    pub names: Vec<(String, u16, u16, bool, bool)>,
+    /// Its script, and which of the functions that wait there it is.
+    pub script: Rc<Script>,
+    pub index: u32,
+    /// The names around it that it may use.
+    pub names: Vec<Captured>,
+    pub imports: Rc<NameMap<(usize, Option<Name>)>>,
+    pub name: Option<Name>,
     /// A declaration: its name is bound around it, not inside.
     pub is_declaration: bool,
     /// Whether the code around it is strict.
     pub strict: bool,
     pub compiled: core::cell::OnceCell<Rc<FunctionProto>>,
+}
+
+/// A variable around a function that is not compiled yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Captured {
+    pub name: Name,
+    /// Environments up from the function's own; 0 for a constant of the script,
+    /// which is a global.
+    pub hops: u16,
+    pub slot: u16,
+    pub is_let: bool,
+    pub is_const: bool,
 }
 
 /// Environment a `for (let …)` head creates for each iteration.
@@ -424,7 +443,7 @@ pub struct Chunk {
     /// Native x86-64 baseline JIT cache and hotness counter.
     pub(crate) jit: crate::jit::JitSlot,
     /// Where each string constant is.
-    strings: BTreeMap<String, u32>,
+    strings: NameMap<u32>,
     /// Where each number constant is, by its bits: `-0` is not `0`.
     numbers: BTreeMap<u64, u32>,
 }
@@ -631,14 +650,12 @@ impl Chunk {
     }
 
     /// Add a string constant, reusing an existing one.
-    pub fn string(&mut self, value: &str) -> u32 {
-        if let Some(index) = self.strings.get(value) {
-            return *index;
+    pub fn string(&mut self, value: Name, names: &mut Names) -> u32 {
+        let next = self.constants.len() as u32;
+        let index = *self.strings.entry(value, next);
+        if index == next {
+            self.constants.push(Constant::Str(names.text(value)));
         }
-        let text = Text::from(value);
-        let index = self.constants.len() as u32;
-        self.constants.push(Constant::Str(text));
-        self.strings.insert(String::from(value), index);
         index
     }
 

@@ -10,7 +10,7 @@
 //! truthy, and the value of the expression stays on the stack.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::string::String;
 
@@ -18,15 +18,24 @@ use alloc::vec::Vec;
 
 use crate::JsError;
 use crate::ast::*;
-use crate::bytecode::{Chunk, FunctionProto, Lazy, Op};
+use crate::bytecode::{Captured, Chunk, FunctionProto, Lazy, Op};
+use crate::names::{self, Name, NameMap, Names};
 
+/// What a scope knows of a name.
+#[derive(Clone, Copy, Default)]
+struct Variable {
+    /// `None` when it is declared elsewhere, or was and does not count here.
+    slot: Option<u16>,
+    /// A `let` or `const` whose declaration has not been compiled yet: reading
+    /// it may find it in the TDZ. After it, no check is needed.
+    is_let: bool,
+    /// Nobody may assign it after its declaration.
+    is_const: bool,
+}
+
+#[derive(Default)]
 struct Scope {
-    names: BTreeMap<String, u16>,
-    /// `let`/`const` names whose declaration has not been compiled yet: reading
-    /// one may find it in the TDZ. After it, no check is needed.
-    lets: BTreeSet<String>,
-    /// Names nobody may assign after their declaration.
-    consts: BTreeSet<String>,
+    names: NameMap<Variable>,
     is_function: bool,
     /// This scope receives `var` declarations (function scope or separate body varEnv).
     is_var: bool,
@@ -43,23 +52,44 @@ struct Scope {
 impl Scope {
     fn function() -> Self {
         Scope {
-            names: BTreeMap::new(),
-            lets: BTreeSet::new(),
-            consts: BTreeSet::new(),
             is_function: true,
             is_var: true,
-            is_env: false,
-            uses_arguments: false,
-            whole_arguments: false,
-            with: None,
+            ..Scope::default()
         }
+    }
+
+    fn slot(&self, name: Name) -> Option<u16> {
+        self.names.get(name)?.slot
+    }
+
+    fn has(&self, name: Name) -> bool {
+        self.slot(name).is_some()
+    }
+
+    fn is_let(&self, name: Name) -> bool {
+        self.names.get(name).is_some_and(|v| v.is_let)
+    }
+
+    fn is_const(&self, name: Name) -> bool {
+        self.names.get(name).is_some_and(|v| v.is_const)
+    }
+
+    /// The names it declares, and their slots.
+    fn declared(&self) -> impl Iterator<Item = (Name, u16)> {
+        self.names
+            .iter()
+            .filter_map(|(name, v)| Some((name, v.slot?)))
+    }
+
+    fn variable(&mut self, name: Name) -> &mut Variable {
+        self.names.entry(name, Variable::default())
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct With {
     /// The variable that holds the object.
-    variable: String,
+    variable: Name,
     /// The object stands for the names around a direct `eval`, not for a
     /// `with` of the page: functions found in it get no `this`.
     is_eval: bool,
@@ -68,7 +98,7 @@ struct With {
 }
 
 struct LoopContext {
-    label: Option<String>,
+    label: Option<Name>,
     breaks: Vec<usize>,
     continues: Vec<usize>,
     continue_target: Option<usize>,
@@ -116,9 +146,9 @@ pub struct Compiler {
     /// Slot holding the completion value of the script, if it has one.
     program_result: Option<u16>,
     /// Label of the loop about to be compiled (`out: for (…)`).
-    pending_label: Option<String>,
+    pending_label: Option<Name>,
     /// Name for the anonymous function or class about to be compiled.
-    pending_name: Option<String>,
+    pending_name: Option<Name>,
     /// Block functions that are `var`s too, by address.
     annex: BTreeSet<usize>,
     /// The function about to be compiled is a declaration: its name belongs to
@@ -150,20 +180,27 @@ pub struct Compiler {
     /// Compiling `eval` code, and the names it declares for itself, which come
     /// before those of the code around.
     eval: bool,
-    eval_own: BTreeSet<String>,
+    eval_own: BTreeSet<Name>,
     next_super_call: bool,
     next_field: bool,
     /// The next function creates the fields before anything else.
     fields_first: bool,
     /// A module's imported bindings, read from their exporter at each use.
-    imports: BTreeMap<String, (usize, Option<String>)>,
+    imports: Rc<NameMap<(usize, Option<Name>)>>,
     source: Rc<str>,
+    script: Rc<Script>,
+    /// Those of `script`, for as long as this compiles.
+    names: Names,
+    /// Some scope has a `with`.
+    any_with: bool,
+    /// Lists of instructions to write the next functions in.
+    spare: Vec<Vec<Op>>,
 }
 
 /// A parameter, with or without a default, called `arguments`.
 fn is_arguments(pattern: &Pattern) -> bool {
     match pattern {
-        Pattern::Ident(name) => name == "arguments",
+        Pattern::Ident(name) => *name == names::ARGUMENTS,
         Pattern::Default { target, .. } | Pattern::Rest(target) => is_arguments(target),
         _ => false,
     }
@@ -172,8 +209,12 @@ fn is_arguments(pattern: &Pattern) -> bool {
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
-            imports: BTreeMap::new(),
+            imports: Rc::default(),
             source: Rc::from(""),
+            script: Rc::default(),
+            names: Names::default(),
+            any_with: false,
+            spare: Vec::new(),
             scopes: Vec::new(),
             loops: Vec::new(),
             finalizers: Vec::new(),
@@ -213,41 +254,53 @@ impl Compiler {
             evals: Vec::new(),
             body: alloc::vec![Stmt::Expr(Expr::Function(Box::new(module.function)))],
             source: module.source,
+            script: module.script,
         };
-        Compiler::compile_with(&program, module.imports, true)
+        Compiler::compile_with(&program, module.bindings, true)
     }
 
     pub fn compile_program(program: &Program, stack: usize) -> Result<Chunk, JsError> {
         let strict = has_use_strict(&program.body);
-        Compiler::compile_in(program, BTreeMap::new(), strict, None, None, stack)
+        Compiler::compile_in(program, NameMap::default(), strict, None, None, stack)
+    }
+
+    /// What the statements of `program` declare at its top with `var` or a
+    /// function. A block function does not stand against a name in `taken`.
+    fn vars_of(program: &Program, taken: Vec<Name>, strict: bool) -> Vec<Name> {
+        let mut vars = Compiler::new();
+        vars.scopes.push(Scope::function());
+        vars.strict = strict;
+        vars.hoist_vars(&program.body, taken);
+        vars.scopes[0].declared().map(|(name, _)| name).collect()
     }
 
     /// The names eval code declares with `var` or a function.
     pub fn var_names_of(program: &Program) -> Vec<String> {
-        let mut vars = Compiler::new();
-        vars.scopes.push(Scope::function());
-        vars.hoist_vars(&program.body, Vec::new());
-        vars.scopes
-            .pop()
-            .map_or_else(Vec::new, |scope| scope.names.into_keys().collect())
+        let names = program.script.names.borrow();
+        let mut vars: Vec<String> = (Compiler::vars_of(program, Vec::new(), false).into_iter())
+            .map(|name| String::from(names.str(name)))
+            .collect();
+        vars.sort_unstable();
+        vars
     }
 
     /// What a script declares at its top: lexical, `var`-scoped and function
     /// names. A block function does not stand against a name in `taken`.
     pub(crate) fn script_names(program: &Program, taken: Vec<String>) -> [Vec<String>; 3] {
-        let mut vars = Compiler::new();
-        vars.scopes.push(Scope::function());
-        vars.strict = has_use_strict(&program.body);
-        vars.hoist_vars(&program.body, taken);
-        let names = vars.scopes.pop().map(|scope| scope.names.into_keys());
+        let mut names = program.script.names.borrow_mut();
+        let taken = taken.iter().map(|name| names.intern(name)).collect();
+        let vars = Compiler::vars_of(program, taken, has_use_strict(&program.body));
         let functions = program
             .body
             .iter()
             .filter(|s| matches!(s, Stmt::Function(_)));
+        let text = |list: Vec<Name>| list.iter().map(|&n| String::from(names.str(n))).collect();
+        let mut vars: Vec<String> = text(vars);
+        vars.sort_unstable();
         [
-            lexical_names(&program.body),
-            names.into_iter().flatten().collect(),
-            functions.flat_map(crate::parser::declared_names).collect(),
+            text(lexical_names(&program.body)),
+            vars,
+            text(functions.flat_map(crate::parser::declared_names).collect()),
         ]
     }
 
@@ -263,10 +316,7 @@ impl Compiler {
     ) -> Result<Chunk, JsError> {
         // Parameter initializers cannot declare over the `arguments` in scope.
         if binds_arguments {
-            let mut vars = Compiler::new();
-            vars.scopes.push(Scope::function());
-            vars.hoist_vars(&program.body, Vec::new());
-            if vars.resolve_here("arguments").is_some() {
+            if Compiler::vars_of(program, Vec::new(), false).contains(&names::ARGUMENTS) {
                 let message = "SyntaxError: `arguments` cannot be declared here";
                 return Err(JsError::new(String::from(message), 0, 0));
             }
@@ -274,7 +324,7 @@ impl Compiler {
         let strict = strict || has_use_strict(&program.body);
         Compiler::compile_in(
             program,
-            BTreeMap::new(),
+            NameMap::default(),
             strict,
             scope,
             Some(outer_vars),
@@ -284,7 +334,7 @@ impl Compiler {
 
     fn compile_with(
         program: &Program,
-        imports: BTreeMap<String, (usize, Option<String>)>,
+        imports: NameMap<(usize, Option<Name>)>,
         strict: bool,
     ) -> Result<Chunk, JsError> {
         let floor = crate::stack_floor(crate::MAX_NEST_BYTES);
@@ -293,7 +343,7 @@ impl Compiler {
 
     fn compile_in(
         program: &Program,
-        imports: BTreeMap<String, (usize, Option<String>)>,
+        imports: NameMap<(usize, Option<Name>)>,
         strict: bool,
         scope: Option<&str>,
         eval_vars: Option<bool>,
@@ -301,84 +351,94 @@ impl Compiler {
     ) -> Result<Chunk, JsError> {
         let mut compiler = Compiler::new();
         compiler.stack = stack;
-        compiler.imports = imports;
+        compiler.imports = Rc::new(imports);
         compiler.source = program.source.clone();
+        compiler.script = program.script.clone();
+        compiler.names = program.script.names.take();
         compiler.evals = program.evals.clone();
-        compiler.strict = strict;
-        compiler.scopes.push(Scope::function());
+        let done = compiler.program(program, strict, scope, eval_vars);
+        program.script.names.replace(compiler.names);
+        done.map(|()| compiler.chunk)
+    }
+
+    fn program(
+        &mut self,
+        program: &Program,
+        strict: bool,
+        scope: Option<&str>,
+        eval_vars: Option<bool>,
+    ) -> Result<(), JsError> {
+        self.strict = strict;
+        self.scopes.push(Scope::function());
         // Slot 0 is `this`, as in a function: at the top level of a classic
         // script it is the page's `window` (set by the host through
         // `Engine::set_global_this`).
-        compiler.declare("this");
-        compiler.strict = strict;
-        compiler.hoist_vars(&program.body, Vec::new());
-        let mut hoisted: Vec<(u16, String)> = core::mem::take(&mut compiler.scopes[0].names)
-            .into_iter()
-            .map(|(name, slot)| (slot, name))
+        self.declare(names::THIS);
+        self.strict = strict;
+        self.hoist_vars(&program.body, Vec::new());
+        let mut hoisted: Vec<(u16, Name)> = core::mem::take(&mut self.scopes[0].names)
+            .iter()
+            .filter_map(|(name, v)| Some((v.slot?, name)))
             .collect();
         hoisted.sort_unstable();
-        compiler.scopes[0].names.insert(String::from("this"), 0);
+        self.scopes[0].variable(names::THIS).slot = Some(0);
         let mut declared = hoisted.split_off(1);
         if !(eval_vars.is_some() && strict) {
             // A function's `eval` has declared them already, see `var_names_of`.
             let outer_vars = eval_vars == Some(true);
             for (_, name) in declared.drain(..) {
                 if !outer_vars {
-                    let index = compiler.chunk.string(&name);
-                    compiler
-                        .chunk
+                    let index = self.text(name);
+                    self.chunk
                         .push(Op::DeclareGlobal(index, eval_vars.is_some()));
                 }
             }
         }
-        compiler.slot_count = 1 + declared.len() as u16;
+        self.slot_count = 1 + declared.len() as u16;
         if let Some(scope) = scope {
-            let index = compiler.chunk.string(scope);
-            compiler.chunk.push(Op::GetGlobal(index));
-            compiler.enter_with(true);
+            let scope = self.names.intern(scope);
+            let index = self.text(scope);
+            self.chunk.push(Op::GetGlobal(index));
+            self.enter_with(true);
         }
         // Eval code keeps what it declares to itself: `let`, and all if strict.
-        compiler.eval = eval_vars.is_some();
+        self.eval = eval_vars.is_some();
         for (slot, name) in declared {
-            compiler.eval_own.insert(name.clone());
-            compiler.scopes[0].names.insert(name, slot);
+            self.eval_own.insert(name);
+            self.scopes[0].variable(name).slot = Some(slot);
         }
-        compiler.statements(&program.body).map_err(early)?;
-        if let Some(slot) = compiler.program_result {
-            compiler.chunk.push(Op::GetLocal(slot));
+        self.statements(&program.body).map_err(early)?;
+        if let Some(slot) = self.program_result {
+            self.chunk.push(Op::GetLocal(slot));
         } else {
-            compiler.chunk.push(Op::Undefined);
+            self.chunk.push(Op::Undefined);
         }
-        compiler.chunk.push(Op::Return);
-        compiler.chunk.n_locals = compiler.slot_count;
-        compiler.chunk.let_slots = core::mem::take(&mut compiler.let_slots);
-        compiler.chunk.fuse();
-        Ok(compiler.chunk)
+        self.chunk.push(Op::Return);
+        self.chunk.n_locals = self.slot_count;
+        self.chunk.let_slots = core::mem::take(&mut self.let_slots);
+        self.chunk.fuse();
+        Ok(())
+    }
+
+    /// The constant `name` is.
+    fn text(&mut self, name: Name) -> u32 {
+        self.chunk.string(name, &mut self.names)
     }
 
     // ------------------------------------------------------------------ scopes
 
     fn push_block(&mut self) {
-        self.scopes.push(Scope {
-            names: BTreeMap::new(),
-            lets: BTreeSet::new(),
-            consts: BTreeSet::new(),
-            is_function: false,
-            is_var: false,
-            is_env: false,
-            uses_arguments: false,
-            whole_arguments: false,
-            with: None,
-        });
+        self.scopes.push(Scope::default());
     }
 
     /// Declare a `let`/`const` binding: its slot starts uninitialised.
-    fn declare_let(&mut self, name: &str) -> u16 {
+    fn declare_let(&mut self, name: Name) -> u16 {
+        let next = self.slot_count;
         let slot = self.declare(name);
         if let Some(scope) = self.scopes.last_mut() {
-            scope.lets.insert(String::from(name));
+            scope.variable(name).is_let = true;
         }
-        if !self.let_slots.contains(&slot) {
+        if slot == next || !self.let_slots.contains(&slot) {
             self.let_slots.push(slot);
         }
         slot
@@ -388,7 +448,7 @@ impl Compiler {
     /// before compiling statements, so a closure compiled earlier still sees
     /// the slot. Nested functions and classes are separate scopes.
     /// `blocked`: the parameter names, which annex B leaves alone.
-    fn hoist_vars(&mut self, body: &[Stmt], mut blocked: Vec<String>) {
+    fn hoist_vars(&mut self, body: &[Stmt], mut blocked: Vec<Name>) {
         blocked.extend(lexical_names(body));
         for statement in body {
             self.hoist_vars_stmt(statement, &mut blocked, false);
@@ -397,7 +457,7 @@ impl Compiler {
 
     /// `blocked` are the lexical names around; a function `nested` in a block
     /// only becomes a `var` too (annex B.3.3) when none of them is its own.
-    fn hoist_block(&mut self, parts: &[&[Stmt]], blocked: &mut Vec<String>) {
+    fn hoist_block(&mut self, parts: &[&[Stmt]], blocked: &mut Vec<Name>) {
         let outer = blocked.len();
         for part in parts {
             blocked.extend(lexical_names(part));
@@ -410,7 +470,7 @@ impl Compiler {
                 let own = blocked.split_off(here);
                 self.hoist_vars_stmt(statement, blocked, true);
                 blocked.extend(own);
-                blocked.extend(function.name.clone());
+                blocked.extend(function.name);
             }
         }
         for statement in body() {
@@ -421,7 +481,7 @@ impl Compiler {
         blocked.truncate(outer);
     }
 
-    fn hoist_vars_stmt(&mut self, statement: &Stmt, blocked: &mut Vec<String>, nested: bool) {
+    fn hoist_vars_stmt(&mut self, statement: &Stmt, blocked: &mut Vec<Name>, nested: bool) {
         match statement {
             Stmt::Var(declaration) if declaration.kind == VarKind::Var => {
                 for declarator in &declaration.decls {
@@ -431,13 +491,13 @@ impl Compiler {
             // Function names too, also inside blocks: a function compiled
             // earlier must not resolve them as globals.
             Stmt::Function(function) => {
-                let Some(name) = &function.name else { return };
+                let Some(name) = function.name else { return };
                 if !nested {
                     self.declare_var(name);
                 } else if !self.strict
                     && !function.is_async
                     && !function.is_generator
-                    && !blocked.contains(name)
+                    && !blocked.contains(&name)
                 {
                     self.declare_var(name);
                     self.annex.insert(core::ptr::from_ref(&**function) as usize);
@@ -536,7 +596,7 @@ impl Compiler {
     fn declare_var_pattern(&mut self, pattern: &Pattern) {
         match pattern {
             Pattern::Ident(name) => {
-                self.declare_var(name);
+                self.declare_var(*name);
             }
             Pattern::Array(elements) => {
                 for element in elements.iter().flatten() {
@@ -549,7 +609,7 @@ impl Compiler {
                         ObjectPatternProp::Key { value, .. } => self.declare_var_pattern(value),
                         ObjectPatternProp::Rest(name)
                         | ObjectPatternProp::Shorthand { name, .. } => {
-                            self.declare_var(name);
+                            self.declare_var(*name);
                         }
                     }
                 }
@@ -562,7 +622,7 @@ impl Compiler {
     fn declare_pattern_lets(&mut self, pattern: &Pattern) {
         match pattern {
             Pattern::Ident(name) => {
-                self.declare_let(name);
+                self.declare_let(*name);
             }
             Pattern::Array(elements) => {
                 for element in elements.iter().flatten() {
@@ -574,10 +634,10 @@ impl Compiler {
                     match prop {
                         ObjectPatternProp::Key { value, .. } => self.declare_pattern_lets(value),
                         ObjectPatternProp::Rest(name) => {
-                            self.declare_let(name);
+                            self.declare_let(*name);
                         }
                         ObjectPatternProp::Shorthand { name, .. } => {
-                            self.declare_let(name);
+                            self.declare_let(*name);
                         }
                     }
                 }
@@ -588,56 +648,29 @@ impl Compiler {
     }
 
     /// Is `name` a block-scoped binding that may still be in the TDZ?
-    fn is_let_binding(&self, name: &str) -> bool {
-        for scope in self.scopes.iter().rev() {
-            if scope.names.contains_key(name) {
-                return scope.lets.contains(name);
-            }
-        }
-        false
+    fn is_let_binding(&self, name: Name) -> bool {
+        let mut scopes = self.scopes.iter().rev();
+        let found = scopes.find_map(|scope| scope.names.get(name).filter(|v| v.slot.is_some()));
+        found.is_some_and(|v| v.is_let)
     }
 
     /// A scope the VM backs with a new environment (loop iterations).
     fn push_env_block(&mut self) {
         self.scopes.push(Scope {
-            names: BTreeMap::new(),
-            lets: BTreeSet::new(),
-            consts: BTreeSet::new(),
-            is_function: false,
-            is_var: false,
             is_env: true,
-            uses_arguments: false,
-            whole_arguments: false,
-            with: None,
+            ..Scope::default()
         });
     }
 
     fn push_var_block(&mut self) {
         self.scopes.push(Scope {
-            names: BTreeMap::new(),
-            lets: BTreeSet::new(),
-            consts: BTreeSet::new(),
-            is_function: false,
             is_var: true,
-            is_env: false,
-            uses_arguments: false,
-            whole_arguments: false,
-            with: None,
+            ..Scope::default()
         });
     }
 
     fn push_function(&mut self) {
-        self.scopes.push(Scope {
-            names: BTreeMap::new(),
-            lets: BTreeSet::new(),
-            consts: BTreeSet::new(),
-            is_function: true,
-            is_var: true,
-            is_env: false,
-            uses_arguments: false,
-            whole_arguments: false,
-            with: None,
-        });
+        self.scopes.push(Scope::function());
     }
 
     fn pop_scope(&mut self) {
@@ -645,26 +678,23 @@ impl Compiler {
     }
 
     /// Declare `name` in the current block, giving it a new slot.
-    fn declare(&mut self, name: &str) -> u16 {
+    fn declare(&mut self, name: Name) -> u16 {
         let index = self.scopes.len().saturating_sub(1);
         self.declare_in(index, name)
     }
 
-    fn declare_in(&mut self, index: usize, name: &str) -> u16 {
+    fn declare_in(&mut self, index: usize, name: Name) -> u16 {
         // `var` hoisting and the parameter list can name the same variable;
         // it is one slot.
-        if let Some(slot) = self.scopes[index].names.get(name) {
-            return *slot;
-        }
-        let slot = self.slot_count;
-        self.slot_count += 1;
-        self.scopes[index].names.insert(String::from(name), slot);
+        let next = self.slot_count;
+        let slot = *self.scopes[index].variable(name).slot.get_or_insert(next);
+        self.slot_count += u16::from(slot == next);
         slot
     }
 
     /// `var` belongs to the nearest function or body varEnv (or the program),
     /// never to a block such as a `for` head or a nested `{}`.
-    fn declare_var(&mut self, name: &str) -> u16 {
+    fn declare_var(&mut self, name: Name) -> u16 {
         let index = self
             .scopes
             .iter()
@@ -676,18 +706,17 @@ impl Compiler {
     /// A slot the compiler uses to keep a value across evaluation.
     fn temporary(&mut self) -> u16 {
         self.temp_counter += 1;
-        let name = alloc::format!(" $t{}", self.temp_counter);
-        self.declare(&name)
+        self.declare(Name::temporary(u32::from(self.temp_counter)))
     }
 
-    fn resolve(&self, name: &str) -> Resolved {
+    fn resolve(&self, name: Name) -> Resolved {
         let mut hops = 0u16;
         for scope in self.scopes.iter().rev() {
-            if let Some(slot) = scope.names.get(name) {
+            if let Some(slot) = scope.slot(name) {
                 return if hops == 0 {
-                    Resolved::Local(*slot)
+                    Resolved::Local(slot)
                 } else {
-                    Resolved::Outer(hops, *slot)
+                    Resolved::Outer(hops, slot)
                 };
             }
             if scope.is_function || scope.is_env {
@@ -703,7 +732,9 @@ impl Compiler {
             self.chunk.push(Op::ToObject);
         }
         let variable = alloc::format!(" with{}", self.scopes.len());
-        let slot = self.declare(&variable);
+        let variable = self.names.intern(&variable);
+        self.any_with = true;
+        let slot = self.declare(variable);
         self.chunk.push(Op::SetLocal(slot));
         self.chunk.push(Op::Pop);
         if let Some(scope) = self.scopes.last_mut() {
@@ -718,9 +749,11 @@ impl Compiler {
     /// Where a direct `eval` in this function will keep the `var`s it adds.
     fn eval_vars(&mut self) -> Result<(), JsError> {
         let variable = alloc::format!("$iron_vars{}", self.scopes.len());
-        let slot = self.declare(&variable);
+        let variable = self.names.intern(&variable);
+        self.any_with = true;
+        let slot = self.declare(variable);
         self.expression(&Expr::Object(alloc::vec![ObjectProp::KeyValue {
-            key: PropKey::Ident(String::from("__proto__")),
+            key: PropKey::Ident(names::PROTO),
             value: Expr::Null,
         }]))?;
         self.chunk.push(Op::SetLocal(slot));
@@ -736,25 +769,25 @@ impl Compiler {
     }
 
     /// The `with` objects that may have `name`, before its own declaration.
-    fn withs(&self, name: &str) -> Vec<With> {
+    fn withs(&self, name: Name) -> Vec<With> {
         let mut found = Vec::new();
-        if name.starts_with([' ', '@']) {
+        if !self.any_with || self.names.str(name).starts_with([' ', '@']) {
             return found;
         }
-        let hidden = matches!(name, "this" | "new.target");
+        let hidden = matches!(name, names::THIS | names::NEW_TARGET);
         for scope in self.scopes.iter().rev() {
             if let Some(with) = &scope.with
                 && (with.is_eval || !hidden)
-                && !(with.is_eval && self.eval_own.contains(name))
+                && !(with.is_eval && self.eval_own.contains(&name))
                 // Eval's vars never cover a name the function declares.
-                && !(with.vars && (hidden || scope.names.contains_key(name)))
+                && !(with.vars && (hidden || scope.has(name)))
             {
-                found.push(with.clone());
+                found.push(*with);
                 if hidden {
                     break;
                 }
             }
-            if scope.names.contains_key(name) {
+            if scope.has(name) {
                 break;
             }
         }
@@ -765,13 +798,13 @@ impl Compiler {
     /// Both leave one value more or the same on the stack.
     fn through_withs(
         &mut self,
-        name: &str,
+        name: Name,
         mut hit: impl FnMut(&mut Compiler, &With, u32),
         miss: impl FnOnce(&mut Compiler),
     ) {
         let mut ends = Vec::new();
         for with in self.withs(name) {
-            let key = self.chunk.string(name);
+            let key = self.text(name);
             self.chunk.push(Op::Const(key));
             self.load_with(&with);
             self.chunk
@@ -791,7 +824,7 @@ impl Compiler {
 
     /// `delete name`: a binding stays, a property of a `with` object or of the
     /// global one goes if it may.
-    fn delete_name(&mut self, name: &str) {
+    fn delete_name(&mut self, name: Name) {
         self.through_withs(
             name,
             |this, with, key| {
@@ -800,14 +833,12 @@ impl Compiler {
                 this.chunk.push(Op::Delete(false));
             },
             |this| {
-                if this.imports.contains_key(name)
-                    || !matches!(this.resolve(name), Resolved::Global)
-                {
+                if this.imports.contains(name) || !matches!(this.resolve(name), Resolved::Global) {
                     this.chunk.push(Op::False);
                     return;
                 }
-                let global = this.chunk.string("globalThis");
-                let key = this.chunk.string(name);
+                let global = this.text(names::GLOBAL_THIS);
+                let key = this.text(name);
                 this.chunk.push(Op::GetGlobalOrUndefined(global));
                 this.chunk.push(Op::Const(key));
                 this.chunk.push(Op::Delete(false));
@@ -816,8 +847,8 @@ impl Compiler {
     }
 
     fn load_with(&mut self, with: &With) {
-        let resolved = self.resolve(&with.variable);
-        self.load_plain(&resolved, &with.variable);
+        let resolved = self.resolve(with.variable);
+        self.load_plain(&resolved, with.variable);
     }
 
     /// Reads a property of a `with` object; with `method`, over its `this`.
@@ -840,19 +871,19 @@ impl Compiler {
     /// `eval(…)`, whose code sees the names around the call: each one goes with
     /// a pair of functions that read and write it.
     fn direct_eval(&mut self, args: &[Argument]) -> Result<(), JsError> {
-        let mut names: Vec<&str> = Vec::new();
+        let mut seen: Vec<Name> = Vec::new();
         let skipped = self.scopes[0].with.is_none() && !self.eval;
+        let text = |name: Name| self.names.str(name);
         for scope in &self.scopes[usize::from(skipped)..] {
-            for name in scope.names.keys() {
-                if !name.starts_with([' ', '@']) && !names.contains(&name.as_str()) {
-                    names.push(name);
-                }
-            }
+            let mut here: Vec<Name> = scope.declared().map(|(name, _)| name).collect();
+            here.retain(|&name| !text(name).starts_with([' ', '@']) && !seen.contains(&name));
+            here.sort_unstable_by_key(|&name| text(name));
+            seen.extend(here);
         }
-        names.extend(self.imports.keys().map(String::as_str));
+        seen.extend(self.imports.iter().map(|(name, _)| name));
         let mut source = String::from("({'this':[()=>this],");
-        for name in names {
-            match name {
+        for name in seen {
+            match text(name) {
                 "this" | "new.target" => {}
                 name if name.starts_with("$iron_vars") => {}
                 "arguments" => source.push_str("arguments:[()=>arguments],"),
@@ -861,7 +892,7 @@ impl Compiler {
                 )),
             }
         }
-        let new_target = |scope: &Scope| scope.names.contains_key("new.target");
+        let new_target = |scope: &Scope| scope.has(names::NEW_TARGET);
         if self.scopes.iter().any(new_target) {
             source.push_str("'new.target':[()=>new.target],");
         }
@@ -880,7 +911,7 @@ impl Compiler {
             .iter()
             .rev()
             .filter_map(|scope| scope.with.as_ref().filter(|with| with.vars))
-            .map(|with| with.variable.as_str())
+            .map(|with| text(with.variable))
             .collect();
         if !vars.is_empty() {
             let list = vars.join(",");
@@ -891,14 +922,16 @@ impl Compiler {
         }
         // A sloppy eval's `var` may not redeclare a lexical name on its way out.
         for scope in self.scopes.iter().rev() {
-            for (name, slot) in &scope.names {
-                // `lets` forgets a name once it is initialised; its slot is kept.
-                if scope.lets.contains(name)
-                    || scope.consts.contains(name)
-                    || self.let_slots.contains(slot)
-                {
-                    source.push_str(&alloc::format!("'@lex {name}':0,"));
-                }
+            // `is_let` ends once a name is initialised; its slot is kept.
+            let mut lexical: Vec<&str> = (scope.declared())
+                .filter(|&(name, slot)| {
+                    scope.is_let(name) || scope.is_const(name) || self.let_slots.contains(&slot)
+                })
+                .map(|(name, _)| text(name))
+                .collect();
+            lexical.sort_unstable();
+            for name in lexical {
+                source.push_str(&alloc::format!("'@lex {name}':0,"));
             }
             if scope.is_function || scope.is_var {
                 break;
@@ -909,23 +942,24 @@ impl Compiler {
             new_target: true,
             ..Default::default()
         };
-        let table = crate::parser::parse_eval(&source, context, &|_| true)?;
-        let index = self.chunk.string("$iron_eval");
+        let table = crate::parser::parse_eval_with(&source, &mut self.names, context, &|_| true)?;
+        self.names = table.script.names.take();
+        let index = self.text(names::IRON_EVAL);
         self.chunk.push(Op::GetGlobal(index));
         if let Some(Stmt::Expr(table)) = table.body.first() {
             self.expression(table)?;
         }
-        let private_names: Vec<String> = self
+        let mut private_names: Vec<Name> = self
             .scopes
             .iter()
-            .flat_map(|scope| scope.names.keys())
-            .filter(|name| name.starts_with("@@#"))
-            .cloned()
+            .flat_map(|scope| scope.declared().map(|(name, _)| name))
+            .filter(|name| name.is_private())
             .collect();
+        private_names.sort_by_key(|&name| self.names.str(name));
         for name in private_names {
-            let marker = self.chunk.string(&alloc::format!("@private{}", &name[2..]));
+            let marker = self.private_marker(name);
             self.chunk.push(Op::Const(marker));
-            self.push_private_key(&name);
+            self.push_private_key(name);
             self.chunk.push(Op::ObjectSet);
         }
         let count = self.arguments(args)?.unwrap_or(1);
@@ -944,14 +978,17 @@ impl Compiler {
         }
     }
 
-    fn declare_consts(&mut self, statement: &Stmt) {
-        if let Stmt::Var(declaration) = statement
-            && declaration.kind == VarKind::Const
+    fn declare_consts(&mut self, declaration: &VarDecl) {
+        if declaration.kind == VarKind::Const
             && let Some(scope) = self.scopes.last_mut()
         {
-            scope
-                .consts
-                .extend(crate::parser::declared_names(statement));
+            let mut found = Vec::new();
+            for declarator in &declaration.decls {
+                crate::parser::bound(&declarator.pattern, &mut found);
+            }
+            for name in found {
+                scope.variable(name).is_const = true;
+            }
         }
     }
 
@@ -965,16 +1002,18 @@ impl Compiler {
         // Declarations exist before the first statement: `var` initialised,
         // `let`, `const` and `class` in the TDZ.
         for statement in body {
-            self.declare_consts(statement);
+            if let Stmt::Var(declaration) = statement {
+                self.declare_consts(declaration);
+            }
             if let Stmt::Class(class) = statement
-                && let Some(name) = &class.name
+                && let Some(name) = class.name
             {
                 if self.scopes.len() == 1 && !self.eval {
-                    let index = self.chunk.string(name);
+                    let index = self.text(name);
                     self.chunk.push(Op::GlobalTdz(index));
                 } else {
                     if self.scopes.len() == 1 {
-                        self.eval_own.insert(name.clone());
+                        self.eval_own.insert(name);
                     }
                     self.declare_let(name);
                 }
@@ -990,11 +1029,11 @@ impl Compiler {
                             .unwrap_or(0)
                             > 0;
                         if inside_function && let Pattern::Ident(name) = &declarator.pattern {
-                            self.declare_var(name);
+                            self.declare_var(*name);
                         }
                     } else if self.scopes.len() == 1 && !self.eval {
                         if let Pattern::Ident(name) = &declarator.pattern {
-                            let index = self.chunk.string(name);
+                            let index = self.text(*name);
                             self.chunk.push(Op::GlobalTdz(index));
                         }
                     } else {
@@ -1011,7 +1050,7 @@ impl Compiler {
         if self.scopes.last().is_some_and(|scope| !scope.is_function) {
             for statement in body {
                 if let Stmt::Function(function) = statement
-                    && let Some(name) = &function.name
+                    && let Some(name) = function.name
                 {
                     self.declare(name);
                 }
@@ -1028,7 +1067,7 @@ impl Compiler {
                 if self
                     .annex
                     .contains(&(core::ptr::from_ref(&**function) as usize))
-                    && let Some(name) = &function.name
+                    && let Some(name) = function.name
                 {
                     self.copy_to_var(name);
                 }
@@ -1039,7 +1078,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn copy_to_var(&mut self, name: &str) {
+    fn copy_to_var(&mut self, name: Name) {
         let inner = self.resolve(name);
         self.load_plain(&inner, name);
         let function = self
@@ -1049,7 +1088,7 @@ impl Compiler {
             .unwrap_or(0);
         let hidden: Vec<_> = self.scopes[function + 1..]
             .iter_mut()
-            .map(|scope| scope.names.remove_entry(name))
+            .map(|scope| core::mem::take(scope.variable(name)))
             .collect();
         let outer = self.resolve(name);
         // In `eval` code the var is one of the code around, behind its `with`.
@@ -1060,7 +1099,7 @@ impl Compiler {
         }
         self.chunk.push(Op::Pop);
         for (scope, entry) in self.scopes[function + 1..].iter_mut().zip(hidden) {
-            scope.names.extend(entry);
+            *scope.variable(name) = entry;
         }
     }
 
@@ -1104,19 +1143,19 @@ impl Compiler {
             Stmt::Function(function) => {
                 let name = function
                     .name
-                    .clone()
                     .ok_or_else(|| JsError::new("anonymous function declaration", 0, 0))?;
                 self.is_declaration = true;
                 let proto = self.compile_function(function)?;
                 let index = self.chunk.function(proto);
                 self.chunk.push(Op::MakeClosure(index));
-                self.store_binding(&name);
+                self.store_binding(name);
                 self.chunk.push(Op::Pop);
                 Ok(())
             }
             Stmt::Class(class) => {
-                self.expression(&Expr::Class(class.clone()))?;
-                if let Some(name) = &class.name {
+                self.descend()?;
+                self.class(class)?;
+                if let Some(name) = class.name {
                     self.store_binding(name)
                 }
                 self.chunk.push(Op::Pop);
@@ -1279,7 +1318,7 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Break(label) => {
-                let index = self.find_loop(label.as_deref(), false)?;
+                let index = self.find_loop(*label, false)?;
                 let finalizer_depth = self.loops[index].finalizer_depth;
                 let handler_depth = self.loops[index].handler_depth;
                 self.leave(index, finalizer_depth, handler_depth)?;
@@ -1292,7 +1331,7 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Continue(label) => {
-                let index = self.find_loop(label.as_deref(), true)?;
+                let index = self.find_loop(*label, true)?;
                 let finalizer_depth = self.loops[index].finalizer_depth;
                 let handler_depth = self.loops[index].handler_depth;
                 self.leave(index + 1, finalizer_depth, handler_depth)?;
@@ -1323,11 +1362,11 @@ impl Compiler {
                         | Stmt::DoWhile { .. }
                 );
                 if is_loop {
-                    self.pending_label = Some(label.clone());
+                    self.pending_label = Some(*label);
                     return self.statement(body);
                 }
                 self.loops.push(LoopContext {
-                    label: Some(label.clone()),
+                    label: Some(*label),
                     breaks: Vec::new(),
                     continues: Vec::new(),
                     continue_target: None,
@@ -1420,7 +1459,7 @@ impl Compiler {
         };
         self.declare_pattern_lets(pattern);
         if declaration.kind == VarKind::Const {
-            self.declare_consts(&Stmt::Var(declaration.clone()));
+            self.declare_consts(declaration);
         }
         let value = self.temporary();
 
@@ -1540,7 +1579,7 @@ impl Compiler {
         let slots: Vec<u16> = self
             .scopes
             .last()
-            .map(|scope| scope.names.values().copied().collect())
+            .map(|scope| scope.declared().map(|(_, slot)| slot).collect())
             .unwrap_or_default();
         let end = self.slot_count;
         if let Some(spec) = self.chunk.loop_envs.get_mut(spec_index as usize) {
@@ -1575,11 +1614,11 @@ impl Compiler {
         Ok(())
     }
 
-    fn find_loop(&self, label: Option<&str>, is_continue: bool) -> Result<usize, JsError> {
+    fn find_loop(&self, label: Option<Name>, is_continue: bool) -> Result<usize, JsError> {
         for (index, context) in self.loops.iter().enumerate().rev() {
             match label {
                 Some(label) => {
-                    if context.label.as_deref() == Some(label) {
+                    if context.label == Some(label) {
                         if is_continue && !context.is_loop {
                             return Err(JsError::new("`continue` needs a loop label", 0, 0));
                         }
@@ -1607,7 +1646,7 @@ impl Compiler {
 
     /// Store the value on top of the stack into `name`, leaving it there. At
     /// script level the binding is a global, so it outlives the script.
-    fn store_binding(&mut self, name: &str) {
+    fn store_binding(&mut self, name: Name) {
         self.through_withs(name, Compiler::write_with, |this| this.bind(name));
     }
 
@@ -1626,12 +1665,12 @@ impl Compiler {
         });
     }
 
-    fn bind(&mut self, name: &str) {
+    fn bind(&mut self, name: Name) {
         if let Some(resolved) = self.resolve_here(name) {
             self.store_slot(&resolved, name);
             for scope in self.scopes.iter_mut().rev() {
-                if scope.names.contains_key(name) {
-                    scope.lets.remove(name);
+                if scope.has(name) {
+                    scope.variable(name).is_let = false;
                     break;
                 }
             }
@@ -1643,7 +1682,7 @@ impl Compiler {
             .rposition(|scope| scope.is_function)
             .unwrap_or(0);
         if function_scope == 0 {
-            let index = self.chunk.string(name);
+            let index = self.text(name);
             self.chunk.push(Op::DefineGlobal(index));
         } else {
             self.declare_var(name);
@@ -1653,13 +1692,13 @@ impl Compiler {
     }
 
     /// `name`, if the function being compiled declares it.
-    fn resolve_here(&self, name: &str) -> Option<Resolved> {
+    fn resolve_here(&self, name: Name) -> Option<Resolved> {
         let mut hops = 0;
         for scope in self.scopes.iter().rev() {
-            if let Some(slot) = scope.names.get(name) {
+            if let Some(slot) = scope.slot(name) {
                 return Some(match hops {
-                    0 => Resolved::Local(*slot),
-                    _ => Resolved::Outer(hops, *slot),
+                    0 => Resolved::Local(slot),
+                    _ => Resolved::Outer(hops, slot),
                 });
             }
             if scope.is_function {
@@ -1671,9 +1710,12 @@ impl Compiler {
     }
 
     /// An expression whose value, when it is a nameless function, takes `name`.
-    fn named(&mut self, value: &Expr, name: &str) -> Result<(), JsError> {
-        let name = if name == "*default*" { "default" } else { name };
-        self.pending_name = nameless(value).then(|| String::from(name));
+    fn named(&mut self, value: &Expr, name: Name) -> Result<(), JsError> {
+        let name = match name {
+            names::STAR_DEFAULT => names::DEFAULT,
+            name => name,
+        };
+        self.pending_name = nameless(value).then_some(name);
         self.expression(value)
     }
 
@@ -1687,14 +1729,14 @@ impl Compiler {
             match &declarator.pattern {
                 Pattern::Ident(name) => {
                     match &declarator.init {
-                        Some(init) => self.named(init, name)?,
+                        Some(init) => self.named(init, *name)?,
                         // `var x;` exists since the start and keeps its value.
                         None if declaration.kind == VarKind::Var => continue,
                         None => {
                             self.chunk.push(Op::Undefined);
                         }
                     }
-                    self.store_binding(name);
+                    self.store_binding(*name);
                     self.chunk.push(Op::Pop);
                 }
                 pattern => {
@@ -1810,7 +1852,8 @@ impl Compiler {
     fn hold(&mut self, expr: &Expr) -> Result<Expr, JsError> {
         self.expression(expr)?;
         let name = alloc::format!("@@ref{}", self.chunk.len());
-        let slot = self.declare(&name);
+        let name = self.names.intern(&name);
+        let slot = self.declare(name);
         self.chunk.push(Op::SetLocal(slot));
         self.chunk.push(Op::Pop);
         Ok(Expr::Ident(name))
@@ -1820,7 +1863,7 @@ impl Compiler {
         match pattern {
             Pattern::Ident(name) => {
                 self.chunk.push(Op::GetLocal(source));
-                self.store_binding(name);
+                self.store_binding(*name);
                 self.chunk.push(Op::Pop);
             }
             Pattern::Default { target, value } => {
@@ -1832,7 +1875,7 @@ impl Compiler {
                 let skip = self.chunk.emit_jump(Op::JumpIfFalse(0));
                 self.chunk.push(Op::Pop);
                 match &**target {
-                    Pattern::Ident(name) => self.named(value, name)?,
+                    Pattern::Ident(name) => self.named(value, *name)?,
                     _ => self.expression(value)?,
                 }
                 self.chunk.push(Op::SetLocal(use_default));
@@ -1868,7 +1911,7 @@ impl Compiler {
             Pattern::Object(props) => {
                 // `{} = null` reads nothing but still throws.
                 if matches!(props.first(), None | Some(ObjectPatternProp::Rest(_))) {
-                    let key = self.chunk.string("");
+                    let key = self.text(names::EMPTY);
                     for op in [Op::GetLocal(source), Op::Const(key), Op::GetProp, Op::Pop] {
                         self.chunk.push(op);
                     }
@@ -1887,7 +1930,7 @@ impl Compiler {
                         ObjectPatternProp::Shorthand { name, default } => {
                             let slot = self.temporary();
                             self.chunk.push(Op::GetLocal(source));
-                            let key = self.chunk.string(name);
+                            let key = self.text(*name);
                             self.chunk.push(Op::Const(key));
                             self.chunk.push(Op::GetProp);
                             self.chunk.push(Op::SetLocal(slot));
@@ -1895,12 +1938,12 @@ impl Compiler {
                             match default {
                                 Some(default) => {
                                     let pattern = Pattern::Default {
-                                        target: Box::new(Pattern::Ident(name.clone())),
+                                        target: Box::new(Pattern::Ident(*name)),
                                         value: default.clone(),
                                     };
                                     self.destructure(&pattern, slot)?;
                                 }
-                                None => self.destructure(&Pattern::Ident(name.clone()), slot)?,
+                                None => self.destructure(&Pattern::Ident(*name), slot)?,
                             }
                         }
                         ObjectPatternProp::Rest(name) => {
@@ -1916,7 +1959,7 @@ impl Compiler {
                                     }
                                     ObjectPatternProp::Shorthand { name, .. } => {
                                         self.chunk.push(Op::Dup);
-                                        let key = self.chunk.string(name);
+                                        let key = self.text(*name);
                                         self.chunk.push(Op::Const(key));
                                     }
                                     ObjectPatternProp::Rest(_) => continue,
@@ -1924,7 +1967,7 @@ impl Compiler {
                                 self.chunk.push(Op::Delete(false));
                                 self.chunk.push(Op::Pop);
                             }
-                            self.store_binding(name);
+                            self.store_binding(*name);
                             self.chunk.push(Op::Pop);
                         }
                     }
@@ -1984,7 +2027,7 @@ impl Compiler {
                     }
                     self.destructure(&declarator.pattern, value)?;
                     if declaration.kind == VarKind::Const {
-                        self.declare_consts(&Stmt::Var(declaration.clone()));
+                        self.declare_consts(declaration);
                     }
                 }
             }
@@ -2008,9 +2051,9 @@ impl Compiler {
     fn assign_expression(&mut self, target: &Expr, source: u16) -> Result<(), JsError> {
         match target {
             Expr::Ident(name) => {
-                let resolved = self.resolve(name);
+                let resolved = self.resolve(*name);
                 self.chunk.push(Op::GetLocal(source));
-                self.store_resolved(&resolved, name);
+                self.store_resolved(&resolved, *name);
                 self.chunk.push(Op::Pop);
                 Ok(())
             }
@@ -2062,7 +2105,7 @@ impl Compiler {
             Expr::Object(props) => {
                 // `({} = null)` reads nothing but still throws.
                 if matches!(props.first(), None | Some(ObjectProp::Spread(_))) {
-                    let key = self.chunk.string("");
+                    let key = self.text(names::EMPTY);
                     for op in [Op::GetLocal(source), Op::Const(key), Op::GetProp, Op::Pop] {
                         self.chunk.push(op);
                     }
@@ -2077,14 +2120,14 @@ impl Compiler {
                             self.reference_first(value)?
                         }
                         ObjectProp::CoverInit { name, value } => {
-                            let key = self.chunk.string(name);
+                            let key = self.text(*name);
                             self.chunk.push(Op::Const(key));
                             self.reference_first(value)?
                         }
                         ObjectProp::Shorthand(name) => {
-                            let key = self.chunk.string(name);
+                            let key = self.text(*name);
                             self.chunk.push(Op::Const(key));
-                            Expr::Ident(name.clone())
+                            Expr::Ident(*name)
                         }
                         ObjectProp::Spread(target) => {
                             // A copy of the source without the keys before.
@@ -2097,7 +2140,7 @@ impl Compiler {
                                     ObjectProp::KeyValue { key, .. } => self.push_prop_key(key)?,
                                     ObjectProp::Shorthand(name)
                                     | ObjectProp::CoverInit { name, .. } => {
-                                        let key = self.chunk.string(name);
+                                        let key = self.text(*name);
                                         self.chunk.push(Op::Const(key));
                                     }
                                     _ => {
@@ -2134,7 +2177,7 @@ impl Compiler {
                 let skip = self.chunk.emit_jump(Op::JumpIfFalse(0));
                 self.chunk.push(Op::Pop);
                 match &**target {
-                    Expr::Ident(name) => self.named(value, name)?,
+                    Expr::Ident(name) => self.named(value, *name)?,
                     _ => self.expression(value)?,
                 }
                 self.chunk.push(Op::SetLocal(chosen));
@@ -2211,20 +2254,13 @@ impl Compiler {
             // The scopes stay, empty: their environments are still active.
             let hidden: Vec<_> = self.scopes[finalizer.scopes..]
                 .iter_mut()
-                .map(|scope| {
-                    (
-                        core::mem::take(&mut scope.names),
-                        core::mem::take(&mut scope.lets),
-                        core::mem::take(&mut scope.consts),
-                        scope.with.take(),
-                    )
-                })
+                .map(|scope| (core::mem::take(&mut scope.names), scope.with.take()))
                 .collect();
             self.push_block();
             self.statements(&finalizer.body)?;
             self.pop_scope();
             for (scope, names) in self.scopes[finalizer.scopes..].iter_mut().zip(hidden) {
-                (scope.names, scope.lets, scope.consts, scope.with) = names;
+                (scope.names, scope.with) = names;
             }
         }
         self.close_iterators(loops);
@@ -2266,7 +2302,7 @@ impl Compiler {
                         // A plain catch parameter is not lexical to a sloppy `eval`.
                         match pattern {
                             Pattern::Ident(name) => {
-                                self.declare(name);
+                                self.declare(*name);
                             }
                             _ => self.declare_pattern_lets(pattern),
                         }
@@ -2325,7 +2361,7 @@ impl Compiler {
                     // A plain catch parameter is not lexical to a sloppy `eval`.
                     match pattern {
                         Pattern::Ident(name) => {
-                            self.declare(name);
+                            self.declare(*name);
                         }
                         _ => self.declare_pattern_lets(pattern),
                     }
@@ -2572,6 +2608,8 @@ impl Compiler {
     fn expression(&mut self, expr: &Expr) -> Result<(), JsError> {
         self.descend()?;
         match expr {
+            // Only in what is read again before it is compiled.
+            Expr::Skimmed(_) => return Err(JsError::new("a function without its code", 0, 0)),
             Expr::BigInt(value) => {
                 let index = self.chunk.big_int(value.clone());
                 self.chunk.push(Op::Const(index));
@@ -2581,7 +2619,7 @@ impl Compiler {
                 self.chunk.push(Op::Const(index));
             }
             Expr::Str(value) => {
-                let index = self.chunk.string(value);
+                let index = self.text(*value);
                 self.chunk.push(Op::Const(index));
             }
             Expr::Bool(true) => {
@@ -2594,31 +2632,31 @@ impl Compiler {
                 self.chunk.push(Op::Null);
             }
             Expr::Ident(name) => {
-                if name == "arguments"
+                let name = *name;
+                if name == names::ARGUMENTS
                     && let Some(scope) = self
                         .scopes
                         .iter_mut()
                         .rev()
-                        .find(|scope| scope.names.contains_key("arguments"))
+                        .find(|scope| scope.has(names::ARGUMENTS))
                 {
                     scope.uses_arguments = true;
                     scope.whole_arguments = true;
                 }
-                if name == "undefined" {
+                if name == names::UNDEFINED {
                     self.chunk.push(Op::Undefined);
                 } else {
                     let resolved = self.resolve(name);
-                    match self.imports.get(name) {
+                    match self.imports.get(name).copied() {
                         Some((index, export)) if matches!(resolved, Resolved::Global) => {
-                            let value = match export.as_deref() {
-                                None => crate::parser::whole(*index),
-                                Some(crate::parser::DEFER_NS) => {
-                                    crate::parser::deferred_whole(*index)
+                            let value = match export {
+                                None => crate::parser::whole(index),
+                                Some(names::DEFER_NAMESPACE) => {
+                                    crate::parser::deferred_whole(index, &mut self.names)
                                 }
-                                Some(export) => crate::parser::property(
-                                    crate::parser::namespace(*index),
-                                    export,
-                                ),
+                                Some(export) => {
+                                    crate::parser::property(crate::parser::namespace(index), export)
+                                }
                             };
                             self.expression(&value)?;
                         }
@@ -2627,15 +2665,15 @@ impl Compiler {
                 }
             }
             Expr::This => {
-                let resolved = self.resolve("this");
-                self.load_resolved(&resolved, "this");
+                let resolved = self.resolve(names::THIS);
+                self.load_resolved(&resolved, names::THIS);
             }
             // `super.x` reads the parent with the current `this`; `member_ops`
             // chooses the instructions.
             Expr::Super => self.expression(&Expr::This)?,
             Expr::NewTarget => {
-                let resolved = self.resolve("new.target");
-                self.load_resolved(&resolved, "new.target");
+                let resolved = self.resolve(names::NEW_TARGET);
+                self.load_resolved(&resolved, names::NEW_TARGET);
             }
             Expr::Chain(inner) => {
                 self.chains.push([Vec::new(), Vec::new()]);
@@ -2656,12 +2694,10 @@ impl Compiler {
                 self.chunk.patch_jump(end);
             }
             Expr::Regex { pattern, flags } => {
-                let pattern = pattern.clone();
-                let flags = flags.clone();
-                let pattern_index = self.chunk.string(&pattern);
-                self.chunk.push(Op::Const(pattern_index));
-                let flags_index = self.chunk.string(&flags);
-                self.chunk.push(Op::Const(flags_index));
+                for text in [pattern, flags] {
+                    let index = self.text(*text);
+                    self.chunk.push(Op::Const(index));
+                }
                 self.chunk.push(Op::MakeRegExp);
             }
             Expr::Array(elements) => {
@@ -2689,10 +2725,10 @@ impl Compiler {
                     match prop {
                         ObjectProp::KeyValue { key, value } => {
                             let name = match key {
-                                PropKey::Ident(name) | PropKey::Str(name) => Some(name),
+                                PropKey::Ident(name) | PropKey::Str(name) => Some(*name),
                                 _ => None,
                             };
-                            if name.is_some_and(|name| name == "__proto__") {
+                            if name == Some(names::PROTO) {
                                 if seen_proto {
                                     return Err(JsError::new(
                                         "duplicate __proto__ property in object literal",
@@ -2721,9 +2757,9 @@ impl Compiler {
                             return Err(JsError::new("unexpected `=` in object literal", 0, 0));
                         }
                         ObjectProp::Shorthand(name) => {
-                            let index = self.chunk.string(name);
+                            let index = self.text(*name);
                             self.chunk.push(Op::Const(index));
-                            self.expression(&Expr::Ident(name.clone()))?;
+                            self.expression(&Expr::Ident(*name))?;
                             self.chunk.push(Op::ObjectSet);
                         }
                         ObjectProp::Method {
@@ -2766,7 +2802,7 @@ impl Compiler {
                         arg: inner.clone(),
                     })))?;
                 }
-                Expr::Ident(name) => self.delete_name(name),
+                Expr::Ident(name) => self.delete_name(*name),
                 other => {
                     self.expression(other)?;
                     self.chunk.push(Op::Pop);
@@ -2777,16 +2813,16 @@ impl Compiler {
                 op: UnaryOp::Typeof,
                 arg,
             } if matches!(&**arg, Expr::Ident(name)
-                if name != "undefined"
-                    && !self.imports.contains_key(name)
-                    && matches!(self.resolve(name), Resolved::Global)) =>
+                if *name != names::UNDEFINED
+                    && !self.imports.contains(*name)
+                    && matches!(self.resolve(*name), Resolved::Global)) =>
             {
-                if let Expr::Ident(name) = &**arg {
+                if let Expr::Ident(name) = **arg {
                     self.through_withs(
                         name,
                         |this, with, key| this.read_with(with, key, false),
                         |this| {
-                            let index = this.chunk.string(name);
+                            let index = this.text(name);
                             this.chunk.push(Op::GetGlobalOrUndefined(index));
                         },
                     );
@@ -2813,8 +2849,8 @@ impl Compiler {
                     first = left;
                 }
                 if spine.last().is_some_and(|(op, _)| *op == BinaryOp::In)
-                    && let Expr::Str(name) = first
-                    && name.starts_with("@@#")
+                    && let Expr::Str(name) = *first
+                    && name.is_private()
                 {
                     self.push_private_key(name);
                 } else {
@@ -2827,11 +2863,11 @@ impl Compiler {
             Expr::Assign { op, target, value } => self.assignment(*op, target, value)?,
             Expr::Conditional { .. } => self.conditional_chain(expr)?,
             Expr::Call { callee, args, .. }
-                if matches!(&**callee, Expr::Ident(name) if name == "eval")
+                if matches!(**callee, Expr::Ident(names::EVAL))
                     && (self.scopes.len() > 1 || self.scopes[0].with.is_some() || self.eval)
                     && !args.is_empty()
                     && !args.iter().any(|arg| matches!(arg, Argument::Spread(_)))
-                    && matches!(self.resolve("eval"), Resolved::Global) =>
+                    && matches!(self.resolve(names::EVAL), Resolved::Global) =>
             {
                 self.direct_eval(args)?;
             }
@@ -2854,7 +2890,7 @@ impl Compiler {
                 optional,
             } => {
                 let listed = match property {
-                    MemberProperty::Named(name) => name == "length",
+                    MemberProperty::Named(name) => *name == names::LENGTH,
                     MemberProperty::Computed(key) => !matches!(**key, Expr::Str(_)),
                 };
                 if listed && self.list_arguments(object) {
@@ -2889,7 +2925,7 @@ impl Compiler {
                 for list in [&template.quasis, &template.raws] {
                     self.chunk.push(Op::NewArray);
                     for text in list {
-                        let index = self.chunk.string(text);
+                        let index = self.text(*text);
                         self.chunk.push(Op::Const(index));
                         self.chunk.push(Op::ArrayPush);
                     }
@@ -2939,7 +2975,7 @@ impl Compiler {
 
     /// `yield*` in an async generator: the machine drives the other iterator.
     fn yield_star_async(&mut self, inner: &Expr) -> Result<(), JsError> {
-        let open = self.chunk.string("$iron_async_delegate");
+        let open = self.text(names::ASYNC_DELEGATE);
         self.chunk.push(Op::GetGlobal(open));
         self.expression(inner)?;
         self.chunk.push(Op::Call(1));
@@ -2947,32 +2983,39 @@ impl Compiler {
         Ok(())
     }
 
+    /// Where a direct `eval` finds the private name `name` of the code around.
+    fn private_marker(&mut self, name: Name) -> u32 {
+        let marker = alloc::format!("@private{}", &self.names.str(name)[2..]);
+        let marker = self.names.intern(&marker);
+        self.text(marker)
+    }
+
     /// The constant of a key written out, which `SetField` takes.
-    fn push_private_key(&mut self, name: &str) {
+    fn push_private_key(&mut self, name: Name) {
         let resolved = self.resolve(name);
         if !matches!(resolved, Resolved::Global) {
             self.load_plain(&resolved, name);
             return;
         }
         if self.eval
-            && let Some(with) = self.scopes.first().and_then(|s| s.with.clone())
+            && let Some(with) = self.scopes.first().and_then(|s| s.with)
         {
             self.load_with(&with);
-            let marker = self.chunk.string(&alloc::format!("@private{}", &name[2..]));
+            let marker = self.private_marker(name);
             self.chunk.push(Op::Const(marker));
             self.chunk.push(Op::GetProp);
             return;
         }
-        let index = self.chunk.string(name);
+        let index = self.text(name);
         self.chunk.push(Op::Const(index));
     }
 
     fn field_name(&mut self, object: &Expr, property: &MemberProperty) -> Option<u32> {
         match property {
             MemberProperty::Named(name)
-                if !name.starts_with("@@#") && member_ops(object, self.strict).1.is_none() =>
+                if !name.is_private() && member_ops(object, self.strict).1.is_none() =>
             {
-                Some(self.chunk.string(name))
+                Some(self.text(*name))
             }
             _ => None,
         }
@@ -2981,19 +3024,19 @@ impl Compiler {
     fn push_key(&mut self, property: &MemberProperty) -> Result<(), JsError> {
         match property {
             MemberProperty::Named(name) => {
-                if name.starts_with("@@#") {
-                    self.push_private_key(name);
+                if name.is_private() {
+                    self.push_private_key(*name);
                 } else {
-                    let index = self.chunk.string(name);
+                    let index = self.text(*name);
                     self.chunk.push(Op::Const(index));
                 }
             }
             MemberProperty::Computed(expr) => match &**expr {
                 Expr::Str(name)
-                    if name.starts_with("@@#")
-                        && (!matches!(self.resolve(name), Resolved::Global) || self.eval) =>
+                    if name.is_private()
+                        && (!matches!(self.resolve(*name), Resolved::Global) || self.eval) =>
                 {
-                    self.push_private_key(name);
+                    self.push_private_key(*name);
                 }
                 _ => self.expression(expr)?,
             },
@@ -3004,10 +3047,10 @@ impl Compiler {
     fn push_prop_key(&mut self, key: &PropKey) -> Result<(), JsError> {
         match key {
             PropKey::Ident(name) | PropKey::Str(name) => {
-                if name.starts_with("@@#") {
-                    self.push_private_key(name);
+                if name.is_private() {
+                    self.push_private_key(*name);
                 } else {
-                    let index = self.chunk.string(name);
+                    let index = self.text(*name);
                     self.chunk.push(Op::Const(index));
                 }
             }
@@ -3024,14 +3067,14 @@ impl Compiler {
     }
 
     fn template(&mut self, template: &TemplateLiteral) -> Result<(), JsError> {
-        let first = self.chunk.string(&template.quasis[0]);
+        let first = self.text(template.quasis[0]);
         self.chunk.push(Op::Const(first));
         for (index, expression) in template.expressions.iter().enumerate() {
             self.expression(expression)?;
             self.chunk.push(Op::ToText);
             self.chunk.push(Op::Add);
             if let Some(quasi) = template.quasis.get(index + 1) {
-                let constant = self.chunk.string(quasi);
+                let constant = self.text(*quasi);
                 self.chunk.push(Op::Const(constant));
                 self.chunk.push(Op::Add);
             }
@@ -3045,7 +3088,7 @@ impl Compiler {
             // The default constructor hands its rest array straight up, so a
             // patched array iterator is not run. No source can name `@@args`.
             match args {
-                [Argument::Spread(all @ Expr::Ident(name))] if name == "@@args" => {
+                [Argument::Spread(all @ Expr::Ident(name))] if *name == names::ARGS => {
                     self.expression(all)?;
                 }
                 _ => self.argument_list(args)?,
@@ -3077,7 +3120,7 @@ impl Compiler {
             optional,
         } = callee
         else {
-            if let Expr::Ident(name) = callee
+            if let Expr::Ident(name) = *callee
                 && !self.withs(name).is_empty()
             {
                 let resolved = self.resolve(name);
@@ -3119,22 +3162,19 @@ impl Compiler {
     /// Pushes the `arguments` of this function, if `object` is them, for a use
     /// that a plain list serves as well.
     fn list_arguments(&mut self, object: &Expr) -> bool {
-        const NAME: &str = "arguments";
-        if !matches!(object, Expr::Ident(name) if name == NAME)
-            || self.eval
-            || !self.withs(NAME).is_empty()
-        {
+        const NAME: Name = names::ARGUMENTS;
+        if !matches!(object, Expr::Ident(NAME)) || self.eval || !self.withs(NAME).is_empty() {
             return false;
         }
         let mut scopes = self.scopes.iter_mut().rev();
-        let Some(scope) = scopes.find(|scope| scope.names.contains_key(NAME)) else {
+        let Some(scope) = scopes.find(|scope| scope.has(NAME)) else {
             return false;
         };
         // Not a parameter or a variable of that name.
         if !scope.is_function
-            || scope.names.get(NAME) != Some(&1)
-            || scope.names.get("this") != Some(&0)
-            || scope.lets.contains(NAME)
+            || scope.slot(NAME) != Some(1)
+            || scope.slot(names::THIS) != Some(0)
+            || scope.is_let(NAME)
         {
             return false;
         }
@@ -3163,9 +3203,9 @@ impl Compiler {
         else {
             return false;
         };
-        let first = match name.as_str() {
-            "apply" if at == 1 && args.len() == 2 => false,
-            "call" if at == 0 => true,
+        let first = match *name {
+            names::APPLY if at == 1 && args.len() == 2 => false,
+            names::CALL if at == 0 => true,
             _ => return false,
         };
         if matches!(**object, Expr::Super) {
@@ -3245,17 +3285,23 @@ impl Compiler {
         self.push_prop_key(key)?;
         if let PropKey::Ident(name) | PropKey::Str(name) = key {
             // A private method is called `#name`, without the key's prefix.
-            let name = match name.strip_prefix("@@") {
+            let text = self.names.str(*name);
+            let text = match text.strip_prefix("@@") {
                 // Without what tells a shadowed name from the outer one.
                 Some(private) if private.starts_with('#') => {
                     &private[..private[1..].find('#').map_or(private.len(), |i| i + 1)]
                 }
-                _ => name.as_str(),
+                _ => text,
             };
-            self.pending_name = Some(match kind {
-                MethodKind::Get => alloc::format!("get {name}"),
-                MethodKind::Set => alloc::format!("set {name}"),
-                _ => String::from(name),
+            let named = match kind {
+                MethodKind::Get => alloc::format!("get {text}"),
+                MethodKind::Set => alloc::format!("set {text}"),
+                _ if name.is_private() => String::from(text),
+                _ => String::new(),
+            };
+            self.pending_name = Some(match named.is_empty() {
+                true => *name,
+                false => self.names.intern(&named),
             });
         }
         self.closure(function)?;
@@ -3285,7 +3331,7 @@ impl Compiler {
 
     /// Push a class.
     fn class(&mut self, class: &Class) -> Result<(), JsError> {
-        let name = self.pending_name.take().or_else(|| class.name.clone());
+        let name = self.pending_name.take().or(class.name);
         let outer_strict = core::mem::replace(&mut self.strict, true);
         let function = |params, body| Function {
             span: 0..0,
@@ -3299,20 +3345,28 @@ impl Compiler {
         };
         // A computed field name is evaluated once, with the class, and kept
         // in a local that the initialiser reads.
-        let mut members = class.members.clone();
-        let mut keys = Vec::new();
-        for (index, member) in members.iter_mut().enumerate() {
-            if let (MethodKind::Field | MethodKind::Static, PropKey::Computed(_)) =
-                (member.kind, &member.key)
-                && let FunctionBody::Block(body) = &mut member.function.body
+        let members = &class.members;
+        let mut keys: Vec<(usize, Name, Box<Function>)> = Vec::new();
+        for (index, member) in members.iter().enumerate() {
+            if !matches!(member.kind, MethodKind::Field | MethodKind::Static)
+                || !matches!(member.key, PropKey::Computed(_))
+            {
+                continue;
+            }
+            let mut function = member.function.clone();
+            if let FunctionBody::Block(body) = &mut function.body
                 && let Some(Stmt::Expr(Expr::Assign { target, .. })) = body.first_mut()
                 && let Expr::Member { property, .. } = &mut **target
             {
-                let name = alloc::format!("@@key{index}");
-                *property = MemberProperty::Computed(Box::new(Expr::Ident(name.clone())));
-                keys.push((index, name));
+                let name = self.names.intern(&alloc::format!("@@key{index}"));
+                *property = MemberProperty::Computed(Box::new(Expr::Ident(name)));
+                keys.push((index, name, function));
             }
         }
+        let function_of = |index: usize| {
+            let replaced = keys.iter().find(|key| key.0 == index);
+            replaced.map_or(&members[index].function, |key| &key.2)
+        };
         // Private methods and accessors are each object's own, given to it
         // where its fields are.
         let private_methods = members.iter().any(|member| {
@@ -3321,27 +3375,28 @@ impl Compiler {
                     member.kind,
                     MethodKind::Method | MethodKind::Get | MethodKind::Set
                 )
-                && matches!(&member.key, PropKey::Ident(n) | PropKey::Str(n) if n.starts_with("@@#"))
+                && matches!(&member.key, PropKey::Ident(n) | PropKey::Str(n) if n.is_private())
         });
         let mut fields: Vec<Stmt> = members
             .iter()
-            .filter(|member| member.kind == MethodKind::Field)
-            .filter_map(|member| match &member.function.body {
+            .enumerate()
+            .filter(|(_, member)| member.kind == MethodKind::Field)
+            .filter_map(|(index, _)| match &function_of(index).body {
                 FunctionBody::Block(body) => body.first().cloned(),
                 FunctionBody::Expr(_) => None,
             })
             .collect();
         if private_methods && fields.is_empty() {
-            fields.push(Stmt::Expr(Expr::Ident("undefined".into())));
+            fields.push(Stmt::Expr(Expr::Ident(names::UNDEFINED)));
         }
         let is_derived = class.super_class.is_some();
         let default = if is_derived {
             // Without a constructor, the arguments go up.
             function(
-                alloc::vec![Pattern::Rest(Box::new(Pattern::Ident("@@args".into())))],
+                alloc::vec![Pattern::Rest(Box::new(Pattern::Ident(names::ARGS)))],
                 alloc::vec![Stmt::Expr(Expr::Call {
                     callee: Box::new(Expr::Super),
-                    args: alloc::vec![Argument::Spread(Expr::Ident("@@args".into()))],
+                    args: alloc::vec![Argument::Spread(Expr::Ident(names::ARGS))],
                     optional: false,
                 })],
             )
@@ -3356,17 +3411,17 @@ impl Compiler {
 
         // The class's own name, for its members.
         self.push_block();
-        let own_slot = class.name.as_ref().map(|name| self.declare(name));
+        let own_slot = class.name.map(|name| self.declare(name));
 
         // Each class evaluation creates fresh private keys/brands for its members.
         let mut private_seen = BTreeSet::new();
         for member in &class.members {
             if let PropKey::Ident(name) | PropKey::Str(name) = &member.key
-                && name.starts_with("@@#")
-                && private_seen.insert(name.clone())
+                && name.is_private()
+                && private_seen.insert(*name)
             {
-                let slot = self.declare(name);
-                let index = self.chunk.string(name);
+                let slot = self.declare(*name);
+                let index = self.text(*name);
                 self.chunk.push(Op::NewPrivate(index));
                 self.chunk.push(Op::SetLocal(slot));
                 self.chunk.push(Op::Pop);
@@ -3397,14 +3452,14 @@ impl Compiler {
             self.chunk.push(Op::SetLocal(slot));
         }
 
-        let prototype = self.chunk.string("prototype");
+        let prototype = self.text(names::PROTOTYPE);
         for (index, member) in members.iter().enumerate() {
-            if let Some((_, name)) = keys.iter().find(|(at, _)| *at == index)
+            if let Some((_, name, _)) = keys.iter().find(|key| key.0 == index)
                 && let PropKey::Computed(expr) = &member.key
             {
                 self.expression(expr)?;
                 self.chunk.push(Op::ToKey);
-                let slot = self.declare(name);
+                let slot = self.declare(*name);
                 self.chunk.push(Op::SetLocal(slot));
                 self.chunk.push(Op::Pop);
             }
@@ -3432,24 +3487,24 @@ impl Compiler {
             self.next_field = true;
             self.method(
                 MethodKind::Method,
-                &PropKey::Ident("$fields".into()),
+                &PropKey::Ident(names::FIELDS),
                 &function(Vec::new(), fields),
                 false,
             )?;
             self.chunk.push(Op::Pop);
         }
         // Static fields and blocks run last, with the class as `this`.
-        for member in &members {
+        for (index, member) in members.iter().enumerate() {
             if member.kind == MethodKind::Static {
                 self.method(
                     MethodKind::Method,
-                    &PropKey::Ident("$static".into()),
-                    &member.function,
+                    &PropKey::Ident(names::STATIC_BLOCK),
+                    function_of(index),
                     false,
                 )?;
                 self.chunk.push(Op::Dup);
                 self.chunk.push(Op::Dup);
-                let key = self.chunk.string("$static");
+                let key = self.text(names::STATIC_BLOCK);
                 self.chunk.push(Op::Const(key));
                 self.chunk.push(Op::GetProp);
                 self.chunk.push(Op::CallMethod(0));
@@ -3476,7 +3531,7 @@ impl Compiler {
             UpdateOp::Inc => Op::Inc,
             UpdateOp::Dec => Op::Dec,
         };
-        if let Expr::Ident(name) = arg {
+        if let Expr::Ident(name) = *arg {
             let resolved = self.resolve(name);
             if !self.withs(name).is_empty() {
                 let old_slot = self.temporary();
@@ -3580,7 +3635,7 @@ impl Compiler {
         Ok(())
     }
 
-    fn load_resolved(&mut self, resolved: &Resolved, name: &str) {
+    fn load_resolved(&mut self, resolved: &Resolved, name: Name) {
         self.through_withs(
             name,
             |this, with, key| this.read_with(with, key, false),
@@ -3588,7 +3643,7 @@ impl Compiler {
         );
     }
 
-    fn load_plain(&mut self, resolved: &Resolved, name: &str) {
+    fn load_plain(&mut self, resolved: &Resolved, name: Name) {
         match resolved {
             Resolved::Local(slot) => {
                 self.chunk.push(Op::GetLocal(*slot));
@@ -3597,41 +3652,41 @@ impl Compiler {
                 self.chunk.push(Op::GetOuter(*hops, *slot));
             }
             Resolved::Global => {
-                let index = self.chunk.string(name);
+                let index = self.text(name);
                 self.chunk.push(Op::GetGlobal(index));
             }
         }
         // Reading an uninitialised `let` is a `ReferenceError`, not
         // `undefined`.
         if self.is_let_binding(name) {
-            let index = self.chunk.string(name);
+            let index = self.text(name);
             self.chunk.push(Op::TdzCheck(index));
         }
     }
 
     /// Assigns to a variable, unless it is constant.
     // shortcut: a script's constants are only known to that script.
-    fn store_resolved(&mut self, resolved: &Resolved, name: &str) {
+    fn store_resolved(&mut self, resolved: &Resolved, name: Name) {
         self.through_withs(name, Compiler::write_with, |this| {
             this.store_plain(resolved, name);
         });
     }
 
-    fn store_plain(&mut self, resolved: &Resolved, name: &str) {
+    fn store_plain(&mut self, resolved: &Resolved, name: Name) {
         let owner = self
             .scopes
             .iter()
-            .rfind(|scope| scope.names.contains_key(name))
+            .rfind(|scope| scope.has(name))
             .or(self.scopes.first());
-        let imported = matches!(resolved, Resolved::Global) && self.imports.contains_key(name);
-        if imported || owner.is_some_and(|scope| scope.consts.contains(name)) {
+        let imported = matches!(resolved, Resolved::Global) && self.imports.contains(name);
+        if imported || owner.is_some_and(|scope| scope.is_const(name)) {
             self.chunk.push(Op::ConstAssign);
         } else {
             self.store_slot(resolved, name);
         }
     }
 
-    fn store_slot(&mut self, resolved: &Resolved, name: &str) {
+    fn store_slot(&mut self, resolved: &Resolved, name: Name) {
         match resolved {
             Resolved::Local(slot) => {
                 self.chunk.push(Op::SetLocal(*slot));
@@ -3640,7 +3695,7 @@ impl Compiler {
                 self.chunk.push(Op::SetOuter(*hops, *slot));
             }
             Resolved::Global => {
-                let index = self.chunk.string(name);
+                let index = self.text(name);
                 self.chunk.push(if self.strict {
                     Op::SetGlobalStrict(index)
                 } else {
@@ -3654,14 +3709,14 @@ impl Compiler {
         if op == AssignOp::Assign {
             match target {
                 Expr::Ident(name) => {
-                    let resolved = self.resolve(name);
-                    let withs = self.withs(name);
+                    let resolved = self.resolve(*name);
+                    let withs = self.withs(*name);
                     if !withs.is_empty() && withs.iter().any(|w| !w.is_eval) {
                         // Resolve target `with` object once (O(n) linear: RHS compiled once!).
                         let target_slot = self.temporary();
                         let eval_slot = self.temporary();
                         self.through_withs(
-                            name,
+                            *name,
                             |this, with, _| {
                                 this.load_with(with);
                                 this.chunk.push(Op::SetLocal(target_slot));
@@ -3678,14 +3733,14 @@ impl Compiler {
                             },
                         );
                         let val_slot = self.temporary();
-                        self.named(value, name)?;
+                        self.named(value, *name)?;
                         self.chunk.push(Op::SetLocal(val_slot));
                         self.chunk.push(Op::Pop);
 
                         self.chunk.push(Op::GetLocal(target_slot));
                         let miss = self.chunk.emit_jump(Op::JumpIfNullish(0));
                         self.chunk.push(Op::Pop);
-                        let key = self.chunk.string(name);
+                        let key = self.text(*name);
                         self.chunk.push(Op::GetLocal(eval_slot));
                         let not_eval = self.chunk.emit_jump(Op::JumpIfFalse(0));
                         self.chunk.push(Op::Pop);
@@ -3704,7 +3759,7 @@ impl Compiler {
                         self.chunk.patch_jump(miss);
                         self.chunk.push(Op::Pop);
                         self.chunk.push(Op::GetLocal(val_slot));
-                        self.store_plain(&resolved, name);
+                        self.store_plain(&resolved, *name);
                         self.chunk.patch_jump(done1);
                         self.chunk.patch_jump(done2);
                         return Ok(());
@@ -3713,30 +3768,30 @@ impl Compiler {
                     // literal or a function cannot change the answer.
                     let early = (self.strict
                         && matches!(resolved, Resolved::Global)
-                        && !self.imports.contains_key(name)
+                        && !self.imports.contains(*name)
                         && withs.is_empty()
                         && !matches!(
                             value,
                             Expr::Number(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Function(_)
                         ))
-                    .then(|| self.chunk.string(name));
+                    .then(|| self.text(*name));
                     if let Some(index) = early {
                         self.chunk.push(Op::ResolveGlobal(index));
                     }
-                    self.named(value, name)?;
+                    self.named(value, *name)?;
                     if let Some(index) = early {
                         self.chunk.push(Op::CheckResolved(index));
                     }
-                    self.store_resolved(&resolved, name);
+                    self.store_resolved(&resolved, *name);
                 }
                 Expr::Member {
                     object, property, ..
                 } => {
                     self.expression(object)?;
                     if let MemberProperty::Named(name) = property
-                        && name.starts_with("@@#")
+                        && name.is_private()
                     {
-                        self.private_check(name);
+                        self.private_check(*name);
                     }
                     let named = self.field_name(object, property);
                     if named.is_none() {
@@ -3796,10 +3851,10 @@ impl Compiler {
             Expr::Ident(name) => {
                 // Inside `with`, one object is chosen for both the read and
                 // the write.
-                let result_slot = (!self.withs(name).is_empty()).then(|| self.temporary());
+                let result_slot = (!self.withs(*name).is_empty()).then(|| self.temporary());
                 let (mut failed, mut result) = (Ok(()), Ok(()));
                 self.through_withs(
-                    name,
+                    *name,
                     |this, with, key| {
                         let Some(result_slot) = result_slot else {
                             return;
@@ -3827,11 +3882,11 @@ impl Compiler {
                         });
                     },
                     |this| {
-                        let resolved = this.resolve(name);
-                        this.load_plain(&resolved, name);
+                        let resolved = this.resolve(*name);
+                        this.load_plain(&resolved, *name);
                         let done = this.expression(value);
                         this.chunk.push(binary);
-                        this.store_plain(&resolved, name);
+                        this.store_plain(&resolved, *name);
                         if let Err(error) = done {
                             result = Err(error);
                         }
@@ -3887,7 +3942,7 @@ impl Compiler {
     }
 
     /// Throws a `TypeError` unless the object on top has the private member.
-    fn private_check(&mut self, name: &str) {
+    fn private_check(&mut self, name: Name) {
         self.chunk.push(Op::Dup);
         self.push_private_key(name);
         self.chunk.push(Op::Swap);
@@ -3916,8 +3971,8 @@ impl Compiler {
         };
         match target {
             Expr::Ident(name) => {
-                let resolved = self.resolve(name);
-                self.load_resolved(&resolved, name);
+                let resolved = self.resolve(*name);
+                self.load_resolved(&resolved, *name);
                 self.chunk.push(Op::Dup);
                 let assign = self.chunk.emit_jump(test);
                 self.chunk.push(Op::Pop);
@@ -3925,8 +3980,8 @@ impl Compiler {
                 self.chunk.patch_jump(assign);
                 self.chunk.push(Op::Pop);
                 self.chunk.push(Op::Pop);
-                self.named(value, name)?;
-                self.store_resolved(&resolved, name);
+                self.named(value, *name)?;
+                self.store_resolved(&resolved, *name);
                 self.chunk.patch_jump(end);
             }
             Expr::Member {
@@ -3971,83 +4026,117 @@ impl Compiler {
 
     /// The function without its code, if that can wait for the first call.
     fn defer_function(&mut self, function: &Function) -> Option<FunctionProto> {
-        let names = function.lazy.as_deref()?;
-        if self.eval
-            || self.fields_first
-            || !self.imports.is_empty()
-            || self.scopes.iter().any(|scope| {
-                scope.with.is_some() || scope.names.keys().any(|k| k.starts_with("@@#"))
-            })
-            || matches!(function.name.as_deref(), Some("yield" | "await"))
-        {
+        let index = function.lazy?;
+        if self.fields_first || self.scopes.iter().any(|scope| scope.with.is_some()) {
             return None;
         }
-        let FunctionBody::Block(body) = &function.body else {
-            return None;
-        };
-        let name = self.pending_name.take().or_else(|| function.name.clone());
+        let name = self.pending_name.take().or(function.name);
         let is_declaration = core::mem::take(&mut self.is_declaration);
         (self.next_super_call, self.next_field) = (false, false);
+        let script = self.script.clone();
+        let later = script.later.borrow();
+        let row = later.functions[index as usize];
+        // Each name once, however many functions inside use it.
+        let mut wanted: Vec<Name> = later.names_in(index).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut imports = NameMap::default();
+        for &name in &wanted {
+            if let Some(import) = self.imports.get(name)
+                && !self.scopes.iter().any(|scope| scope.has(name))
+            {
+                imports.insert(name, *import);
+            }
+        }
+        if !imports.is_empty() {
+            // Where the module keeps what it imports.
+            wanted.push(names::MODULES);
+        }
         let mut captured = Vec::new();
         let mut chunk = Chunk::default();
-        for wanted in names.iter() {
-            // The script's own `const`s are globals that must stay read-only.
-            if !self.scopes.iter().any(|s| s.names.contains_key(&**wanted))
-                && self
-                    .scopes
-                    .first()
-                    .is_some_and(|s| s.consts.contains(&**wanted))
-            {
-                captured.push((String::from(&**wanted), 0, 0, false, true));
-            }
+        for name in wanted {
             // One environment up: the function's own is the first.
             let mut hops = 1u16;
+            let mut found = false;
             for scope in self.scopes.iter().rev() {
-                if let Some(&slot) = scope.names.get(&**wanted) {
-                    let lexical = scope.lets.contains(&**wanted);
-                    let constant = scope.consts.contains(&**wanted);
-                    captured.push((String::from(&**wanted), hops, slot, lexical, constant));
+                if let Some(&Variable {
+                    slot: Some(slot),
+                    is_let,
+                    is_const,
+                }) = scope.names.get(name)
+                {
+                    captured.push(Captured {
+                        name,
+                        hops,
+                        slot,
+                        is_let,
+                        is_const,
+                    });
                     chunk.code.push(Op::GetOuter(hops, slot));
+                    found = true;
                     break;
                 }
                 if scope.is_function || scope.is_env {
                     hops += 1;
                 }
             }
+            // The script's own `const`s are globals that must stay read-only.
+            if !found
+                && self
+                    .scopes
+                    .first()
+                    .is_some_and(|scope| scope.is_const(name))
+            {
+                captured.push(Captured {
+                    name,
+                    hops: 0,
+                    slot: 0,
+                    is_let: false,
+                    is_const: true,
+                });
+            }
         }
-        let rest = matches!(function.params.last(), Some(Pattern::Rest(_)));
-        let length = function
-            .params
-            .iter()
-            .position(|p| matches!(p, Pattern::Default { .. } | Pattern::Rest(_)))
-            .unwrap_or(function.params.len() - usize::from(rest));
-        chunk.name = name;
+        captured.shrink_to_fit();
+        chunk.name = self.function_name(name);
         chunk.at = function.span.start;
         chunk.script = self.source.as_ptr() as usize;
-        chunk.n_params = function.params.len() as u16;
+        chunk.n_params = row.n_params;
         Some(FunctionProto {
             chunk: Rc::new(chunk),
             source: self.source.clone(),
             span: function.span.clone(),
-            is_arrow: false,
+            is_arrow: function.is_arrow,
             is_generator: function.is_generator,
             is_async: function.is_async,
             is_class: false,
             is_derived: false,
-            strict: self.strict || has_use_strict(body),
+            strict: self.strict || row.is_strict,
             uses_arguments: false,
             lists_arguments: false,
-            length: length as u16,
+            length: row.length,
             rest: None,
             itself: None,
             mapped_params: Vec::new(),
             lazy: Some(Rc::new(Lazy {
+                script: self.script.clone(),
+                index,
                 names: captured,
+                imports: Rc::new(imports),
+                name,
                 is_declaration,
                 strict: self.strict,
                 compiled: Default::default(),
             })),
         })
+    }
+
+    /// What a function says it is called.
+    fn function_name(&mut self, name: Option<Name>) -> Option<String> {
+        let name = match name? {
+            names::STAR_DEFAULT => names::DEFAULT,
+            name => name,
+        };
+        Some(String::from(self.names.str(name)))
     }
 
     /// The code of a function `defer_function` left out.
@@ -4056,62 +4145,70 @@ impl Compiler {
         lazy: &Lazy,
         stack: usize,
     ) -> Result<FunctionProto, JsError> {
-        let mut function =
-            crate::parser::parse_lazy(&stub.source, stub.span.clone(), lazy.strict, stack)?;
-        function.lazy = None;
+        let script = &lazy.script;
+        let function =
+            crate::parser::parse_later(&stub.source, script, lazy.index, lazy.strict, stack)?;
         let mut compiler = Compiler::new();
         compiler.source = stub.source.clone();
+        compiler.script = script.clone();
+        compiler.imports = lazy.imports.clone();
         compiler.strict = lazy.strict;
         compiler.stack = stack;
         compiler.is_declaration = lazy.is_declaration;
-        compiler.pending_name = stub.chunk.name.clone();
+        compiler.pending_name = lazy.name;
         // The scopes around it, with only the names it may reach: one for each
         // environment, and the script's, which is never empty of scopes.
-        let levels = lazy.names.iter().map(|n| n.1).max().unwrap_or(0).max(1);
-        for level in (1..=levels).rev() {
+        let levels = lazy.names.iter().map(|n| n.hops).max().unwrap_or(0).max(1);
+        for _ in 0..levels {
             compiler.push_function();
-            let scope = compiler.scopes.last_mut().expect("just pushed");
-            for (name, _, slot, lexical, constant) in lazy.names.iter().filter(|n| n.1 == level) {
-                scope.names.insert(name.clone(), *slot);
-                if *lexical {
-                    scope.lets.insert(name.clone());
-                }
-                if *constant {
-                    scope.consts.insert(name.clone());
-                }
-            }
         }
-        if let Some(script) = compiler.scopes.first_mut() {
-            let globals = lazy.names.iter().filter(|n| n.1 == 0);
-            script.consts.extend(globals.map(|n| n.0.clone()));
+        for known in &lazy.names {
+            // The innermost is the last.
+            let level = usize::from(levels - known.hops.max(1));
+            let scope = match known.hops {
+                0 => &mut compiler.scopes[0],
+                _ => &mut compiler.scopes[level],
+            };
+            *scope.variable(known.name) = Variable {
+                slot: (known.hops > 0).then_some(known.slot),
+                is_let: known.is_let,
+                is_const: known.is_const,
+            };
         }
-        compiler.compile_function(&function)
+        compiler.names = script.names.take();
+        let done = compiler.compile_function(&function);
+        script.names.replace(core::mem::take(&mut compiler.names));
+        done
     }
 
     fn compile_function(&mut self, function: &Function) -> Result<FunctionProto, JsError> {
         if let Some(stub) = self.defer_function(function) {
             return Ok(stub);
         }
-        // The parser may have let its body go; here it is needed after all.
+        // The parser left its code out; here it is needed after all.
         let whole;
-        // A shed body keeps at most its directive.
-        let shed = matches!(&function.body, FunctionBody::Block(body) if body.len() <= 1);
-        let function = if function.lazy.is_some() && shed {
-            let span = function.span.clone();
-            let mut again = crate::parser::parse_lazy(&self.source, span, self.strict, self.stack)?;
-            again.lazy = None;
-            whole = again;
+        let function = if let Some(index) = function.lazy {
+            self.script.names.replace(core::mem::take(&mut self.names));
+            let again = crate::parser::parse_later(
+                &self.source,
+                &self.script,
+                index,
+                self.strict,
+                self.stack,
+            );
+            self.names = self.script.names.take();
+            whole = again?;
             &whole
         } else {
             function
         };
-        let mut name = self.pending_name.take().or_else(|| function.name.clone());
-        if name.as_deref() == Some("*default*") {
-            name = Some(String::from("default"));
-        }
+        let name = self.pending_name.take().or(function.name);
+        let name = self.function_name(name);
         let sees_itself = !core::mem::take(&mut self.is_declaration) && !function.is_arrow;
         let fields_first = core::mem::take(&mut self.fields_first);
         let outer_chunk = core::mem::take(&mut self.chunk);
+        self.chunk.code = (self.spare.pop()).unwrap_or_else(|| Vec::with_capacity(128));
+        self.chunk.constants.reserve(16);
         let outer_loops = core::mem::take(&mut self.loops);
         // A function in a labelled loop's head must not steal its label.
         let outer_label = self.pending_label.take();
@@ -4138,9 +4235,9 @@ impl Compiler {
 
         self.push_function();
         if !function.is_arrow {
-            self.declare("this");
-            self.declare("arguments");
-            self.declare("new.target");
+            self.declare(names::THIS);
+            self.declare(names::ARGUMENTS);
+            self.declare(names::NEW_TARGET);
         }
         // Every parameter owns exactly one slot, in order, because the caller
         // places the arguments at `base + index`. A destructuring parameter
@@ -4160,13 +4257,13 @@ impl Compiler {
         let mut waiting: Vec<u16> = Vec::new();
         for (index, parameter) in function.params.iter().enumerate() {
             let (name, unpacks) = match parameter {
-                Pattern::Ident(name) => (Some(name), false),
+                Pattern::Ident(name) => (Some(*name), false),
                 Pattern::Default { target, .. } => match &**target {
-                    Pattern::Ident(name) => (Some(name), true),
+                    Pattern::Ident(name) => (Some(*name), true),
                     _ => (None, true),
                 },
                 Pattern::Rest(inner) => match &**inner {
-                    Pattern::Ident(name) => (Some(name), false),
+                    Pattern::Ident(name) => (Some(*name), false),
                     _ => (None, true),
                 },
                 _ => (None, true),
@@ -4182,7 +4279,7 @@ impl Compiler {
                     // `(a, a)`, or a parameter called `arguments`: the last one
                     // takes the name.
                     if let Some(scope) = self.scopes.last_mut() {
-                        scope.names.remove(name);
+                        *scope.variable(name) = Variable::default();
                     }
                     self.declare(name)
                 }
@@ -4220,7 +4317,7 @@ impl Compiler {
             waiting.extend(
                 later
                     .iter()
-                    .filter_map(|name| match self.resolve_here(name) {
+                    .filter_map(|name| match self.resolve_here(*name) {
                         Some(Resolved::Local(slot)) => Some(slot),
                         _ => None,
                     }),
@@ -4233,12 +4330,14 @@ impl Compiler {
                 self.chunk.push(Op::Pop);
             }
             if let Some(scope) = self.scopes.last_mut() {
-                scope.lets.extend(names);
+                for name in names {
+                    scope.variable(name).is_let = true;
+                }
             }
         }
         let mut itself = None;
         if sees_itself
-            && let Some(name) = &function.name
+            && let Some(name) = function.name
             && self.resolve_here(name).is_none()
         {
             itself = Some(self.declare(name));
@@ -4265,7 +4364,7 @@ impl Compiler {
             }
         }
         let outer_binds = self.binds_arguments;
-        self.binds_arguments = self.resolve_here("arguments").is_some()
+        self.binds_arguments = self.resolve_here(names::ARGUMENTS).is_some()
             && (!function.is_arrow || function.params.iter().any(is_arguments));
         for (slot, pattern) in patterns {
             self.destructure(pattern, slot)?;
@@ -4274,7 +4373,7 @@ impl Compiler {
         if first_expr.is_some()
             && let Some(scope) = self.scopes.last_mut()
         {
-            scope.lets.clear();
+            scope.names.values_mut().for_each(|v| v.is_let = false);
         }
         // A generator runs its parameters when called, and stops before the body.
         if function.is_generator {
@@ -4286,20 +4385,13 @@ impl Compiler {
         if separate_body && let FunctionBody::Block(body) = &function.body {
             let strict = self.strict;
             self.strict = strict || has_use_strict(body);
-            let param_slots = self
-                .scopes
-                .last()
-                .map(|s| s.names.clone())
-                .unwrap_or_default();
+            let params = self.scopes.len() - 1;
             self.push_var_block();
             self.hoist_vars(body, Vec::new());
-            let body_vars: Vec<(String, u16)> = self
-                .scopes
-                .last()
-                .map(|s| s.names.iter().map(|(k, &v)| (k.clone(), v)).collect())
-                .unwrap_or_default();
-            for (var_name, body_slot) in body_vars {
-                if let Some(&param_slot) = param_slots.get(&var_name) {
+            let mut body_vars: Vec<(Name, u16)> = self.scopes[params + 1].declared().collect();
+            body_vars.sort_unstable_by_key(|v| self.names.str(v.0));
+            for (name, body_slot) in body_vars {
+                if let Some(param_slot) = self.scopes[params].slot(name) {
                     self.chunk.push(Op::GetLocal(param_slot));
                     self.chunk.push(Op::SetLocal(body_slot));
                     self.chunk.push(Op::Pop);
@@ -4360,7 +4452,7 @@ impl Compiler {
                 let mut slots = alloc::vec![None; function.params.len()];
                 for (i, p) in function.params.iter().enumerate().rev() {
                     if let Pattern::Ident(name) = p
-                        && seen.insert(name.as_str())
+                        && seen.insert(*name)
                     {
                         slots[i] = Some(3 + i as u16);
                     }
@@ -4381,6 +4473,11 @@ impl Compiler {
         chunk.name = name;
         chunk.at = function.span.start;
         chunk.script = self.source.as_ptr() as usize;
+        // The instructions move to a list of their size, the long one is kept.
+        let exact = chunk.code.as_slice().into();
+        let mut code = core::mem::replace(&mut chunk.code, exact);
+        code.clear();
+        self.spare.push(code);
         // Only `super()` gives a function another `this`: compiled code has it
         // at hand without an environment.
         if !function.is_arrow && !derived {
@@ -4477,7 +4574,7 @@ fn pattern_has_expr(pattern: &Pattern) -> bool {
 }
 
 /// The names a statement list declares with `let`, `const` or `class`.
-fn lexical_names(body: &[Stmt]) -> Vec<String> {
+fn lexical_names(body: &[Stmt]) -> Vec<Name> {
     body.iter()
         .filter(|s| {
             matches!(s, Stmt::Class(_)) || matches!(s, Stmt::Var(d) if d.kind != VarKind::Var)
@@ -4497,7 +4594,7 @@ fn early(mut error: JsError) -> JsError {
 /// `"use strict"` as the first statement of a body.
 pub(crate) fn has_use_strict(body: &[Stmt]) -> bool {
     match body.first() {
-        Some(Stmt::Expr(Expr::Str(text))) => text == "use strict",
+        Some(Stmt::Expr(Expr::Str(text))) => *text == names::USE_STRICT,
         _ => false,
     }
 }
@@ -4522,7 +4619,7 @@ fn blind(expr: &Expr, later: &[Pattern]) -> bool {
             ..
         } => blind(object),
         Expr::Call { callee, args, .. } => {
-            !matches!(&**callee, Expr::Ident(name) if name == "eval")
+            !matches!(**callee, Expr::Ident(names::EVAL))
                 && blind(callee)
                 && args
                     .iter()
