@@ -1356,6 +1356,27 @@ impl Heap {
         fields.values[one] == fields.values[other]
     }
 
+    /// An element that is where it seems: no hole, nor a parameter of a
+    /// function. One with attributes of its own leaves a hole.
+    #[inline]
+    pub(crate) fn element(&self, id: ObjId, index: usize) -> Option<&Value> {
+        let Some(Object::Array(elements)) = self.get(id) else {
+            return None;
+        };
+        let value = elements.get(index)?;
+        (!matches!(value, Value::Tdz) && !self.is_mapped(id)).then_some(value)
+    }
+
+    /// [`Heap::element`], to be written.
+    #[inline]
+    pub(crate) fn element_mut(&mut self, id: ObjId, index: usize) -> Option<&mut Value> {
+        if self.has_flag(id, flag::SEALED | flag::MAPPED) {
+            return None;
+        }
+        let value = self.array_mut(id)?.get_mut(index)?;
+        (!matches!(value, Value::Tdz)).then_some(value)
+    }
+
     /// The entry of a list a host keeps its objects in, by number.
     pub fn listed(&self, list: ObjId, index: usize) -> Option<&Value> {
         match self.get(list) {

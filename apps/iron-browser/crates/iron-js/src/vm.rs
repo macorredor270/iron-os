@@ -3666,6 +3666,13 @@ impl Engine {
         args
     }
 
+    /// The arguments of a call a built-in makes, in such a vector too.
+    pub(crate) fn passing<const N: usize>(&mut self, values: [Value; N]) -> Vec<Value> {
+        let mut args = self.stacks.pop().unwrap_or_default();
+        args.extend(values);
+        args
+    }
+
     fn recycle(&mut self, mut vector: Vec<Value>) {
         if self.stacks.len() < SPARE_FRAMES && vector.capacity() <= 16 {
             vector.clear();
