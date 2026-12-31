@@ -7,9 +7,11 @@
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
-use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ops::Range;
+
+use crate::names::{self, Name, Names};
 
 /// A whole script.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +21,100 @@ pub struct Program {
     pub source: Rc<str>,
     /// Where each direct `eval(` is in the source.
     pub evals: Vec<usize>,
+    pub script: Rc<Script>,
+}
+
+/// What the parser learned about a script that compiling its functions later
+/// needs, too: its names, and where the functions are that can wait.
+#[derive(Default)]
+pub struct Script {
+    /// Taken by whoever parses or compiles, and put back.
+    pub(crate) names: RefCell<Names>,
+    /// By where they start.
+    pub(crate) later: RefCell<Later>,
+}
+
+// Two trees are equal or not whatever table their names are in.
+impl PartialEq for Script {
+    fn eq(&self, _: &Script) -> bool {
+        true
+    }
+}
+
+impl core::fmt::Debug for Script {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Script")
+    }
+}
+
+/// The functions of a script that wait for their first call.
+#[derive(Default)]
+pub struct Later {
+    pub functions: Vec<LaterFunction>,
+    /// The names each one uses, apart from those the ones inside it use.
+    pub uses: Vec<Name>,
+}
+
+/// What a function was when it was read the first time, all but its code.
+#[derive(Clone, Copy, Debug)]
+pub struct LaterFunction {
+    pub start: u32,
+    pub end: u32,
+    /// Where its parameters start.
+    pub params_at: u32,
+    pub name: Option<Name>,
+    /// Its part of [`Later::uses`].
+    pub uses: (u32, u32),
+    pub n_params: u16,
+    /// What its `length` says.
+    pub length: u16,
+    pub kind: LaterKind,
+    pub is_async: bool,
+    pub is_generator: bool,
+    /// It says `"use strict"` itself.
+    pub is_strict: bool,
+    /// For an arrow: what `await` and `yield` are around it.
+    pub awaiting: Await,
+    pub in_generator: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaterKind {
+    Function,
+    Method,
+    Arrow,
+    /// Not to be left for later after all.
+    Never,
+}
+
+/// What `await` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Await {
+    /// The top of a script, where both are accepted.
+    TopLevel,
+    Name,
+    Keyword,
+}
+
+impl Later {
+    /// The function that starts at byte `start`.
+    pub fn at(&self, start: u32) -> Option<u32> {
+        let index = self
+            .functions
+            .binary_search_by_key(&start, |f| f.start)
+            .ok()?;
+        (self.functions[index].kind != LaterKind::Never).then_some(index as u32)
+    }
+
+    /// Every name in a function and in those inside it, some more than once.
+    pub fn names_in(&self, index: u32) -> impl Iterator<Item = Name> {
+        let rest = &self.functions[index as usize..];
+        let end = rest[0].end;
+        rest.iter()
+            .take_while(move |f| f.start < end)
+            .flat_map(|f| &self.uses[f.uses.0 as usize..f.uses.1 as usize])
+            .copied()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +180,8 @@ pub enum Stmt {
         test: Expr,
     },
     Return(Option<Expr>),
-    Break(Option<String>),
-    Continue(Option<String>),
+    Break(Option<Name>),
+    Continue(Option<Name>),
     Throw(Expr),
     Try {
         block: Vec<Stmt>,
@@ -97,7 +193,7 @@ pub enum Stmt {
         cases: Vec<SwitchCase>,
     },
     Labeled {
-        label: String,
+        label: Name,
         body: Box<Stmt>,
     },
     With {
@@ -131,15 +227,15 @@ pub struct SwitchCase {
 pub struct Function {
     /// Where it is in the source, in bytes; empty for those nobody wrote.
     pub span: Range<usize>,
-    pub name: Option<String>,
+    pub name: Option<Name>,
     pub params: Vec<Pattern>,
     pub body: FunctionBody,
     pub is_arrow: bool,
     pub is_async: bool,
     pub is_generator: bool,
-    /// Every name written in it, when its code can wait for the first call:
-    /// more than it takes from around it, never less.
-    pub lazy: Option<Rc<[Rc<str>]>>,
+    /// Which one it is in [`Later`], when its code can wait for the first call.
+    /// Then this has no parameters and no body.
+    pub lazy: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -153,7 +249,7 @@ pub enum FunctionBody {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Class {
     pub span: Range<usize>,
-    pub name: Option<String>,
+    pub name: Option<Name>,
     pub super_class: Option<Box<Expr>>,
     pub members: Vec<ClassMember>,
 }
@@ -180,8 +276,8 @@ pub struct ClassMember {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PropKey {
-    Ident(String),
-    Str(String),
+    Ident(Name),
+    Str(Name),
     Number(f64),
     Computed(Box<Expr>),
 }
@@ -189,7 +285,7 @@ pub enum PropKey {
 /// Binding pattern or destructuring assignment target.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pattern {
-    Ident(String),
+    Ident(Name),
     /// `None` is an elision: `[a, , b]`.
     Array(Vec<Option<Pattern>>),
     Object(Vec<ObjectPatternProp>),
@@ -208,10 +304,10 @@ pub enum ObjectPatternProp {
         value: Pattern,
     },
     Shorthand {
-        name: String,
+        name: Name,
         default: Option<Box<Expr>>,
     },
-    Rest(String),
+    Rest(Name),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -222,10 +318,10 @@ pub enum ObjectProp {
     },
     /// `{ name = default }`: valid only as an assignment destructuring pattern.
     CoverInit {
-        name: String,
+        name: Name,
         value: Expr,
     },
-    Shorthand(String),
+    Shorthand(Name),
     Method {
         kind: MethodKind,
         key: PropKey,
@@ -302,7 +398,7 @@ pub enum AssignOp {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MemberProperty {
-    Named(String),
+    Named(Name),
     Computed(Box<Expr>),
 }
 
@@ -315,24 +411,26 @@ pub enum Argument {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemplateLiteral {
     /// `quasis.len() == expressions.len() + 1`.
-    pub quasis: Vec<String>,
+    pub quasis: Vec<Name>,
     /// The same texts as written, for tag functions.
-    pub raws: Vec<String>,
+    pub raws: Vec<Name>,
     pub expressions: Vec<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
+    /// Something in a function that waits: only what the grammar asks of it.
+    Skimmed(Skimmed),
     Number(f64),
     BigInt(crate::bigint::Big),
-    Str(String),
+    Str(Name),
     Bool(bool),
     Null,
     Regex {
-        pattern: String,
-        flags: String,
+        pattern: Name,
+        flags: Name,
     },
-    Ident(String),
+    Ident(Name),
     This,
     Super,
     /// `new.target`.
@@ -395,15 +493,37 @@ pub enum Expr {
     YieldStar(Box<Expr>),
 }
 
+/// What is left of an expression nobody will compile from this tree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Skimmed {
+    Value,
+    /// A binary operator, which `??` may not be mixed with.
+    Logical(BinaryOp),
+    /// `target = value`, which in a pattern is a default.
+    Assigned,
+    Member,
+    PrivateMember,
+    /// An array or object literal, and whether it can be a pattern.
+    Literal(bool),
+}
+
 impl Expr {
     /// Whether the expression can be the left side of `=` without being a
     /// destructuring pattern.
     pub fn is_simple_target(&self) -> bool {
-        matches!(self, Expr::Ident(name) if name != "@@meta") || matches!(self, Expr::Member { .. })
+        match self {
+            Expr::Ident(name) => *name != names::META,
+            Expr::Member { .. } => true,
+            Expr::Skimmed(what) => matches!(what, Skimmed::Member | Skimmed::PrivateMember),
+            _ => false,
+        }
     }
 
     /// Whether the expression can be destructured into a pattern.
     pub fn is_destructuring_target(&self) -> bool {
-        matches!(self, Expr::Array(_) | Expr::Object(_))
+        matches!(
+            self,
+            Expr::Array(_) | Expr::Object(_) | Expr::Skimmed(Skimmed::Literal(_))
+        )
     }
 }

@@ -79,11 +79,15 @@ fn compile(source: &str) -> Result<Chunk, iron_js::JsError> {
     Compiler::compile_module(parser::parse_module(source)?)
 }
 
-struct Hash(DefaultHasher);
+/// With `FRONT_TEXT` set, what is hashed is kept, too.
+struct Hash(DefaultHasher, Option<String>);
 
 impl std::fmt::Write for Hash {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
         self.0.write(text.as_bytes());
+        if let Some(kept) = &mut self.1 {
+            kept.push_str(text);
+        }
         Ok(())
     }
 }
@@ -128,6 +132,26 @@ fn dump_chunk(chunk: &Chunk, out: &mut Hash) {
 }
 
 fn dump_function(proto: &FunctionProto, out: &mut Hash) {
+    if let Some(lazy) = &proto.lazy {
+        // What it says of itself before it is compiled has to be true.
+        let said = |p: &FunctionProto| {
+            (
+                (p.is_arrow, p.is_generator, p.is_async, p.strict),
+                (p.length, p.span.clone(), p.chunk.name.clone()),
+                (p.chunk.n_params, p.chunk.at),
+            )
+        };
+        match Compiler::compile_deferred(proto, lazy, floor()) {
+            Ok(full) => {
+                assert_eq!(said(proto), said(&full));
+                dump_function(&full, out);
+            }
+            Err(error) => {
+                let _ = write!(out, "{error:?}");
+            }
+        }
+        return;
+    }
     let _ = write!(
         out,
         "{:?}{}{}{}{}{}{}{}/{}{:?}{:?}",
@@ -143,15 +167,7 @@ fn dump_function(proto: &FunctionProto, out: &mut Hash) {
         proto.rest,
         proto.itself
     );
-    let Some(lazy) = &proto.lazy else {
-        return dump_chunk(&proto.chunk, out);
-    };
-    match Compiler::compile_deferred(proto, lazy, floor()) {
-        Ok(full) => dump_function(&full, out),
-        Err(error) => {
-            let _ = write!(out, "{error:?}");
-        }
-    }
+    dump_chunk(&proto.chunk, out);
 }
 
 /// Compiles what was left for later, as if every function were called.
@@ -186,9 +202,13 @@ fn dump(root: &Path, file: &str) {
                     let mut line = format!("{} ", path.display());
                     match compile(&source) {
                         Ok(chunk) => {
-                            let mut hash = Hash(DefaultHasher::new());
+                            let mut hash = Hash(
+                                DefaultHasher::new(),
+                                std::env::var_os("FRONT_TEXT").map(|_| String::new()),
+                            );
                             dump_chunk(&chunk, &mut hash);
                             let _ = write!(line, "{:016x}", hash.0.finish());
+                            line.extend(hash.1);
                         }
                         Err(e) => {
                             let _ = write!(line, "{} {} {}", e.message, e.line, e.column);

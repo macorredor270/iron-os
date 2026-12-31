@@ -29,6 +29,7 @@ pub mod known;
 mod lexer;
 pub mod math;
 pub mod module;
+pub mod names;
 mod number;
 mod object;
 pub mod parser;
