@@ -38,6 +38,7 @@ mod regex_data;
 mod slots;
 pub mod stdlib;
 mod strings;
+mod table;
 mod temporal;
 pub mod typed;
 pub mod units;

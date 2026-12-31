@@ -9,7 +9,10 @@ use crate::JsError;
 use crate::known::Known;
 use crate::object::write;
 use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
-use crate::value::{IterState, Object, Part, Proto, Slot, Value, same_value_zero, strict_equals};
+use crate::units::Text;
+use crate::value::{
+    IterState, ObjId, Object, Part, Proto, Slot, Value, same_value_zero, strict_equals,
+};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -110,16 +113,37 @@ fn present(engine: &Engine, this: &Value, index: u64) -> Option<Value> {
     let Value::Object(id) = this else {
         return None;
     };
-    let items = match engine.heap().get(*id)? {
-        Object::Array(items) => items,
+    match engine.heap().get(*id)? {
+        Object::Array(_) => {
+            let index = usize::try_from(index).ok()?;
+            engine.heap().element(*id, index).cloned()
+        }
         Object::Typed(view) if view.kind != crate::typed::Kind::View => {
             let index = usize::try_from(index).ok()?;
-            return (index < view.measure()[0]).then(|| view.get(index))?;
+            (index < view.measure()[0]).then(|| view.get(index))?
         }
-        _ => return None,
+        _ => None,
+    }
+}
+
+/// How far a search from `start` gets over the elements themselves: to one
+/// that is `wanted` (true), or to where it has to look further (false).
+fn scan(engine: &Engine, this: &Value, start: u64, wanted: impl Fn(&Value) -> bool) -> (u64, bool) {
+    let Value::Object(id) = this else {
+        return (start, false);
     };
-    let value = stored(items, index).filter(|value| !matches!(value, Value::Tdz))?;
-    (!engine.heap().has_extras(*id)).then(|| value.clone())
+    let (Some(Object::Array(items)), Ok(from)) = (engine.heap().get(*id), usize::try_from(start))
+    else {
+        return (start, false);
+    };
+    if engine.heap().is_mapped(*id) || from > items.len() {
+        return (start, false);
+    }
+    let stop = |value: &Value| matches!(value, Value::Tdz) || wanted(value);
+    match items[from..].iter().position(stop) {
+        Some(at) => (start + at as u64, items[from + at] != Value::Tdz),
+        None => (items.len() as u64, false),
+    }
 }
 
 /// Reads one element now: a callback may have changed the array.
@@ -167,25 +191,27 @@ fn is_hole(
     }
 }
 
-/// ArraySpeciesCreate: what to build instead of a plain array, if the page asked.
-fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> {
-    let &Value::Object(id) = this else {
-        return Ok(None);
-    };
+/// Whether methods of this array make plain ones, as nothing was touched: no
+/// own `constructor`, and the two built-in properties.
+fn makes_arrays(engine: &mut Engine, id: ObjId) -> bool {
     let (array, getter) = engine.array_species;
     let heap = engine.heap();
-    if !heap.is_array_or_proxy(id) {
-        return Ok(None);
-    }
-    // Nothing touched: no own `constructor`, and the two built-in properties.
-    if heap.is_array(id)
+    heap.is_array(id)
         && !heap.has_extras(id)
         && heap.prototype(id) == Some(Proto::Array.id())
         && matches!(engine.known_slot(Proto::Array.id(), Known::Constructor),
             Some(Slot::Data(Value::Object(id))) if id == array)
         && matches!(engine.known_slot(array, Known::Species),
             Some(Slot::Accessor(Some(Value::Object(id)))) if id == getter)
-    {
+}
+
+/// ArraySpeciesCreate: what to build instead of a plain array, if the page asked.
+fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> {
+    let &Value::Object(id) = this else {
+        return Ok(None);
+    };
+    let (array, _) = engine.array_species;
+    if !engine.heap().is_array_or_proxy(id) || makes_arrays(engine, id) {
         return Ok(None);
     }
     let mut chosen = engine.read_known(this, Known::Constructor)?;
@@ -202,7 +228,7 @@ fn species(engine: &mut Engine, this: &Value) -> Result<Option<Value>, JsError> 
 /// CreateDataProperty: false when the object refuses.
 pub(crate) fn try_create_data(
     engine: &mut Engine,
-    id: crate::value::ObjId,
+    id: ObjId,
     key: &str,
     value: Value,
 ) -> Result<bool, JsError> {
@@ -219,7 +245,7 @@ pub(crate) fn try_create_data(
 /// CreateDataPropertyOrThrow.
 pub(crate) fn create_data(
     engine: &mut Engine,
-    id: crate::value::ObjId,
+    id: ObjId,
     key: &str,
     value: Value,
 ) -> Result<(), JsError> {
@@ -350,11 +376,9 @@ fn walk(
         };
         // The callback may give a prototype an index.
         bare = None;
-        let result = engine.call_function(
-            function.clone(),
-            receiver.clone(),
-            vec![value.clone(), Value::Number(index as f64), this.clone()],
-        )?;
+        let passed = [value.clone(), Value::Number(index as f64), this.clone()];
+        let passed = engine.passing(passed);
+        let result = engine.call_function(function.clone(), receiver.clone(), passed)?;
         if !step(engine, index, &value, result) {
             break;
         }
@@ -373,7 +397,6 @@ fn is_plain(engine: &mut Engine, this: &Value) -> bool {
 fn push(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     if let Value::Object(id) = this
         && is_plain(engine, &this)
-        && engine.heap().is_writable(id, "length")
         && let Some(items) = engine.heap_mut().dense(id)
     {
         items.extend_from_slice(args);
@@ -684,22 +707,35 @@ fn sorted(engine: &mut Engine, values: Vec<Value>, args: &[Value]) -> Result<Vec
         for value in values {
             keyed.push((engine.text_of(&value)?, value));
         }
-        keyed.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+        // Bytes are in the order of the units, but for pairs.
+        let plain = keyed.iter().all(|(key, _)| key.plain().is_some());
+        if plain {
+            keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        } else {
+            keyed.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+        }
         values = keyed.into_iter().map(|(_, value)| value).collect();
     } else {
         callback(engine, args)?;
+        let mut after = |left: &Value, right: &Value| {
+            let passed = engine.passing([left.clone(), right.clone()]);
+            let order = engine.call_function(comparator.clone(), Value::Undefined, passed)?;
+            Ok::<bool, JsError>(engine.number_of(&order)? > 0.0)
+        };
+        let mut merged = Vec::with_capacity(values.len());
         let mut width = 1;
         while width < values.len() {
-            let mut merged = Vec::with_capacity(values.len());
             for pair in values.chunks(width * 2) {
                 let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+                // Already in order, as lists often are for the most part.
+                if let (true, Some(last), Some(first)) = (width > 1, left.last(), right.first())
+                    && !after(last, first)?
+                {
+                    merged.extend_from_slice(pair);
+                    continue;
+                }
                 while let ([first, left_rest @ ..], [second, right_rest @ ..]) = (left, right) {
-                    let order = engine.call_function(
-                        comparator.clone(),
-                        Value::Undefined,
-                        vec![first.clone(), second.clone()],
-                    )?;
-                    if engine.number_of(&order)? > 0.0 {
+                    if after(first, second)? {
                         merged.push(second.clone());
                         right = right_rest;
                     } else {
@@ -710,7 +746,8 @@ fn sorted(engine: &mut Engine, values: Vec<Value>, args: &[Value]) -> Result<Vec
                 merged.extend_from_slice(left);
                 merged.extend_from_slice(right);
             }
-            values = merged;
+            core::mem::swap(&mut values, &mut merged);
+            merged.clear();
             width *= 2;
         }
     }
@@ -816,6 +853,25 @@ fn with(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn slice(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    // Numbers run nothing on the way: only what is wanted is copied.
+    if let Value::Object(id) = this
+        && !engine.heap().has_extras(id)
+        && args
+            .iter()
+            .take(2)
+            .all(|arg| matches!(arg, Value::Number(_) | Value::Undefined))
+        && makes_arrays(engine, id)
+        && let Some(Object::Array(items)) = engine.heap().get(id)
+    {
+        let length = items.len();
+        let start = position(engine, args, 0, length, 0)?;
+        let end = position(engine, args, 1, length, length)?;
+        let part = match engine.heap().get(id) {
+            Some(Object::Array(items)) => items.get(start..end).unwrap_or(&[]).to_vec(),
+            _ => Vec::new(),
+        };
+        return Ok(make_array(engine, part));
+    }
     let values = raw_list(engine, &this)?;
     let start = position(engine, args, 0, values.len(), 0)?;
     let end = position(engine, args, 1, values.len(), values.len())?;
@@ -1074,16 +1130,15 @@ fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -
         },
     };
     for index in order {
-        if is_hole(engine, &this, index, &mut bare, every)? {
-            continue;
-        }
-        let value = item(engine, &this, index)?;
+        let value = match present(engine, &this, index) {
+            Some(value) => value,
+            None if is_hole(engine, &this, index, &mut bare, every)? => continue,
+            None => item(engine, &this, index)?,
+        };
         bare = None;
-        total = engine.call_function(
-            function.clone(),
-            Value::Undefined,
-            vec![total, value, Value::Number(index as f64), this.clone()],
-        )?;
+        let passed = [total, value, Value::Number(index as f64), this.clone()];
+        let passed = engine.passing(passed);
+        total = engine.call_function(function.clone(), Value::Undefined, passed)?;
     }
     Ok(total)
 }
@@ -1097,6 +1152,10 @@ fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     }
     let start = long_position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
+    let (start, found) = scan(engine, &this, start, |value| strict_equals(value, &needle));
+    if found {
+        return Ok(Value::Number(start as f64));
+    }
     let mut bare = None;
     for index in start..length {
         let value = match present(engine, &this, index) {
@@ -1147,6 +1206,12 @@ fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     }
     let start = long_position(engine, args, 1, length, 0)?;
     let needle = argument(args, 0);
+    let (start, found) = scan(engine, &this, start, |value| {
+        same_value_zero(value, &needle)
+    });
+    if found {
+        return Ok(Value::Bool(true));
+    }
     for index in start..length {
         if same_value_zero(&item(engine, &this, index)?, &needle) {
             return Ok(Value::Bool(true));
@@ -1200,7 +1265,7 @@ fn join_items(engine: &mut Engine, this: &Value, separator: &str) -> Result<Stri
 
 fn join(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let separator = match argument(args, 0) {
-        Value::Undefined => String::from(","),
+        Value::Undefined => Text::from(","),
         value => engine.text_of(&value)?,
     };
     joined(engine, &this, &separator)

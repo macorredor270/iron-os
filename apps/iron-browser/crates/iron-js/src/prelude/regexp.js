@@ -5,7 +5,7 @@
   'use strict';
   var add = h.define, tag = h.tag;
   var proto = RegExp.prototype;
-  var { exec, test, plain, match, replace, search, split, apply, max, min, trunc,
+  var { exec, plain, keep, match, replace, search, split, apply, max, min, trunc,
     slice, includes, codePointAt, iterator } = h.natives;
 
   var object = h.object;
@@ -79,11 +79,6 @@
       return (rx.hasIndices ? 'd' : '') + (rx.global ? 'g' : '') + (rx.ignoreCase ? 'i' : '') +
         (rx.multiline ? 'm' : '') + (rx.dotAll ? 's' : '') + (rx.unicode ? 'u' : '') +
         (rx.unicodeSets ? 'v' : '') + (rx.sticky ? 'y' : '');
-    },
-    test(string) {
-      var rx = object(this), text = `${string}`;
-      if (rx.exec === exec) return apply(test, rx, [text]);
-      return run(rx, text) !== null;
     },
     [Symbol.match](string) {
       var rx = object(this), text = `${string}`;
@@ -202,6 +197,8 @@
       return parts;
     },
   };
+  keep(exec, methods[Symbol.match], methods[Symbol.replace], methods[Symbol.search],
+    methods[Symbol.split]);
   Reflect.ownKeys(methods).forEach(function (name) {
     // One the page has deleted stays deleted.
     if (!Object.hasOwn(proto, name)) return;

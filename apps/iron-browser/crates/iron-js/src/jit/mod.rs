@@ -613,12 +613,9 @@ extern "C" fn helper_get_prop(
         };
     };
 
-    if let Some(items) = engine.heap.dense(id) {
-        if let Some(val) = items.get(idx) {
-            let val = val.clone();
-            return give(engine, &val, out_bits);
-        }
-        return u32::from(TAG_OTHER);
+    if let Some(val) = engine.heap.element(id, idx) {
+        let val = val.clone();
+        return give(engine, &val, out_bits);
     }
 
     if let Some(crate::value::Object::Typed(view)) = engine.heap.get(id) {
@@ -660,14 +657,11 @@ extern "C" fn helper_set_prop(ctx: *mut JitContext, slots: *const JitVal, _stric
         };
         return u32::from(engine.heap.fast_set(id, &name, &value));
     };
+    if let Some(slot) = engine.heap.element_mut(id, idx) {
+        *slot = value;
+        return 1;
+    }
     if let Some(items) = engine.heap.dense(id) {
-        if let Some(slot) = items
-            .get_mut(idx)
-            .filter(|slot| !matches!(slot, Value::Tdz))
-        {
-            *slot = value;
-            return 1;
-        }
         if idx == items.len() {
             items.push(value);
             return 1;

@@ -32,9 +32,10 @@
 //! it. The object table, the flags, the blocks and the elements move: load
 //! their pointers again after anything that may allocate or add.
 //!
-//! `flag::SEALED` has to be clear before adding to an object, and all of
-//! `NAMED | SEALED | MAPPED` before writing an element of an array (`NAMED`
-//! alone before reading one). [`ALL`] is `document.all`: it is an OBJECT whose
+//! `flag::SEALED` has to be clear before adding to an object. An element of an
+//! array that is no hole may be read with `MAPPED` clear, and written with
+//! `SEALED | MAPPED` clear: what `NAMED` adds never hides behind it. Adding or
+//! removing elements takes all three clear. [`ALL`] is `document.all`: it is an OBJECT whose
 //! truth and `typeof` are those of `undefined`.
 
 use super::{Hit, Link, Object, PlainObject, ScopeEnv, Site, Value};

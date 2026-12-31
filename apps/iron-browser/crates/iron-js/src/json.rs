@@ -68,7 +68,7 @@ struct Writer {
     /// The function that may replace each value, or `undefined`.
     replacer: Value,
     /// The only keys to write, when the replacer is a list.
-    allowed: Option<Vec<String>>,
+    allowed: Option<Vec<Text>>,
     gap: String,
     path: Vec<ObjId>,
 }
@@ -221,7 +221,7 @@ impl Writer {
                 write_string(&key, &mut self.out);
                 self.out
                     .push_str(if self.gap.is_empty() { ":" } else { ": " });
-                let member = engine.read(&value, &key)?;
+                let member = engine.read_plain(&value, &key)?;
                 if self.write(engine, &value, &key, member)? {
                     first = false;
                 } else {
@@ -252,7 +252,7 @@ fn stringify(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
     } else if let Value::Object(id) = replacer
         && engine.heap().is_array_or_proxy(id)
     {
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys: Vec<Text> = Vec::new();
         let length = crate::array::length_of(engine, &replacer)?.min(MAX_PROXY_LENGTH);
         for index in 0..length {
             let item = engine.read(&replacer, &format!("{index}"))?;
@@ -634,7 +634,7 @@ fn revive(
                 .map(|member| (member.key.as_str(), member))
                 .collect();
             for name in engine.keys_of(id)? {
-                let member = named.get(name.as_str()).copied();
+                let member = named.get(&*name).copied();
                 revive_member(engine, reviver, id, &name, member, depth)?;
             }
         }

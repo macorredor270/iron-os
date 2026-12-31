@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::JsError;
-use crate::units;
+use crate::units::{self, Text};
 use crate::value::{Attr, ObjId, Object, Proto, Value};
 use crate::vm::{Engine, NativeFn};
 
@@ -26,7 +26,7 @@ pub(crate) fn text_argument(
     engine: &mut Engine,
     args: &[Value],
     index: usize,
-) -> Result<String, JsError> {
+) -> Result<Text, JsError> {
     engine.text_of(args.get(index).unwrap_or(&Value::Undefined))
 }
 
@@ -180,7 +180,7 @@ fn make_async_generator(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 fn dynamic_function(engine: &mut Engine, args: &[Value], keyword: &str) -> Res {
     let mut parts: Vec<String> = args
         .iter()
-        .map(|arg| engine.text_of(arg))
+        .map(|arg| engine.text_of(arg).map(String::from))
         .collect::<Result<_, _>>()?;
     let body = parts.pop().unwrap_or_default();
     let params = parts.join(",");
@@ -258,14 +258,14 @@ fn make_symbol(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 fn symbol_for(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let description = text_argument(engine, args, 0)?;
     let mut known = engine.symbol_registry.iter();
-    if let Some((_, id)) = known.find(|(key, _)| key == &description) {
+    if let Some((_, id)) = known.find(|(key, _)| *key == *description) {
         return Ok(Value::Object(*id));
     }
     let id = engine.heap_mut().alloc(Object::Symbol {
         key: format!("@@symbol:for:{description}").into(),
         description: Some(description.as_str().into()),
     });
-    engine.symbol_registry.push((description, id));
+    engine.symbol_registry.push((description.into(), id));
     Ok(Value::Object(id))
 }
 
@@ -735,7 +735,7 @@ fn btoa(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
 
 fn atob(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     const BAD: &str = "InvalidCharacterError: The string to be decoded is not correctly encoded";
-    let mut text = text_argument(engine, args, 0)?;
+    let mut text = String::from(text_argument(engine, args, 0)?);
     text.retain(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
     if text.len() % 4 == 0 {
         let end = text.trim_end_matches('=').len();
@@ -880,7 +880,7 @@ fn error_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
     for (key, default) in [("name", "Error"), ("message", "")] {
         parts.push(match engine.read(&this, key)? {
             Value::Undefined => String::from(default),
-            value => engine.text_of(&value)?,
+            value => engine.text_of(&value)?.into(),
         });
     }
     parts.retain(|part| !part.is_empty());

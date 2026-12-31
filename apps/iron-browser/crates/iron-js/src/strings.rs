@@ -11,10 +11,11 @@ use core::cmp::Ordering;
 
 use crate::JsError;
 use crate::array::{integer, position};
+use crate::known::Known;
 use crate::regex::{Match, Regex};
 use crate::stdlib::{argument, constructor, fail, is_callable, make_array, text_argument};
 use crate::units;
-use crate::value::{Attr, ObjId, Object, Proto, Value, is_space};
+use crate::value::{Attr, ObjId, Object, Proto, Slot, Value, is_space};
 use crate::vm::{Engine, NativeFn};
 
 type Res = Result<Value, JsError>;
@@ -28,12 +29,59 @@ fn this_text(engine: &mut Engine, this: &Value) -> Result<Text, JsError> {
         Value::Undefined | Value::Null | Value::Tdz => {
             fail("TypeError: String.prototype method called on null or undefined")
         }
-        other => Ok(engine.text_of(other)?.into()),
+        other => engine.text_of(other),
     }
 }
 
-fn text(chars: &[char]) -> Value {
-    Value::str(&chars.iter().collect::<String>())
+/// One unit as a text.
+fn letter(c: char) -> Value {
+    Value::Str(Text::from(&*c.encode_utf8(&mut [0; 4])))
+}
+
+/// A text to search with patterns: its units apart when they are not bytes.
+struct Units {
+    text: Text,
+    chars: Option<Rc<[char]>>,
+}
+
+impl Units {
+    fn of(engine: &mut Engine, text: &Text) -> Units {
+        let chars = text.plain().is_none().then(|| engine.chars_of(text));
+        Units {
+            text: text.clone(),
+            chars,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.text.units_len()
+    }
+
+    fn find(&self, regex: &Regex, from: usize) -> Option<Match> {
+        let chars = self.chars.as_deref().unwrap_or(&[]);
+        regex.find_text(&self.text, chars, from)
+    }
+
+    fn cut(&self, from: usize, to: usize) -> Value {
+        Value::Str(self.text.slice_units(from, to))
+    }
+}
+
+/// The byte where `needle`, which is not empty, is in `text`.
+fn seek_bytes(text: &str, needle: &str) -> Option<usize> {
+    // The library's search prepares itself, which short needles do not repay.
+    if needle.len() > 16 || !needle.is_ascii() {
+        return text.find(needle);
+    }
+    let first = char::from(needle.as_bytes()[0]);
+    let mut from = 0;
+    loop {
+        from += text[from..].find(first)?;
+        if text.as_bytes()[from..].starts_with(needle.as_bytes()) {
+            return Some(from);
+        }
+        from += 1;
+    }
 }
 
 fn found(place: Option<usize>) -> Res {
@@ -65,7 +113,7 @@ fn search(text: &Text, needle: &str, from: usize) -> Option<usize> {
     if second {
         byte += text[byte..].chars().next()?.len_utf8();
     }
-    text[byte..].find(needle).map(|at| text.unit_of(byte + at))
+    seek_bytes(&text[byte..], needle).map(|at| text.unit_of(byte + at))
 }
 
 /// Whether the units of `text` from `at` on are those of `needle`.
@@ -77,14 +125,11 @@ fn sits_at(text: &Text, needle: &str, at: usize) -> bool {
 /// The first argument as text, shared when it is one already, so that what is
 /// cached about it lasts from call to call.
 fn shared_argument(engine: &mut Engine, args: &[Value]) -> Result<Text, JsError> {
-    match args.first() {
-        Some(Value::Str(text)) => Ok(text.clone()),
-        _ => Ok(text_argument(engine, args, 0)?.into()),
-    }
+    text_argument(engine, args, 0)
 }
 
 /// The needle of `includes` and company, which cannot be a regular expression.
-fn needle(engine: &mut Engine, args: &[Value]) -> Result<String, JsError> {
+fn needle(engine: &mut Engine, args: &[Value]) -> Result<Text, JsError> {
     if is_regexp(engine, &argument(args, 0))? {
         return fail("TypeError: First argument must not be a regular expression");
     }
@@ -97,9 +142,7 @@ fn char_at(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = this_text(engine, &this)?;
     let at = integer(engine, args, 0, 0.0)?;
     let found = (at >= 0.0).then(|| engine.char_at(&text, at as usize));
-    Ok(found
-        .flatten()
-        .map_or_else(|| Value::str(""), |c| self::text(&[c])))
+    Ok(found.flatten().map_or_else(|| Value::str(""), letter))
 }
 
 /// `charCodeAt` gives `NaN` past the end; `codePointAt`, `undefined`.
@@ -126,9 +169,7 @@ fn at(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let length = text.units_len() as f64;
     let index = if index < 0.0 { index + length } else { index };
     let found = (index >= 0.0).then(|| text.unit_at(index as usize));
-    Ok(found
-        .flatten()
-        .map_or(Value::Undefined, |c| self::text(&[c])))
+    Ok(found.flatten().map_or(Value::Undefined, letter))
 }
 
 /// A position clamped to the text; negative ones are the start.
@@ -173,7 +214,7 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    found(text[..end].rfind(&needle).map(|at| text.unit_of(at)))
+    found(text[..end].rfind(&*needle).map(|at| text.unit_of(at)))
 }
 
 fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -229,7 +270,7 @@ fn substr(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    if let Some(result) = delegate(engine, &this, args, "@@split")? {
+    if let Some(result) = delegate(engine, &this, args, Known::Split)? {
         return Ok(result);
     }
     let text = this_text(engine, &this)?;
@@ -246,7 +287,10 @@ fn split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
             .map(|c| Value::str(c.encode_utf8(&mut buffer)))
             .collect()
     } else if units::is_well_formed(&separator) {
-        text.split(&separator).take(limit).map(Value::str).collect()
+        text.split(&*separator)
+            .take(limit)
+            .map(|part| Value::Str(part.into()))
+            .collect()
     } else {
         let (mut parts, mut done) = (Vec::new(), 0);
         while parts.len() < limit {
@@ -282,24 +326,33 @@ fn trim<const START: bool, const END: bool>(engine: &mut Engine, this: Value, _:
     if rest.len() == text.len() {
         return Ok(Value::Str(text));
     }
-    Ok(Value::str(rest))
+    let start = rest.as_ptr() as usize - text.as_ptr() as usize;
+    Ok(Value::Str(text.part(start, start + rest.len())))
 }
 
 // ------------------------------------------------------------------ building
 
 fn lower(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    Ok(Value::str(&this_text(engine, &this)?.to_lowercase()))
+    let text = this_text(engine, &this)?;
+    if text.plain().is_some() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Ok(Value::Str(text));
+    }
+    Ok(Value::str(&text.to_lowercase()))
 }
 
 fn upper(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    Ok(Value::str(&this_text(engine, &this)?.to_uppercase()))
+    let text = this_text(engine, &this)?;
+    if text.plain().is_some() && !text.bytes().any(|b| b.is_ascii_lowercase()) {
+        return Ok(Value::Str(text));
+    }
+    Ok(Value::str(&text.to_uppercase()))
 }
 
 fn pad<const START: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = this_text(engine, &this)?;
     let wanted = integer(engine, args, 0, 0.0)?;
     let filler = match argument(args, 1) {
-        Value::Undefined => String::from(" "),
+        Value::Undefined => Text::from(" "),
         value => engine.text_of(&value)?,
     };
     let missing = wanted - text.units_len() as f64;
@@ -335,11 +388,15 @@ fn repeat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let mut text = String::from(&*this_text(engine, &this)?);
+    let mut text = this_text(engine, &this)?;
     for value in args {
-        text.push_str(&engine.text_of(value)?);
+        let more = engine.text_of(value)?;
+        text = match text.join(&more) {
+            Some(text) => text,
+            None => return fail("RangeError: Invalid string length"),
+        };
     }
-    Ok(Value::str(&text))
+    Ok(Value::Str(text))
 }
 
 fn itself(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
@@ -356,7 +413,7 @@ fn itself(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 fn iterate(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
     let text = this_text(engine, &this)?;
     let chars = engine.chars_of(&text);
-    let items = chars.iter().map(|c| self::text(&[*c])).collect();
+    let items = chars.iter().map(|c| letter(*c)).collect();
     Ok(engine.iterator_over(items))
 }
 
@@ -424,7 +481,7 @@ fn compose(bare: char, mark: char) -> Option<char> {
 fn normalize(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = this_text(engine, &this)?;
     let form = match argument(args, 0) {
-        Value::Undefined => String::from("NFC"),
+        Value::Undefined => Text::from("NFC"),
         value => engine.text_of(&value)?,
     };
     let (compatible, composed) = match form.as_str() {
@@ -475,7 +532,7 @@ fn normalize(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
             }
         }
     }
-    Ok(self::text(&out))
+    Ok(Value::str(&out.iter().collect::<String>()))
 }
 
 /// Kind of character and its letter, which decide first; then accent and case.
@@ -550,7 +607,7 @@ fn delegate(
     engine: &mut Engine,
     this: &Value,
     args: &[Value],
-    key: &str,
+    key: Known,
 ) -> Result<Option<Value>, JsError> {
     if this.is_nullish() {
         return fail("TypeError: String.prototype method called on null or undefined");
@@ -558,9 +615,14 @@ fn delegate(
     let Some(pattern @ Value::Object(_)) = args.first() else {
         return Ok(None);
     };
-    let method = engine.read(pattern, key)?;
+    let method = engine.read_known(pattern, key)?;
     if method.is_nullish() {
         return Ok(None);
+    }
+    // The page changed nothing: what the method would do in the end.
+    if let Some(native) = kept_native(engine, pattern, &method) {
+        let second = argument(args, 1);
+        return native(engine, pattern.clone(), &[this.clone(), second]).map(Some);
     }
     let mut passed = vec![this.clone()];
     passed.extend(args.get(1..).unwrap_or(&[]).iter().cloned());
@@ -572,9 +634,9 @@ fn delegate(
 /// `match`, `matchAll` and `search` of something that is not a pattern object.
 fn with_pattern<const HOW: u8>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (key, flags) = match HOW {
-        0 => ("@@match", ""),
-        1 => ("@@matchAll", "g"),
-        _ => ("@@search", ""),
+        0 => (Known::Match, ""),
+        1 => (Known::MatchAll, "g"),
+        _ => (Known::Search, ""),
     };
     if HOW == 1 {
         check_global(engine, args, "matchAll")?;
@@ -584,18 +646,18 @@ fn with_pattern<const HOW: u8>(engine: &mut Engine, this: Value, args: &[Value])
     }
     let text = this_text(engine, &this)?;
     let source = match argument(args, 0) {
-        Value::Undefined => String::new(),
+        Value::Undefined => Text::default(),
         value => engine.text_of(&value)?,
     };
     let regex = engine.make_regex(&source, flags)?;
-    let method = engine.read(&regex, key)?;
+    let method = engine.read_known(&regex, key)?;
     engine.call_function(method, regex, vec![Value::Str(text)])
 }
 
 fn check_global(engine: &mut Engine, args: &[Value], method: &str) -> Result<(), JsError> {
     let pattern = argument(args, 0);
     if is_regexp(engine, &pattern)? {
-        let flags = engine.read_known(&pattern, crate::known::Known::Flags)?;
+        let flags = engine.read_known(&pattern, Known::Flags)?;
         if flags.is_nullish() || !engine.text_of(&flags)?.contains('g') {
             return fail(format!(
                 "TypeError: String.prototype.{method} called with a non-global RegExp argument"
@@ -609,17 +671,16 @@ fn replace<const ALL: bool>(engine: &mut Engine, this: Value, args: &[Value]) ->
     if ALL {
         check_global(engine, args, "replaceAll")?;
     }
-    if let Some(result) = delegate(engine, &this, args, "@@replace")? {
+    if let Some(result) = delegate(engine, &this, args, Known::Replace)? {
         return Ok(result);
     }
     let text = this_text(engine, &this)?;
-    let needle: Vec<char> = units::units(&text_argument(engine, args, 0)?).collect();
+    let needle = text_argument(engine, args, 0)?;
     let replacement = Replacement::of(engine, args)?;
-    let chars = engine.chars_of(&text);
     let mut matches = Vec::new();
-    let mut from = 0;
-    while let Some(start) = seek(&chars, &needle, from) {
-        let end = start + needle.len();
+    let (size, mut from) = (units::count(&needle), 0);
+    while let Some(start) = search(&text, &needle, from) {
+        let end = start + size;
         matches.push(Match {
             start,
             end,
@@ -630,12 +691,13 @@ fn replace<const ALL: bool>(engine: &mut Engine, this: Value, args: &[Value]) ->
         }
         from = end.max(start + 1);
     }
-    substitute(engine, &text, &chars, &matches, &[], &replacement)
+    let subject = Units { text, chars: None };
+    substitute(engine, &subject, &matches, &[], &replacement)
 }
 
 enum Replacement {
     Function(Value),
-    Template(Vec<char>),
+    Template(Text),
 }
 
 impl Replacement {
@@ -644,33 +706,33 @@ impl Replacement {
         if is_callable(engine, &value) {
             return Ok(Replacement::Function(value));
         }
-        let template = engine.text_of(&value)?;
-        Ok(Replacement::Template(units::units(&template).collect()))
+        Ok(Replacement::Template(engine.text_of(&value)?))
     }
 }
 
 /// `text` with every match replaced.
 fn substitute(
     engine: &mut Engine,
-    text: &Text,
-    chars: &[char],
+    subject: &Units,
     matches: &[Match],
     names: &[(String, usize)],
     replacement: &Replacement,
 ) -> Res {
+    let text = &subject.text;
     if matches.is_empty() {
         return Ok(Value::Str(text.clone()));
     }
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
     for found in matches {
-        out.extend(&chars[done..found.start]);
+        text.push_units(done, found.start, &mut out);
         done = found.end;
         match replacement {
-            Replacement::Template(template) => expand(template, chars, found, names, &mut out),
+            Replacement::Template(template) => expand(template, text, found, names, &mut out),
             Replacement::Function(function) => {
-                let mut args = vec![self::text(&chars[found.start..found.end])];
-                args.extend(captures(chars, found));
+                let mut args = Vec::with_capacity(found.groups.len() + 4);
+                args.push(subject.cut(found.start, found.end));
+                args.extend(captures(subject, found));
                 args.push(Value::Number(found.start as f64));
                 args.push(Value::Str(text.clone()));
                 if !names.is_empty() {
@@ -684,13 +746,16 @@ fn substitute(
             return fail("RangeError: Invalid string length");
         }
     }
-    out.extend(&chars[done..]);
-    Ok(Value::str(&out))
+    text.push_units(done, text.units_len(), &mut out);
+    Ok(Value::Str(match units::joined(&out) {
+        Some(whole) => whole.into(),
+        None => out.into(),
+    }))
 }
 
-fn captures<'a>(chars: &'a [char], found: &'a Match) -> impl Iterator<Item = Value> + 'a {
+fn captures<'a>(subject: &'a Units, found: &'a Match) -> impl Iterator<Item = Value> + 'a {
     found.groups.iter().map(|group| match group {
-        Some((start, end)) => text(&chars[*start..*end]),
+        Some((start, end)) => subject.cut(*start, *end),
         None => Value::Undefined,
     })
 }
@@ -712,41 +777,36 @@ fn named(engine: &mut Engine, captures: &[Value], names: &[(String, usize)]) -> 
 }
 
 /// Writes a template, with its `$1`, `$&`, `$<name>` and the like.
-fn expand(
-    template: &[char],
-    chars: &[char],
-    found: &Match,
-    names: &[(String, usize)],
-    out: &mut String,
-) {
+fn expand(template: &str, text: &Text, found: &Match, names: &[(String, usize)], out: &mut String) {
     let mut rest = template;
-    while let Some(place) = rest.iter().position(|c| *c == '$') {
-        out.extend(&rest[..place]);
+    while let Some(place) = rest.find('$') {
+        out.push_str(&rest[..place]);
         rest = &rest[place + 1..];
-        let digit = |at: usize| rest.get(at).and_then(|c| c.to_digit(10));
-        let used = match rest.first() {
-            Some('$') => {
+        let bytes = rest.as_bytes();
+        let digit = |at: usize| bytes.get(at).and_then(|c| char::from(*c).to_digit(10));
+        let used = match bytes.first() {
+            Some(b'$') => {
                 out.push('$');
                 1
             }
-            Some('&') => {
-                out.extend(&chars[found.start..found.end]);
+            Some(b'&') => {
+                text.push_units(found.start, found.end, out);
                 1
             }
-            Some('`') => {
-                out.extend(&chars[..found.start]);
+            Some(b'`') => {
+                text.push_units(0, found.start, out);
                 1
             }
-            Some('\'') => {
-                out.extend(&chars[found.end..]);
+            Some(b'\'') => {
+                text.push_units(found.end, text.units_len(), out);
                 1
             }
-            Some('<') if !names.is_empty() => match rest.iter().position(|c| *c == '>') {
+            Some(b'<') if !names.is_empty() => match rest.find('>') {
                 Some(end) => {
-                    let wanted: String = rest[1..end].iter().collect();
+                    let wanted = &rest[1..end];
                     for (_, number) in names.iter().filter(|(name, _)| *name == wanted) {
                         if let Some(Some((from, to))) = found.groups.get(number - 1) {
-                            out.extend(&chars[*from..*to]);
+                            text.push_units(*from, *to, out);
                         }
                     }
                     end + 1
@@ -766,7 +826,7 @@ fn expand(
                 if used > 0
                     && let Some((from, to)) = found.groups[number - 1]
                 {
-                    out.extend(&chars[from..to]);
+                    text.push_units(from, to, out);
                 }
                 used
             }
@@ -776,7 +836,7 @@ fn expand(
         }
         rest = &rest[used..];
     }
-    out.extend(rest);
+    out.push_str(rest);
 }
 
 // -------------------------------------------------------------------- RegExp
@@ -829,8 +889,7 @@ fn advance(
 ) -> Result<Option<(Rc<Regex>, Match)>, JsError> {
     let (id, regex) = regex_of(engine, this)?;
     let from = last_index(engine, id, &regex)?;
-    let chars = engine.chars_of(text);
-    let found = regex.find_in(&chars, from);
+    let found = Units::of(engine, text).find(&regex, from);
     let place = found.as_ref().map_or(0, |found| found.end);
     set_last_index(engine, id, &regex, place)?;
     Ok(found.map(|found| (regex, found)))
@@ -852,9 +911,20 @@ fn result_of(engine: &mut Engine, regex: &Regex, text: &Text, found: &Match) -> 
         names => named(engine, &items[1..], names),
     };
     let result = make_array(engine, items);
-    engine.set_property_value(&result, "index", Value::Number(found.start as f64));
-    engine.set_property_value(&result, "input", Value::Str(text.clone()));
-    engine.set_property_value(&result, "groups", groups);
+    let values = [
+        Value::Number(found.start as f64),
+        Value::Str(text.clone()),
+        groups,
+    ];
+    if let Value::Object(id) = result {
+        for (key, value) in [Known::Index, Known::Input, Known::Groups]
+            .into_iter()
+            .zip(values)
+        {
+            let key = engine.known[key as usize].clone();
+            engine.heap_mut().add_to_array(id, &key, value);
+        }
+    }
     if regex.flags().contains('d') {
         let mut places = Vec::new();
         for range in core::iter::once(&Some((found.start, found.end))).chain(&found.groups) {
@@ -882,6 +952,8 @@ fn result_of(engine: &mut Engine, regex: &Regex, text: &Text, found: &Match) -> 
 pub(crate) struct Legacy {
     /// `%RegExp%`, the only receiver they accept.
     constructor: ObjId,
+    /// `exec` and the methods of [`KEPT`] as they were made.
+    kept: [Option<ObjId>; 5],
     input: Text,
     /// The text of the last match, which setting `input` leaves alone.
     text: Text,
@@ -941,7 +1013,21 @@ fn exec(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn test(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
+    if !engine.is_object(&this) {
+        return fail("TypeError: RegExp.prototype.test called on something that is no object");
+    }
     let text = shared_argument(engine, args)?;
+    if !is_untouched(engine, &this) {
+        let own = engine.read_known(&this, Known::Exec)?;
+        let same = matches!(own, Value::Object(id) if engine.legacy.kept[0] == Some(id));
+        if !same && is_callable(engine, &own) {
+            let result = engine.call_function(own, this, vec![Value::Str(text)])?;
+            if result != Value::Null && !engine.is_object(&result) {
+                return fail("TypeError: exec gave something that is no object");
+            }
+            return Ok(Value::Bool(result != Value::Null));
+        }
+    }
     Ok(Value::Bool(match advance(engine, &this, &text)? {
         Some((_, found)) => {
             remember(engine, text, found);
@@ -951,10 +1037,65 @@ fn test(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     }))
 }
 
+/// The native method behind each protocol method of `prelude/regexp.js`, in
+/// the order they are handed to [`keep`], after `exec`.
+const KEPT: [NativeFn; 4] = [regex_match, regex_replace, regex_search, regex_split];
+
+/// Remembers the functions a pattern starts with, to tell if a page put others.
+fn keep(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    for (kept, value) in args.iter().enumerate().take(5) {
+        if let Value::Object(id) = value {
+            engine.legacy.kept[kept] = Some(*id);
+            // Never collected, so that no other function has its number.
+            engine.pin(value.clone());
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+/// Whether a pattern has nothing of its own and the `exec` all start with.
+/// shortcut: flag getters replaced on the prototype go unnoticed.
+fn is_untouched(engine: &mut Engine, pattern: &Value) -> bool {
+    let Value::Object(id) = pattern else {
+        return false;
+    };
+    matches!(engine.heap().get(*id), Some(Object::RegExp { .. }))
+        && !engine.heap().has_extras(*id)
+        && has_kept(engine, Known::Exec, engine.legacy.kept[0])
+}
+
+/// Whether `RegExp.prototype[key]` is the function `kept`.
+fn has_kept(engine: &mut Engine, key: Known, kept: Option<ObjId>) -> bool {
+    kept.is_some()
+        && matches!(engine.known_slot(Proto::RegExp.id(), key),
+            Some(Slot::Data(Value::Object(id))) if Some(id) == kept)
+}
+
+/// What `method` of an untouched pattern comes down to.
+fn kept_native(engine: &mut Engine, pattern: &Value, method: &Value) -> Option<NativeFn> {
+    let Value::Object(method) = method else {
+        return None;
+    };
+    let kept = &engine.legacy.kept[1..];
+    let which = kept.iter().position(|kept| *kept == Some(*method))?;
+    if !is_untouched(engine, pattern) {
+        return None;
+    }
+    // Splitting makes another pattern, by way of the constructor.
+    if which == 3 {
+        let made_by = Some(engine.legacy.constructor);
+        let (_, regex) = regex_of(engine, pattern).ok()?;
+        if regex.is_sticky() || !has_kept(engine, Known::Constructor, made_by) {
+            return None;
+        }
+    }
+    Some(KEPT[which])
+}
+
 /// Every match of a global expression from `from`, or just the next one.
-fn matches(regex: &Regex, chars: &[char], mut from: usize) -> Vec<Match> {
+fn matches(regex: &Regex, subject: &Units, mut from: usize) -> Vec<Match> {
     let mut all = Vec::new();
-    while let Some(found) = regex.find_in(chars, from) {
+    while let Some(found) = subject.find(regex, from) {
         from = found.end + usize::from(found.start == found.end);
         all.push(found);
         if !regex.is_global() {
@@ -970,9 +1111,9 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
         return exec(engine, this, args);
     }
     let text = shared_argument(engine, args)?;
-    let chars = engine.chars_of(&text);
+    let subject = Units::of(engine, &text);
     set_last_index(engine, id, &regex, 0)?;
-    let mut found = matches(&regex, &chars, 0);
+    let mut found = matches(&regex, &subject, 0);
     let items: Vec<Value> = found
         .iter()
         .map(|found| Value::Str(text.slice_units(found.start, found.end)))
@@ -987,8 +1128,8 @@ fn regex_match(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 fn regex_search(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex) = regex_of(engine, &this)?;
     let text = shared_argument(engine, args)?;
-    let chars = engine.chars_of(&text);
-    found(regex.find_in(&chars, 0).map(|found| found.start))
+    let subject = Units::of(engine, &text);
+    found(subject.find(&regex, 0).map(|found| found.start))
 }
 
 fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -996,14 +1137,14 @@ fn regex_replace(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = shared_argument(engine, args)?;
     let replacement = Replacement::of(engine, args)?;
     let from = last_index(engine, id, &regex)?;
-    let chars = engine.chars_of(&text);
-    let mut all = matches(&regex, &chars, if regex.is_global() { 0 } else { from });
+    let subject = Units::of(engine, &text);
+    let mut all = matches(&regex, &subject, if regex.is_global() { 0 } else { from });
     let place = match all.last() {
         Some(found) if !regex.is_global() => found.end,
         _ => 0,
     };
     set_last_index(engine, id, &regex, place)?;
-    let result = substitute(engine, &text, &chars, &all, regex.names(), &replacement);
+    let result = substitute(engine, &subject, &all, regex.names(), &replacement);
     if let Some(last) = all.pop() {
         remember(engine, text, last);
     }
@@ -1014,36 +1155,36 @@ fn regex_split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let (_, regex) = regex_of(engine, &this)?;
     let text = shared_argument(engine, args)?;
     let limit = limit(engine, args)?;
-    let chars = engine.chars_of(&text);
+    let subject = Units::of(engine, &text);
     let mut parts = Vec::new();
     let (mut done, mut from) = (0, 0);
-    if chars.is_empty() && regex.find_in(&chars, 0).is_some() {
+    if subject.len() == 0 && subject.find(&regex, 0).is_some() {
         return Ok(make_array(engine, parts));
     }
-    while from < chars.len() && parts.len() < limit {
-        let Some(found) = regex.find_in(&chars, from) else {
+    while from < subject.len() && parts.len() < limit {
+        let Some(found) = subject.find(&regex, from) else {
             break;
         };
-        if found.start >= chars.len() {
+        if found.start >= subject.len() {
             break;
         }
         if found.end == done {
             from = found.start + 1;
             continue;
         }
-        parts.push(self::text(&chars[done..found.start]));
-        parts.extend(captures(&chars, &found));
+        parts.push(subject.cut(done, found.start));
+        parts.extend(captures(&subject, &found));
         done = found.end;
         from = done.max(found.start + usize::from(found.start == found.end));
     }
-    parts.push(self::text(&chars[done..]));
+    parts.push(subject.cut(done, subject.len()));
     parts.truncate(limit);
     Ok(make_array(engine, parts))
 }
 
 fn regex_text(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
-    let source = engine.read_known(&this, crate::known::Known::Source)?;
-    let flags = engine.read_known(&this, crate::known::Known::Flags)?;
+    let source = engine.read_known(&this, Known::Source)?;
+    let flags = engine.read_known(&this, Known::Flags)?;
     let (source, flags) = (engine.text_of(&source)?, engine.text_of(&flags)?);
     Ok(Value::str(&format!("/{source}/{flags}")))
 }
@@ -1074,11 +1215,11 @@ fn compile(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
             if flags != Value::Undefined {
                 return fail("TypeError: cannot give flags with a pattern object");
             }
-            (String::from(regex.source()), String::from(regex.flags()))
+            (Text::from(regex.source()), Text::from(regex.flags()))
         }
         _ => {
             let mut text = |value: &Value| match value {
-                Value::Undefined => Ok(String::new()),
+                Value::Undefined => Ok(Text::default()),
                 value => engine.text_of(value),
             };
             (text(&pattern)?, text(&flags)?)
@@ -1122,7 +1263,7 @@ fn is_regexp(engine: &mut Engine, value: &Value) -> Result<bool, JsError> {
     let Value::Object(id) = value else {
         return Ok(false);
     };
-    let matcher = engine.read_known(value, crate::known::Known::Match)?;
+    let matcher = engine.read_known(value, Known::Match)?;
     Ok(match matcher {
         Value::Undefined => matches!(engine.heap().get(*id), Some(Object::RegExp { .. })),
         matcher => matcher.truthy(),
@@ -1134,7 +1275,7 @@ fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let (pattern, flags) = (argument(args, 0), argument(args, 1));
     let alike = is_regexp(engine, &pattern)?;
     if alike && called && flags == Value::Undefined {
-        let made_by = engine.read_known(&pattern, crate::known::Known::Constructor)?;
+        let made_by = engine.read_known(&pattern, Known::Constructor)?;
         if made_by == Value::Object(engine.legacy.constructor) {
             return Ok(pattern);
         }
@@ -1156,9 +1297,9 @@ fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         ),
         // Something that says it is a pattern hands over its parts.
         None if alike => {
-            let source = engine.read_known(&pattern, crate::known::Known::Source)?;
+            let source = engine.read_known(&pattern, Known::Source)?;
             let flags = match flags {
-                Value::Undefined => engine.read_known(&pattern, crate::known::Known::Flags)?,
+                Value::Undefined => engine.read_known(&pattern, Known::Flags)?,
                 flags => flags,
             };
             (source, flags)
@@ -1166,7 +1307,7 @@ fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         None => (pattern, flags),
     };
     let mut text = |value: &Value| match value {
-        Value::Undefined => Ok(String::new()),
+        Value::Undefined => Ok(Text::default()),
         value => engine.text_of(value),
     };
     let (source, flags) = (text(&source)?, text(&flags)?);
@@ -1196,6 +1337,10 @@ fn make(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn from_char_code(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
+    if let [Value::Number(code)] = args {
+        let code = Value::Number(*code).to_uint32(engine.heap()) & 0xffff;
+        return Ok(letter(units::from_code(code)));
+    }
     let mut codes = Vec::with_capacity(args.len());
     for value in args {
         codes.push(Value::Number(engine.number_of(value)?).to_uint32(engine.heap()) & 0xffff);
@@ -1278,6 +1423,7 @@ const REGEX_METHODS: &[(&str, NativeFn)] = &[
     ("toString", regex_text),
     ("@@match", regex_match),
     ("$plain", plain),
+    ("$keep", keep),
     ("compile", compile),
     ("@@replace", regex_replace),
     ("@@search", regex_search),
