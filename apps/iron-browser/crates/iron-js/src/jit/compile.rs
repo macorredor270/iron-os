@@ -2360,6 +2360,7 @@ impl<'a> Compiler<'a> {
                 }
                 Op::GetField(idx) if can_fuse1 => {
                     let [fail, resume] = self.slow_label(ip, ip + 2, d, 1);
+                    let after = self.deopt_label(ip + 2, d - 1, STATUS_DEOPT);
                     let done = self.asm.label();
                     // The globals kept in registers are not in their object.
                     if self.promoted_globals.is_empty()
@@ -2385,6 +2386,9 @@ impl<'a> Compiler<'a> {
                     self.call_helper(offset_of!(JitHelpers, get_field) as i32);
                     self.asm.test32_rr(Reg::Rax, Reg::Rax);
                     self.asm.jcc(Cond::E, fail);
+                    // A getter that ran, and what comes next is not for here.
+                    self.asm.cmp32_r_imm(Reg::Rax, 0xff);
+                    self.asm.jcc(Cond::E, after);
                     self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.scratch_out());
                     self.asm
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 1), Reg::Rcx);
