@@ -1,10 +1,10 @@
 //! The object internal methods, `Proxy` (every trap, with the usual
 //! invariants) and `Reflect`.
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::JsError;
+use crate::units::Text;
 use crate::value::{Attr, Heap, ObjId, Object, Proto, Value};
 use crate::vm::{Engine, NativeFn, Unwind, type_error};
 
@@ -525,7 +525,7 @@ impl Engine {
     }
 
     /// Every own key, enumerable or not: names first, then symbols.
-    pub(crate) fn all_keys(&mut self, id: ObjId) -> Res<Vec<String>> {
+    pub(crate) fn all_keys(&mut self, id: ObjId) -> Res<Vec<Text>> {
         let Some((target, handler, trap)) = self.trap(id, "ownKeys")? else {
             self.ensure_prototype(id);
             let mut keys = self.heap().own_names(id, true);
@@ -562,7 +562,7 @@ impl Engine {
     }
 
     /// `Object.keys`: the enumerable ones.
-    pub(crate) fn enumerable_keys(&mut self, id: ObjId) -> Res<Vec<String>> {
+    pub(crate) fn enumerable_keys(&mut self, id: ObjId) -> Res<Vec<Text>> {
         if self.proxy(id).is_none() {
             return Ok(self.heap().own_keys(id));
         }
@@ -742,12 +742,12 @@ fn object(args: &[Value], index: usize) -> Res<ObjId> {
     }
 }
 
-fn key(engine: &mut Engine, args: &[Value]) -> Res<String> {
+fn key(engine: &mut Engine, args: &[Value]) -> Res<Text> {
     engine.key_of(&arg(args, 1))
 }
 
 /// Texts have properties too: `Object.keys("ab")`.
-pub(crate) fn names_of(engine: &mut Engine, value: &Value, hidden: bool) -> Res<Vec<String>> {
+pub(crate) fn names_of(engine: &mut Engine, value: &Value, hidden: bool) -> Res<Vec<Text>> {
     Ok(match value {
         Value::Object(id) if hidden => engine
             .all_keys(*id)?
@@ -757,8 +757,8 @@ pub(crate) fn names_of(engine: &mut Engine, value: &Value, hidden: bool) -> Res<
         Value::Object(id) => engine.enumerable_keys(*id)?,
         Value::Undefined | Value::Null => return Err(type_error("expected an object")),
         Value::Str(text) => (0..crate::units::count(text))
-            .map(|index| alloc::format!("{index}"))
-            .chain(hidden.then(|| String::from("length")))
+            .map(crate::value::index_text)
+            .chain(hidden.then(|| Text::from("length")))
             .collect(),
         _ => Vec::new(),
     })

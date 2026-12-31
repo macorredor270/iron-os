@@ -28,7 +28,7 @@ fn this_text(engine: &mut Engine, this: &Value) -> Result<Text, JsError> {
         Value::Undefined | Value::Null | Value::Tdz => {
             fail("TypeError: String.prototype method called on null or undefined")
         }
-        other => Ok(engine.text_of(other)?.into()),
+        other => engine.text_of(other),
     }
 }
 
@@ -77,14 +77,11 @@ fn sits_at(text: &Text, needle: &str, at: usize) -> bool {
 /// The first argument as text, shared when it is one already, so that what is
 /// cached about it lasts from call to call.
 fn shared_argument(engine: &mut Engine, args: &[Value]) -> Result<Text, JsError> {
-    match args.first() {
-        Some(Value::Str(text)) => Ok(text.clone()),
-        _ => Ok(text_argument(engine, args, 0)?.into()),
-    }
+    text_argument(engine, args, 0)
 }
 
 /// The needle of `includes` and company, which cannot be a regular expression.
-fn needle(engine: &mut Engine, args: &[Value]) -> Result<String, JsError> {
+fn needle(engine: &mut Engine, args: &[Value]) -> Result<Text, JsError> {
     if is_regexp(engine, &argument(args, 0))? {
         return fail("TypeError: First argument must not be a regular expression");
     }
@@ -173,7 +170,7 @@ fn last_index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    found(text[..end].rfind(&needle).map(|at| text.unit_of(at)))
+    found(text[..end].rfind(&*needle).map(|at| text.unit_of(at)))
 }
 
 fn includes(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -246,7 +243,10 @@ fn split(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
             .map(|c| Value::str(c.encode_utf8(&mut buffer)))
             .collect()
     } else if units::is_well_formed(&separator) {
-        text.split(&separator).take(limit).map(Value::str).collect()
+        text.split(&*separator)
+            .take(limit)
+            .map(|part| Value::Str(part.into()))
+            .collect()
     } else {
         let (mut parts, mut done) = (Vec::new(), 0);
         while parts.len() < limit {
@@ -299,7 +299,7 @@ fn pad<const START: bool>(engine: &mut Engine, this: Value, args: &[Value]) -> R
     let text = this_text(engine, &this)?;
     let wanted = integer(engine, args, 0, 0.0)?;
     let filler = match argument(args, 1) {
-        Value::Undefined => String::from(" "),
+        Value::Undefined => Text::from(" "),
         value => engine.text_of(&value)?,
     };
     let missing = wanted - text.units_len() as f64;
@@ -335,11 +335,15 @@ fn repeat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 }
 
 fn concat(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
-    let mut text = String::from(&*this_text(engine, &this)?);
+    let mut text = this_text(engine, &this)?;
     for value in args {
-        text.push_str(&engine.text_of(value)?);
+        let more = engine.text_of(value)?;
+        text = match text.join(&more) {
+            Some(text) => text,
+            None => return fail("RangeError: Invalid string length"),
+        };
     }
-    Ok(Value::str(&text))
+    Ok(Value::Str(text))
 }
 
 fn itself(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
@@ -424,7 +428,7 @@ fn compose(bare: char, mark: char) -> Option<char> {
 fn normalize(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let text = this_text(engine, &this)?;
     let form = match argument(args, 0) {
-        Value::Undefined => String::from("NFC"),
+        Value::Undefined => Text::from("NFC"),
         value => engine.text_of(&value)?,
     };
     let (compatible, composed) = match form.as_str() {
@@ -584,7 +588,7 @@ fn with_pattern<const HOW: u8>(engine: &mut Engine, this: Value, args: &[Value])
     }
     let text = this_text(engine, &this)?;
     let source = match argument(args, 0) {
-        Value::Undefined => String::new(),
+        Value::Undefined => Text::default(),
         value => engine.text_of(&value)?,
     };
     let regex = engine.make_regex(&source, flags)?;
@@ -1074,11 +1078,11 @@ fn compile(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
             if flags != Value::Undefined {
                 return fail("TypeError: cannot give flags with a pattern object");
             }
-            (String::from(regex.source()), String::from(regex.flags()))
+            (Text::from(regex.source()), Text::from(regex.flags()))
         }
         _ => {
             let mut text = |value: &Value| match value {
-                Value::Undefined => Ok(String::new()),
+                Value::Undefined => Ok(Text::default()),
                 value => engine.text_of(value),
             };
             (text(&pattern)?, text(&flags)?)
@@ -1166,7 +1170,7 @@ fn make_regexp(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         None => (pattern, flags),
     };
     let mut text = |value: &Value| match value {
-        Value::Undefined => Ok(String::new()),
+        Value::Undefined => Ok(Text::default()),
         value => engine.text_of(value),
     };
     let (source, flags) = (text(&source)?, text(&flags)?);

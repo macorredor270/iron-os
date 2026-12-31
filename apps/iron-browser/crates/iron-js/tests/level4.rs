@@ -23,7 +23,7 @@ fn attributes_gate_writing_reading_and_deleting() {
 
     // Ordinary properties can be listed and removed.
     heap.set_property(id, "b", Value::Number(3.0));
-    assert_eq!(heap.own_keys(id), vec![String::from("b")]);
+    assert_eq!(*heap.own_keys(id)[0], *"b");
     assert!(heap.delete_property(id, "b"));
     assert_eq!(heap.get_property(id, "b"), Value::Undefined);
 }
@@ -45,7 +45,7 @@ fn prototype_chain_is_followed() {
     // Own properties win over the prototype.
     heap.set_property(child, "legs", Value::Number(2.0));
     assert_eq!(heap.get_property(child, "legs"), Value::Number(2.0));
-    assert!(heap.own_keys(child) == vec![String::from("legs")]);
+    assert_eq!(*heap.own_keys(child)[0], *"legs");
 }
 
 #[test]

@@ -491,7 +491,7 @@ fn segmenter_segment(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let data = expect::<Segmenter>(engine, &this, "Segmenter")?;
     let text = engine.text_of(&argument(args, 0))?;
     let segments = Segments {
-        text,
+        text: text.into(),
         granularity: data.granularity.clone(),
     };
     Ok(make(engine, "Segments", segments))
@@ -698,7 +698,7 @@ fn display_names(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 fn display_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let data = expect::<DisplayNames>(engine, &this, "DisplayNames")?;
-    let code = engine.text_of(&argument(args, 0))?;
+    let code = String::from(engine.text_of(&argument(args, 0))?);
     let es = data.locale.es();
     let invalid = || fail(format!("RangeError: invalid code: {code}"));
     let (code, table) = match data.kind.as_str() {

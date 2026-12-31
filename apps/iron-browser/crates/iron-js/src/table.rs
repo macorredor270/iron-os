@@ -102,8 +102,7 @@ impl Entries {
     /// Drops the removed entries and makes the table again.
     fn rebuild(&mut self) {
         if self.live < self.list.len() {
-            self.list
-                .retain(|entry| !matches!(entry.key, Value::Tdz));
+            self.list.retain(|entry| !matches!(entry.key, Value::Tdz));
         }
         self.first = 0;
         self.table = Vec::new();

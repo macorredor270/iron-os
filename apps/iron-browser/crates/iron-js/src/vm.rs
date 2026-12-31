@@ -26,7 +26,7 @@ use crate::math;
 use crate::units;
 use crate::value::{
     ALL, Attr, Fields, Heap, IterState, Link, MAX_ARRAY, ObjId, Object, Part, Proto, ScopeEnv,
-    Slot, Value, int32, loose_equals, strict_equals,
+    Slot, Value, index_text, int32, loose_equals, strict_equals,
 };
 
 /// Steps a call costs.
@@ -847,7 +847,7 @@ impl Engine {
                 "$iron_eval_in",
                 "$iron_eval_vars",
             ]
-            .map(String::from),
+            .map(Text::from),
         );
         for name in names {
             if self.heap.attributes(object, &name).is_none() {
@@ -2502,7 +2502,11 @@ impl Engine {
     ) -> Result<(), Unwind> {
         let (value, object) = (frame.pop(), frame.pop());
         let name = text(chunk, index)?;
-        if !self.set_property(&object, &name, value.clone())? && strict {
+        if let Value::Object(id) = object
+            && let Some(setter) = self.heap.fast_setter(id, &name)
+        {
+            self.call_value(setter, object, vec![value.clone()])?;
+        } else if !self.set_property(&object, &name, value.clone())? && strict {
             return Err(type_error(&alloc::format!(
                 "cannot assign to read-only property `{}`",
                 &*name
@@ -2721,7 +2725,7 @@ impl Engine {
                 let (value, key) = (frame.pop(), frame.pop());
                 let key = self.key_of(&key)?;
                 let object = frame.top_object()?;
-                self.heap.define(object, &key, value, Attr::data());
+                self.heap.define_text(object, &key, value, Attr::data());
             }
             Op::ObjectProto => {
                 let prototype = frame.pop();
@@ -2923,7 +2927,7 @@ impl Engine {
                 };
                 let key = match key {
                     Value::Str(name) => name,
-                    key => Text::from(self.key_of(&key)?),
+                    key => self.key_of(&key)?,
                 };
                 let value = self.get_through(parent, &key, &this)?;
                 frame.push(value);
@@ -3105,7 +3109,7 @@ impl Engine {
                         {
                             prim
                         }
-                        _ => Value::str(&prim.to_property_key(&self.heap)),
+                        _ => Value::Str(prim.to_property_key(&self.heap)),
                     };
                     frame.push(converted);
                 }
@@ -3226,9 +3230,9 @@ impl Engine {
 
     // --------------------------------------------------------------- globals
 
-    fn cache_global(&self, chunk: &Chunk, index: u32, name: &str) {
+    fn cache_global(&self, chunk: &Chunk, index: u32, name: &Text) {
         if let Some(site) = chunk.hits.get(index as usize)
-            && !self.lexicals.contains_key(name)
+            && !self.lexicals.contains_key(&**name)
         {
             self.heap
                 .learn_global(self.global_object, name, &site.hit, self.lexical_stamp);
@@ -3312,8 +3316,8 @@ impl Engine {
         }
         let name = match key {
             Value::Str(name) => name.clone(),
-            _ if object.is_nullish() => Text::from(key.to_property_key(&self.heap)),
-            _ => Text::from(self.key_of(key)?),
+            _ if object.is_nullish() => key.to_property_key(&self.heap),
+            _ => self.key_of(key)?,
         };
         let value = self.get_property(object, &name)?;
         if value == Value::Undefined {
@@ -3354,6 +3358,26 @@ impl Engine {
         }
         let key = self.key_of(key)?;
         self.set_property(object, &key, value)
+    }
+
+    /// [`Engine::read_text`] for built-ins.
+    pub(crate) fn read_plain(&mut self, object: &Value, key: &Text) -> Result<Value, JsError> {
+        self.read_text(object, key)
+            .map_err(|unwind| self.js_error(unwind))
+    }
+
+    /// [`Engine::get_property`], through the cache when it can.
+    pub(crate) fn read_text(&mut self, object: &Value, key: &Text) -> Result<Value, Unwind> {
+        if let Value::Object(id) = object {
+            match self.heap.fast_get(*id, key) {
+                Some(Slot::Data(value)) => return Ok(value),
+                Some(Slot::Accessor(Some(getter))) => {
+                    return self.call_value(getter, object.clone(), Vec::new());
+                }
+                _ => {}
+            }
+        }
+        self.get_property(object, key)
     }
 
     pub(crate) fn get_property(&mut self, object: &Value, key: &str) -> Result<Value, Unwind> {
@@ -3594,28 +3618,28 @@ impl Engine {
                 keys.extend(self.heap.own_symbols(*id, false));
                 keys
             }
-            Value::Str(text) => (0..units::count(text)).map(|i| i.to_string()).collect(),
+            Value::Str(text) => (0..units::count(text)).map(index_text).collect(),
             _ => return Ok(()),
         };
         for key in keys {
-            let value = self.get_property(source, &key)?;
-            self.heap.define(target, &key, value, Attr::data());
+            let value = self.read_text(source, &key)?;
+            self.heap.define_text(target, &key, value, Attr::data());
         }
         Ok(())
     }
 
     /// `Object.keys`, for built-ins.
-    pub(crate) fn keys_of(&mut self, id: ObjId) -> Result<Vec<String>, JsError> {
+    pub(crate) fn keys_of(&mut self, id: ObjId) -> Result<Vec<Text>, JsError> {
         self.enumerable_keys(id)
             .map_err(|unwind| self.js_error(unwind))
     }
 
     /// What `for…in` visits: own keys, then those the prototypes add.
-    fn for_in_keys(&mut self, source: &Value) -> Result<Vec<String>, Unwind> {
+    fn for_in_keys(&mut self, source: &Value) -> Result<Vec<Text>, Unwind> {
         let id = match source {
             Value::Object(id) => *id,
             Value::Str(text) => {
-                return Ok((0..units::count(text)).map(|i| i.to_string()).collect());
+                return Ok((0..units::count(text)).map(index_text).collect());
             }
             _ => return Ok(Vec::new()),
         };
@@ -4133,8 +4157,7 @@ impl Engine {
 
     #[cfg(jit)]
     pub(crate) fn jit_destructure_fast(&self, id: ObjId) -> bool {
-        let lists = Proto::ListIterator.id();
-        self.heap.get_property(lists, "next") == self.heap.get_property(lists, "$!next")
+        self.heap.steps_as_built()
             && matches!(self.heap.get(id), Some(Object::Array(_)))
             && self.is_plain_list(id)
     }
@@ -4154,8 +4177,8 @@ impl Engine {
     }
 
     #[cfg(jit)]
-    pub(crate) fn jit_define_prop(&mut self, obj: ObjId, key: &str, value: Value) {
-        self.heap.define(obj, key, value, Attr::data());
+    pub(crate) fn jit_define_prop(&mut self, obj: ObjId, key: &Text, value: Value) {
+        self.heap.define_text(obj, key, value, Attr::data());
     }
 
     #[cfg(jit)]
@@ -5305,12 +5328,6 @@ impl Engine {
         Ok(self.heap.alloc(Object::Iterator(state)))
     }
 
-    /// Whether `Array.prototype[Symbol.iterator]` is still `values`.
-    fn iterates_as_built(&self) -> bool {
-        let array = Proto::Array.id();
-        self.heap.get_property(array, "@@iterator") == self.heap.get_property(array, "$!values")
-    }
-
     /// Whether the array has no `@@iterator` of its own but the built-in one.
     fn keeps_iterator(&self, id: ObjId) -> bool {
         self.heap.attributes(id, "@@iterator").is_none()
@@ -5420,8 +5437,7 @@ impl Engine {
     }
 
     fn destructure_open(&mut self, source: Value) -> Result<Value, Unwind> {
-        let lists = Proto::ListIterator.id();
-        if self.heap.get_property(lists, "next") != self.heap.get_property(lists, "$!next") {
+        if !self.heap.steps_as_built() {
             // A page's own `next` is called, for arrays and all.
             let iterator = self.open_iterator(&source)?;
             let next = self.get_known(&iterator, Known::Next)?;
@@ -5439,8 +5455,11 @@ impl Engine {
 
     /// Whether an array is iterated by the built-in, unchanged.
     fn is_plain_list(&self, id: ObjId) -> bool {
+        if !self.heap.has_extras(id) && matches!(self.heap.get(id), Some(Object::Array(_))) {
+            return self.heap.iterates_as_built();
+        }
         (self.heap.prototype(id) == Some(Proto::Array.id()) || self.heap.is_arguments(id))
-            && self.iterates_as_built()
+            && self.heap.iterates_as_built()
             && self.keeps_iterator(id)
     }
 
@@ -5605,7 +5624,10 @@ impl Engine {
     }
 
     /// `ToString`, for operators and built-ins.
-    pub(crate) fn text_of(&mut self, value: &Value) -> Result<String, JsError> {
+    pub(crate) fn text_of(&mut self, value: &Value) -> Result<Text, JsError> {
+        if let Value::Str(text) = value {
+            return Ok(text.clone());
+        }
         let value = self
             .to_primitive(value, Hint::Text)
             .map_err(|unwind| self.js_error(unwind))?;
@@ -5613,7 +5635,10 @@ impl Engine {
             let message = "TypeError: cannot convert a Symbol to a string";
             return Err(JsError::new(message, 0, 0));
         }
-        Ok(value.to_js_string(&self.heap))
+        Ok(match value {
+            Value::Str(text) => text,
+            value => value.to_js_string(&self.heap).into(),
+        })
     }
 
     /// `ToNumber`, for operators and built-ins.
@@ -5643,7 +5668,10 @@ impl Engine {
     }
 
     /// The property name a value stands for.
-    pub(crate) fn key_of(&mut self, value: &Value) -> Result<String, Unwind> {
+    pub(crate) fn key_of(&mut self, value: &Value) -> Result<Text, Unwind> {
+        if let Value::Str(text) = value {
+            return Ok(text.clone());
+        }
         Ok(self
             .to_primitive(value, Hint::Text)?
             .to_property_key(&self.heap))

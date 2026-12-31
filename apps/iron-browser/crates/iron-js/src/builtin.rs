@@ -196,7 +196,7 @@ pub(crate) fn choice(
             "RangeError: invalid value {text} for option {name}"
         ));
     }
-    Ok(Some(text))
+    Ok(Some(text.into()))
 }
 
 pub(crate) fn array(engine: &mut Engine, values: Vec<Value>) -> Value {

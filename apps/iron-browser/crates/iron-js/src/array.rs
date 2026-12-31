@@ -9,6 +9,7 @@ use crate::JsError;
 use crate::known::Known;
 use crate::object::write;
 use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
+use crate::units::Text;
 use crate::value::{IterState, Object, Part, Proto, Slot, Value, same_value_zero, strict_equals};
 use crate::vm::{Engine, NativeFn};
 
@@ -1200,7 +1201,7 @@ fn join_items(engine: &mut Engine, this: &Value, separator: &str) -> Result<Stri
 
 fn join(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let separator = match argument(args, 0) {
-        Value::Undefined => String::from(","),
+        Value::Undefined => Text::from(","),
         value => engine.text_of(&value)?,
     };
     joined(engine, &this, &separator)

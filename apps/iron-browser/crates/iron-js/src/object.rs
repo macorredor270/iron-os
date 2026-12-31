@@ -2,13 +2,13 @@
 //! intercept are in [`crate::proxy`].
 
 use alloc::format;
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::JsError;
 use crate::proxy::names_of;
 use crate::stdlib::{argument, constructor, fail, make_array};
+use crate::units::Text;
 use crate::value::{Attr, ObjId, Object, Proto, Value, strict_equals};
 use crate::vm::{Engine, NativeFn};
 
@@ -53,7 +53,7 @@ fn make(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
 
 // -------------------------------------------------------------------- statics
 
-fn own_names(engine: &mut Engine, value: &Value) -> Result<Vec<String>, JsError> {
+fn own_names(engine: &mut Engine, value: &Value) -> Result<Vec<Text>, JsError> {
     names_of(engine, value, false).map_err(|unwind| engine.js_error(unwind))
 }
 
@@ -71,7 +71,7 @@ fn entries(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     let mut out = Vec::new();
     for name in own_names(engine, &source)? {
         let value = engine.read(&source, &name)?;
-        out.push(make_array(engine, vec![Value::str(&name), value]));
+        out.push(make_array(engine, vec![Value::Str(name), value]));
     }
     Ok(make_array(engine, out))
 }
@@ -127,13 +127,13 @@ fn from_entries(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         let key = engine.read(&pair, "0")?;
         let value = engine.read(&pair, "1")?;
         let key = key_of(engine, &key)?;
-        engine.heap_mut().define(id, &key, value, Attr::data());
+        engine.heap_mut().define_text(id, &key, value, Attr::data());
         Ok(())
     })?;
     Ok(Value::Object(id))
 }
 
-fn key_of(engine: &mut Engine, value: &Value) -> Result<String, JsError> {
+fn key_of(engine: &mut Engine, value: &Value) -> Result<Text, JsError> {
     engine
         .key_of(value)
         .map_err(|unwind| engine.js_error(unwind))

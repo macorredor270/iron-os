@@ -241,6 +241,10 @@ fn step(bytes: &[u8], at: usize) -> (usize, usize) {
 }
 
 impl Text {
+    pub fn as_str(&self) -> &str {
+        self
+    }
+
     #[inline(always)]
     fn data(&self) -> &Data {
         // SAFETY: counted by this text, so it is there.
@@ -767,6 +771,30 @@ impl From<&str> for Text {
             return Text::small(text, "");
         }
         Text::from(String::from(text))
+    }
+}
+
+impl From<Text> for String {
+    fn from(text: Text) -> String {
+        text.into_string(0)
+    }
+}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        self.size() == other.len() && **self == *other
+    }
+}
+
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        *self == **other
+    }
+}
+
+impl core::borrow::Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        self
     }
 }
 

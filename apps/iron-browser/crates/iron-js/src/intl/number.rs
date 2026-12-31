@@ -766,7 +766,7 @@ impl NumberFormat {
             notation,
             compact_long,
             sign: sign.unwrap_or("auto".into()),
-            grouping,
+            grouping: grouping.into(),
             min_integer,
             fraction,
             significant,
