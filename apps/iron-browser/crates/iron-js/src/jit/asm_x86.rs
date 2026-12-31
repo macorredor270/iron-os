@@ -5,7 +5,7 @@
 //!
 //! - `RBP`, `RSP`, `RBX`, `R12`, `R13`: `ebp`, `esp`, `ebx`, `esi`, `edi`. They
 //!   hold addresses, so 32 bits are all of them.
-//! - `R14`, `R15`: a word of the frame each.
+//! - `R14`, `R15`: a word each, where `ebp` points.
 //! - `RAX`, `RCX`, `RDX`: `eax`, `ecx`, `edx` while they hold 32 bits.
 //! - All of the scratch registers also have a home, eight bytes of the frame
 //!   below what the compiler reserved.
@@ -16,7 +16,8 @@
 //! copied from a value are *wide*, and stay in an XMM register or in the home,
 //! since two 32-bit halves would be slow to read back as one number. Constants
 //! and addresses in the frame are only written down when something needs them,
-//! which for arguments is the call itself.
+//! which for arguments is the call itself; a constant address is best left in
+//! `RSI`, `RDI` or above, as it then costs nothing to read through.
 //!
 //! # Rules for the compiler
 //!
@@ -29,14 +30,16 @@
 //! - A result of a call is narrow, except to a `movq_x_r` or `mov_mem_r` of
 //!   `RAX` that comes right after it.
 //! - Across a label a register keeps its value only if it was narrow, or wide,
-//!   on every way there. Nothing survives a `fresh_label`, which costs less.
+//!   on every way there; from `RSI` on, also only if it was not another constant.
+//!   Nothing survives a `fresh_label`, which costs less.
 //! - `add`, `sub`, `cmp` and `test` of a narrow register work on 32 bits.
 //! - What cannot be encoded makes [`Asm::finish`] return `None`, and the code
 //!   stays interpreted; the tests stop at it instead.
 //!
 //! # A new method
 //!
-//! 1. Get the sources: `low(r)` is a physical register with the low 32 bits,
+//! 1. Get the sources: `base(r, disp)` is an address, `low(r)` a physical
+//!    register with the low 32 bits,
 //!    `xsrc(x)` an SSE operand, `xload(p, r)` puts 64 bits in an XMM register.
 //! 2. Get the destination: `out(r)` or `xout(x)` is where to write it. For an
 //!    operation that also reads its destination, `place(r)` comes first.
@@ -135,9 +138,10 @@ const SCRATCH: [Reg; 9] = [
     Reg::R11,
 ];
 
+/// In place of a register: the address is all in the displacement.
+const NONE: u8 = 0xff;
+
 // The frame below what the compiler reserved, as distances down from there.
-const R14_AT: i32 = 4;
-const R15_AT: i32 = 8;
 const HOMES_AT: i32 = 16;
 const XMMS_AT: i32 = 88;
 const SAVED_AT: i32 = 108;
@@ -198,14 +202,13 @@ enum Loc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label(usize);
 
-/// Where a label is and which registers have a value there, as sets.
 #[derive(Clone, Copy, Default)]
 struct Target {
     at: Option<usize>,
     fresh: bool,
-    reached: bool,
-    low: u16,
-    wide: u16,
+    /// Which of `states` has what the scratch registers hold there, once
+    /// something goes there.
+    state: Option<u32>,
 }
 
 struct Fixup {
@@ -216,9 +219,16 @@ struct Fixup {
 pub struct Asm {
     code: Vec<u8>,
     labels: Vec<Target>,
+    states: Vec<[Val; SCRATCH.len()]>,
     fixups: Vec<Fixup>,
     /// Bytes the compiler reserved below `ebp`.
     frame: i32,
+    /// Words from `ebp` up to the return address.
+    pushed: i32,
+    /// `R14` and `R15` are in this frame, not in that of the caller.
+    keeps: bool,
+    /// `ebp` is the caller's again.
+    left: bool,
     vals: [Val; 16],
     flags: Flags,
     /// Whether anything gets to the next instruction.
@@ -256,16 +266,17 @@ fn own(r: Reg) -> Option<u8> {
 impl Asm {
     pub fn new() -> Asm {
         let mut vals = [Val::Dead; 16];
-        // Above `ebp`: padding, four saved registers and the return address.
-        vals[Reg::Rdi as usize] = Val::Arg(32);
-        vals[Reg::Rsi as usize] = Val::Arg(36);
         vals[Reg::R14 as usize] = Val::Low;
         vals[Reg::R15 as usize] = Val::Low;
         Asm {
             code: Vec::with_capacity(1024),
             labels: Vec::new(),
+            states: Vec::new(),
             fixups: Vec::new(),
             frame: 0,
+            pushed: 0,
+            keeps: false,
+            left: false,
             vals,
             flags: Flags::Lost,
             reachable: true,
@@ -292,24 +303,23 @@ impl Asm {
     }
 
     pub fn bind(&mut self, label: Label) {
-        if self.reachable {
+        let target = self.labels[label.0];
+        if self.reachable && !target.fresh {
+            if target.state.is_none() {
+                // A loop: what is constant now may not be the next time.
+                self.flush(true);
+            }
             self.reach(label);
         }
         let target = &mut self.labels[label.0];
         target.at = Some(self.code.len());
-        let target = *target;
-        for r in SCRATCH {
-            let bit = 1 << r as u16;
-            self.vals[r as usize] = if target.low & bit != 0 {
-                Val::Low
-            } else if target.wide & bit != 0 {
-                Val::Wide
-            } else {
-                Val::Dead
-            };
+        let state = target.state.map(|state| self.states[state as usize]);
+        self.reachable |= target.fresh || state.is_some();
+        let state = state.unwrap_or([Val::Dead; SCRATCH.len()]);
+        for (r, val) in SCRATCH.into_iter().zip(state) {
+            self.vals[r as usize] = val;
         }
         self.flags = Flags::Lost;
-        self.reachable |= target.fresh || target.reached;
     }
 
     pub fn finish(mut self) -> Option<Vec<u8>> {
@@ -351,6 +361,10 @@ impl Asm {
 
     /// ModRM and what follows it for `[base + disp]`.
     fn mem(&mut self, reg: u8, base: u8, disp: i32) {
+        if base == NONE {
+            self.byte(reg << 3 | 5);
+            return self.imm32(disp);
+        }
         let short = i8::try_from(disp);
         let mode = match short {
             Ok(0) if base != EBP => 0,
@@ -422,15 +436,14 @@ impl Asm {
     // ----------------------------------------------------------- registers
 
     fn home(&self, r: Reg) -> i32 {
-        let at = match r {
-            Reg::R14 => R14_AT,
-            Reg::R15 => R15_AT,
+        match r {
+            Reg::R14 => 0,
+            Reg::R15 => 4,
             _ => {
                 let at = SCRATCH.iter().position(|s| *s == r).unwrap_or(0);
-                HOMES_AT + 8 * at as i32
+                -(self.frame + HOMES_AT + 8 * at as i32)
             }
-        };
-        -(self.frame + at)
+        }
     }
 
     fn val(&self, r: Reg) -> Val {
@@ -511,6 +524,11 @@ impl Asm {
                     Some(at) => self.op(0x8b, p, Loc::Frame(at)),
                     None => self.copy(p, from),
                 },
+                None if matches!(r, Reg::R14 | Reg::R15) && !self.keeps => {
+                    self.op(0x8b, p, Loc::Frame(0));
+                    self.byte(0x8b);
+                    self.mem(p, p, self.home(r));
+                }
                 None => self.op(0x8b, p, Loc::Frame(self.home(r))),
             },
             Val::Wide => self.op(0x8b, p, Loc::Frame(self.home(r))),
@@ -556,6 +574,15 @@ impl Asm {
         };
         self.used |= 1 << p;
         p
+    }
+
+    /// The address `r + disp` as a physical register and what to add.
+    fn base(&mut self, r: Reg, disp: i32) -> (u8, i32) {
+        match self.val(r) {
+            Val::Imm(at) => (NONE, (at as i32).wrapping_add(disp)),
+            Val::Frame(at) => (EBP, at + disp),
+            _ => (self.low(r), disp),
+        }
     }
 
     /// Where the low 32 bits of `r` can be read and written. Its upper half is
@@ -609,40 +636,46 @@ impl Asm {
     fn put(&mut self, r: Reg, p: u8) {
         if pinned(r).is_none() {
             if own(r).is_none() {
+                if matches!(r, Reg::R14 | Reg::R15) && !self.keeps {
+                    self.fail("the caller's register is written");
+                }
                 self.op(0x89, p, Loc::Frame(self.home(r)));
             }
             self.set(r, Val::Low);
         }
     }
 
-    /// Writes down what every register holds, where a label expects it. Leaves
-    /// the flags alone.
-    fn flush(&mut self) {
+    /// Writes down what the registers hold, where a label expects it. Leaves the
+    /// flags alone, and constants too unless `all`.
+    fn flush(&mut self, all: bool) {
         self.settle_result();
         for r in SCRATCH {
             let home = self.home(r);
             let val = self.vals[r as usize];
-            self.vals[r as usize] = match val {
-                Val::Dead | Val::Low | Val::Wide => continue,
-                Val::Xmm(x) => {
+            self.vals[r as usize] = match (val, own(r)) {
+                (Val::Dead | Val::Low | Val::Wide, _) => continue,
+                (Val::Xmm(x), _) => {
                     self.xstore(x, EBP, home);
                     Val::Wide
                 }
-                Val::Imm64(imm) => {
-                    self.frame_imm(home, imm as u32);
-                    self.frame_imm(home + 4, (imm >> 32) as u32);
+                (Val::Imm64(_), _) if !all => continue,
+                (Val::Imm64(imm), _) => {
+                    self.store_imms(EBP, home, imm);
                     Val::Wide
                 }
+                (_, Some(p)) => {
+                    self.fetch(p, r, val);
+                    Val::Low
+                }
+                _ if !all => continue,
+                (Val::Imm(imm), None) => {
+                    self.frame_imm(home, imm);
+                    Val::Low
+                }
                 _ => {
-                    match (own(r), val) {
-                        (Some(p), _) => self.fetch(p, r, val),
-                        (None, Val::Imm(imm)) => self.frame_imm(home, imm),
-                        (None, _) => {
-                            let p = self.low(r);
-                            self.op(0x89, p, Loc::Frame(home));
-                            self.done();
-                        }
-                    }
+                    let p = self.low(r);
+                    self.op(0x89, p, Loc::Frame(home));
+                    self.done();
                     Val::Low
                 }
             };
@@ -654,41 +687,47 @@ impl Asm {
         if self.labels[label.0].fresh || !self.reachable {
             return;
         }
-        self.flush();
-        let (mut low, mut wide) = (0u16, 0u16);
-        for r in SCRATCH {
-            match self.vals[r as usize] {
-                Val::Low => low |= 1 << r as u16,
-                Val::Wide => wide |= 1 << r as u16,
-                _ => {}
+        self.flush(false);
+        let now = SCRATCH.map(|r| self.vals[r as usize]);
+        let bound = self.labels[label.0].at.is_some();
+        match self.labels[label.0].state {
+            Some(state) if bound => {
+                let there = self.states[state as usize];
+                let kept = |(there, now)| there == Val::Dead || there == now;
+                if !there.into_iter().zip(now).all(kept) {
+                    self.fail("a loop changes what a register holds");
+                }
             }
-        }
-        let target = &mut self.labels[label.0];
-        if target.at.is_some() {
-            if !target.reached || target.low & !low != 0 || target.wide & !wide != 0 {
-                self.fail("a loop loses a register");
+            None if bound => self.fail("a loop that nothing got to"),
+            Some(state) => {
+                for (there, now) in self.states[state as usize].iter_mut().zip(now) {
+                    if *there != now {
+                        *there = Val::Dead;
+                    }
+                }
             }
-        } else if target.reached {
-            target.low &= low;
-            target.wide &= wide;
-        } else {
-            *target = Target {
-                reached: true,
-                low,
-                wide,
-                ..*target
-            };
+            None => {
+                self.labels[label.0].state = Some(self.states.len() as u32);
+                self.states.push(now);
+            }
         }
     }
 
     // ------------------------------------------------------------- stack / flow
 
-    /// The compiler saves the registers of the x86-64 convention, in this order.
+    /// The compiler saves the registers of the x86-64 convention, `R14` after
+    /// the others: its place and what pads the frame are three words.
     pub fn push(&mut self, r: Reg) {
         match (r, pinned(r)) {
-            (_, Some(p)) => self.byte(0x50 | p),
-            // Pads the frame: `ebp` is 16-byte aligned.
-            (Reg::R14, _) => self.arith_imm(5, Loc::Phys(ESP), 12),
+            (_, Some(p)) => {
+                self.byte(0x50 | p);
+                self.pushed += 1;
+            }
+            (Reg::R14, _) => {
+                self.arith_imm(5, Loc::Phys(ESP), 12);
+                self.pushed += 3;
+                self.keeps = true;
+            }
             (Reg::R15, _) => {}
             _ => self.fail("push of a scratch register"),
         }
@@ -704,8 +743,13 @@ impl Asm {
     }
 
     pub fn ret(&mut self) {
+        if let Val::Imm(_) = self.val(Reg::Rax) {
+            self.place(Reg::Rax);
+            self.done();
+        }
         self.byte(0xc3);
         self.reachable = false;
+        self.left = false;
     }
 
     fn rel32(&mut self, label: Label) {
@@ -823,6 +867,19 @@ impl Asm {
         if dst == src {
             return;
         }
+        if (dst, src) == (Reg::Rbp, Reg::Rsp) {
+            // cdecl has the arguments above the return address.
+            let args = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8];
+            for (at, r) in (self.pushed + 1..).zip(args) {
+                self.set(r, Val::Arg(4 * at));
+            }
+        }
+        if (dst, src) == (Reg::Rsp, Reg::Rbp) {
+            self.left = true;
+        } else if self.left {
+            // The homes are gone. Only `RAX` matters now.
+            return;
+        }
         let val = self.val(src);
         if pinned(dst).is_some() || dst == Reg::R14 || dst == Reg::R15 {
             let p = self.out(dst);
@@ -866,7 +923,7 @@ impl Asm {
         if !SCRATCH.contains(&dst) {
             return self.mov_r_ptr(dst, base, disp);
         }
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         self.set(dst, Val::Dead);
         self.xclaim(XTMP);
         self.xfetch(XTMP, base, disp);
@@ -879,8 +936,18 @@ impl Asm {
         self.mov32_r_mem(dst, base, disp);
     }
 
+    /// Stores a pointer.
+    pub fn mov_ptr_r(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.mov32_mem_r(base, disp, src);
+    }
+
+    /// An address known now.
+    pub fn mov_r_address(&mut self, dst: Reg, address: usize) {
+        self.mov32_r_imm(dst, address as u32);
+    }
+
     pub fn mov_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         match self.val(src) {
             Val::Xmm(x) => self.xstore(x, base, disp),
             Val::Wide => {
@@ -916,7 +983,7 @@ impl Asm {
     }
 
     pub fn mov_mem_imm32(&mut self, base: Reg, disp: i32, imm: i32) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         self.store_imms(base, disp, i64::from(imm) as u64);
         self.done();
     }
@@ -925,14 +992,14 @@ impl Asm {
         if let Val::Imm(imm) = self.val(src) {
             return self.mov32_mem_imm(base, disp, imm);
         }
-        let (base, src) = (self.low(base), self.low(src));
+        let ((base, disp), src) = (self.base(base, disp), self.low(src));
         self.byte(0x89);
         self.mem(src, base, disp);
         self.done();
     }
 
     pub fn mov32_mem_imm(&mut self, base: Reg, disp: i32, imm: u32) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         self.byte(0xc7);
         self.mem(0, base, disp);
         self.imm32(imm as i32);
@@ -940,7 +1007,7 @@ impl Asm {
     }
 
     pub fn mov32_r_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         let p = self.out(dst);
         self.byte(0x8b);
         self.mem(p, base, disp);
@@ -949,7 +1016,7 @@ impl Asm {
     }
 
     pub fn movzx8_r_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         let p = self.out(dst);
         self.bytes(&[0x0f, 0xb6]);
         self.mem(p, base, disp);
@@ -969,14 +1036,14 @@ impl Asm {
     }
 
     pub fn mov8_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
-        let (base, src) = (self.low(base), self.low8(src));
+        let ((base, disp), src) = (self.base(base, disp), self.low8(src));
         self.byte(0x88);
         self.mem(src, base, disp);
         self.done();
     }
 
     pub fn mov8_mem_imm(&mut self, base: Reg, disp: i32, imm: u8) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         self.byte(0xc6);
         self.mem(0, base, disp);
         self.byte(imm);
@@ -987,7 +1054,7 @@ impl Asm {
         if base == Reg::Rbp && SCRATCH.contains(&dst) {
             return self.set(dst, Val::Frame(disp));
         }
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         let p = self.out(dst);
         self.byte(0x8d);
         self.mem(p, base, disp);
@@ -1072,7 +1139,9 @@ impl Asm {
     pub fn sub_r_imm32(&mut self, dst: Reg, imm: i32) {
         if dst == Reg::Rsp {
             self.frame = (imm + 15) & !15;
-            self.arith_imm(5, Loc::Phys(ESP), self.frame + EXTRA);
+            // `esp` was 16-byte aligned before the return address.
+            let align = -4 * (self.pushed + 1) & 15;
+            self.arith_imm(5, Loc::Phys(ESP), self.frame + EXTRA + align);
         } else {
             self.arith(dst, 5, 3, imm); // sub, sbb
         }
@@ -1080,7 +1149,7 @@ impl Asm {
 
     /// Only the sign of what is left can be told: `Le` asks for that.
     pub fn sub_mem_imm32(&mut self, base: Reg, disp: i32, imm: i32) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         for (kind, at, imm) in [(5, disp, imm), (3, disp + 4, imm >> 31)] {
             let short = i8::try_from(imm);
             self.byte(if short.is_ok() { 0x83 } else { 0x81 });
@@ -1095,7 +1164,7 @@ impl Asm {
     }
 
     pub fn cmp8_mem_imm(&mut self, base: Reg, disp: i32, imm: u8) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         self.byte(0x80);
         self.mem(7, base, disp);
         self.byte(imm);
@@ -1121,6 +1190,13 @@ impl Asm {
             self.flags = Flags::Equal;
         }
         self.done();
+    }
+
+    pub fn cmp32_rr(&mut self, a: Reg, b: Reg) {
+        let (a, b) = (self.low(a), self.low(b));
+        self.rr(0x39, b, a);
+        self.done();
+        self.flags = Flags::Real;
     }
 
     pub fn cmp32_r_imm(&mut self, r: Reg, imm: i32) {
@@ -1185,6 +1261,24 @@ impl Asm {
 
     pub fn sub32_rr(&mut self, dst: Reg, src: Reg) {
         self.arith32(0x29, dst, src);
+    }
+
+    /// Adds two addresses or lengths.
+    pub fn add_ptr(&mut self, dst: Reg, src: Reg) {
+        self.arith32(0x01, dst, src);
+    }
+
+    /// `dst32 * by`, a size.
+    pub fn scale32(&mut self, dst: Reg, by: u32) {
+        if by.is_power_of_two() {
+            let at = self.place(dst);
+            self.op(0xc1, 4, at); // shl
+            self.byte(by.trailing_zeros() as u8);
+            self.done();
+            self.flags = Flags::Lost;
+        } else {
+            self.imul32_r_r_imm32(dst, dst, by as i32);
+        }
     }
 
     pub fn not32_r(&mut self, dst: Reg) {
@@ -1306,8 +1400,16 @@ impl Asm {
     pub fn imul32_r_r_imm32(&mut self, dst: Reg, src: Reg, imm: i32) {
         let from = self.low(src);
         let p = self.out(dst);
-        self.rr(0x69, p, from);
-        self.imm32(imm);
+        match i8::try_from(imm) {
+            Ok(short) => {
+                self.rr(0x6b, p, from);
+                self.byte(short as u8);
+            }
+            Err(_) => {
+                self.rr(0x69, p, from);
+                self.imm32(imm);
+            }
+        }
         self.put(dst, p);
         self.done();
         self.flags = Flags::Lost;
@@ -1451,7 +1553,7 @@ impl Asm {
     }
 
     pub fn movsd_x_mem(&mut self, dst: Xmm, base: Reg, disp: i32) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         let x = self.xout(dst);
         self.xfetch(x, base, disp);
         self.xput(dst);
@@ -1459,7 +1561,7 @@ impl Asm {
     }
 
     pub fn movsd_mem_x(&mut self, base: Reg, disp: i32, src: Xmm) {
-        let base = self.low(base);
+        let (base, disp) = self.base(base, disp);
         let x = self.xin(src);
         self.xstore(x, base, disp);
         self.done();
@@ -1711,6 +1813,43 @@ mod tests {
             assert_eq!(f64::from_bits(w[4]), 4_294_967_294.0);
             assert_eq!(w[5] as i64, -1);
         }
+    }
+
+    /// A function that keeps nothing but `RBP`, called from one that keeps all.
+    #[test]
+    fn light_functions_find_the_registers_of_the_caller() {
+        let mut a = Asm::new();
+        a.push(Reg::Rbp);
+        a.mov_rr(Reg::Rbp, Reg::Rsp);
+        a.sub_r_imm32(Reg::Rsp, 16);
+        let few = a.label();
+        a.cmp32_r_imm(Reg::Rdx, 5);
+        a.jcc(Cond::Be, few);
+        a.mov_r_mem(Reg::Rax, Reg::Rsi, 0);
+        a.mov_mem_r(Reg::Rdi, 8, Reg::Rax);
+        a.mov_ptr_r(Reg::Rdi, 16, Reg::R14);
+        a.mov_ptr_r(Reg::Rdi, 24, Reg::R15);
+        a.bind(few);
+        a.mov32_r_imm(Reg::Rax, 77);
+        a.mov_rr(Reg::Rsp, Reg::Rbp);
+        a.pop(Reg::Rbp);
+        a.mov_rr(Reg::Rdi, Reg::Rax);
+        a.ret();
+        let light = CodeBuf::from_bytes(&a.finish().unwrap()).unwrap();
+        let mut w = [3, 0, 0, 0, 0];
+        run(&mut w, |a| {
+            a.mov32_r_imm(Reg::Rax, 9);
+            a.mov_rr(Reg::R15, Reg::Rax);
+            a.mov_rr(Reg::Rdi, Reg::Rbx);
+            a.mov_rr(Reg::Rsi, Reg::Rbx);
+            a.mov32_r_imm(Reg::Rdx, 6);
+            a.mov_r_address(Reg::Rax, light.entry(0) as usize);
+            a.call_r(Reg::Rax);
+            a.mov_mem_r(Reg::Rbx, 32, Reg::Rax);
+        });
+        assert_eq!(w[1], 3);
+        assert_eq!(w[2], w.as_ptr() as u64);
+        assert_eq!([w[3], w[4] & 0xffff_ffff], [9, 77]);
     }
 
     /// Every scratch register in use at once, and stores with an index.

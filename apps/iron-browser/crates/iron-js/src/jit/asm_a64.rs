@@ -400,11 +400,6 @@ impl Asm {
         self.mem(LDR_X, dst.x(), base.x(), disp);
     }
 
-    /// Loads a pointer, whatever its size; `mov_r_mem` loads eight bytes.
-    pub fn mov_r_ptr(&mut self, dst: Reg, base: Reg, disp: i32) {
-        self.mov_r_mem(dst, base, disp);
-    }
-
     pub fn mov_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
         self.mem(STR_X, src.x(), base.x(), disp);
     }
