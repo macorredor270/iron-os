@@ -724,28 +724,35 @@ fn substitute(
     }
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
-    for found in matches {
-        text.push_units(done, found.start, &mut out);
-        done = found.end;
-        match replacement {
-            Replacement::Template(template) => expand(template, text, found, names, &mut out),
-            Replacement::Function(function) => {
-                let mut args = Vec::with_capacity(found.groups.len() + 4);
-                args.push(subject.cut(found.start, found.end));
-                args.extend(captures(subject, found));
-                args.push(Value::Number(found.start as f64));
-                args.push(Value::Str(text.clone()));
-                if !names.is_empty() {
-                    args.push(named(engine, &args[1..], names));
+    let function = match replacement {
+        Replacement::Function(function) => function,
+        Replacement::Template(_) => &Value::Undefined,
+    };
+    engine.calling(function, &Value::Undefined, |engine, calls| {
+        for found in matches {
+            text.push_units(done, found.start, &mut out);
+            done = found.end;
+            match replacement {
+                Replacement::Template(template) => expand(template, text, found, names, &mut out),
+                Replacement::Function(_) => {
+                    let mut args = Vec::with_capacity(found.groups.len() + 4);
+                    args.push(subject.cut(found.start, found.end));
+                    args.extend(captures(subject, found));
+                    args.push(Value::Number(found.start as f64));
+                    args.push(Value::Str(text.clone()));
+                    if !names.is_empty() {
+                        args.push(named(engine, &args[1..], names));
+                    }
+                    let result = calls.call_with(engine, args)?;
+                    out.push_str(&engine.text_of(&result)?);
                 }
-                let result = engine.call_function(function.clone(), Value::Undefined, args)?;
-                out.push_str(&engine.text_of(&result)?);
+            }
+            if out.len() > MAX_TEXT {
+                return fail("RangeError: Invalid string length");
             }
         }
-        if out.len() > MAX_TEXT {
-            return fail("RangeError: Invalid string length");
-        }
-    }
+        Ok(Value::Undefined)
+    })?;
     text.push_units(done, text.units_len(), &mut out);
     Ok(Value::Str(match units::joined(&out) {
         Some(whole) => whole.into(),

@@ -132,16 +132,14 @@ fn size<const KIND: u8>(engine: &mut Engine, this: Value, _: &[Value]) -> Res {
 fn for_each<const KIND: u8>(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
     let function = callback(engine, args, 0)?;
     let mut place = 0;
-    // Entries added on the way are visited too.
-    while let Some((after, key, value)) = entries::<KIND>(engine, &this)?.from(place) {
-        place = after;
-        engine.call_function(
-            function.clone(),
-            argument(args, 1),
-            vec![value, key, this.clone()],
-        )?;
-    }
-    Ok(Value::Undefined)
+    engine.calling(&function, &argument(args, 1), |engine, calls| {
+        // Entries added on the way are visited too.
+        while let Some((after, key, value)) = entries::<KIND>(engine, &this)?.from(place) {
+            place = after;
+            calls.call(engine, [value, key, this.clone()])?;
+        }
+        Ok(Value::Undefined)
+    })
 }
 
 fn iterate<const KIND: u8, const PART: u8>(engine: &mut Engine, this: Value, _: &[Value]) -> Res {

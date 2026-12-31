@@ -181,6 +181,20 @@ fn bench() {
         median(start.collect()),
         engine.live_objects()
     );
+    // `BENCH_FILES`: scripts instead, a path after another.
+    if let Ok(files) = std::env::var("BENCH_FILES") {
+        for file in files.split_whitespace() {
+            let code = std::fs::read_to_string(file).expect(file);
+            let times = (0..5).map(|_| {
+                let mut engine = Engine::new(limits());
+                let t = Instant::now();
+                engine.eval(&code).expect(file);
+                t.elapsed().as_secs_f64() * 1e3
+            });
+            println!("{file} {:8.1} ms", median(times.collect()));
+        }
+        return;
+    }
     let only = std::env::var("BENCH_ONLY").ok();
     for (name, code) in WORKLOADS {
         if only.as_ref().is_some_and(|only| only != name) {

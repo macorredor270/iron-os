@@ -1273,6 +1273,8 @@ pub struct Heap {
     extras: Extras,
     /// Sloppy mapped `arguments` objects: maps element index -> parameter slot in `ScopeEnv`.
     mapped_args: BTreeMap<ObjId, (Rc<ScopeEnv>, Vec<Option<u16>>)>,
+    /// Where functions of a few shapes have their `prototype`.
+    makers: [Cell<(u32, u32)>; 8],
     /// See [`Heap::iterates_as_built`].
     iteration: [Cell<Twin>; 2],
     /// Shapes of prototypes, upwards, seen to have no index.
@@ -1310,6 +1312,7 @@ impl Heap {
             flags: Vec::new(),
             extras: Extras::default(),
             mapped_args: BTreeMap::new(),
+            makers: Default::default(),
             iteration: Default::default(),
             bare: Cell::new([0; 4]),
             handles: BTreeMap::new(),
@@ -1353,6 +1356,27 @@ impl Heap {
     pub(crate) fn steps_as_built(&self) -> bool {
         let names = ["next", "$!next"];
         self.are_same(Proto::ListIterator.id(), names, &self.iteration[1])
+    }
+
+    /// The object in the `prototype` of a function, if it has been made and is
+    /// one.
+    pub(crate) fn maker(&self, id: ObjId) -> Option<ObjId> {
+        let Object::Function { props, .. } = self.get(id)? else {
+            return None;
+        };
+        let place = &self.makers[props.id() as usize % self.makers.len()];
+        let (shape, mut slot) = place.get();
+        if props.id() == 0 {
+            return None;
+        }
+        if shape != props.id() {
+            slot = props.position("prototype")? as u32;
+            place.set((props.id(), slot));
+        }
+        match props.values[slot as usize] {
+            Value::Object(id) if !matches!(self.get(id), Some(Object::Symbol { .. })) => Some(id),
+            _ => None,
+        }
     }
 
     fn are_same(&self, id: ObjId, names: [&str; 2], twin: &Cell<Twin>) -> bool {
@@ -1713,6 +1737,11 @@ impl Heap {
         self.alloc(Object::Plain(PlainObject::new(Proto::Object.id().into())))
     }
 
+    /// An object with this prototype and no properties yet.
+    pub(crate) fn alloc_with(&mut self, prototype: ObjId) -> ObjId {
+        self.alloc(Object::Plain(PlainObject::new(prototype.into())))
+    }
+
     pub fn alloc_array(&mut self, elements: Vec<Value>) -> ObjId {
         self.alloc(Object::Array(elements))
     }
@@ -1832,6 +1861,15 @@ impl Heap {
             Object::Array(_) if !self.has_extras(id) => {
                 // With nothing but elements, its names are `Array.prototype`'s.
                 let id = Proto::Array.id();
+                (id, self.fields(id))
+            }
+            // These have no names of their own either.
+            Object::Collection { kind, .. } if !self.has_extras(id) => {
+                let id = kind.id();
+                (id, self.fields(id))
+            }
+            Object::Date { .. } if !self.has_extras(id) => {
+                let id = Proto::Date.id();
                 (id, self.fields(id))
             }
             _ => (id, self.fields(id)),

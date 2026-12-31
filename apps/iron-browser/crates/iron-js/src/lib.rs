@@ -19,6 +19,7 @@ mod atomics;
 pub mod bigint;
 mod builtin;
 pub mod bytecode;
+mod calls;
 mod collections;
 pub mod compiler;
 mod date;

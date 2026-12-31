@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 
 use crate::JsError;
+use crate::calls::Calls;
 use crate::known::Known;
 use crate::object::write;
 use crate::stdlib::{argument, constructor, fail, is_callable, list_of, make_array};
@@ -367,23 +368,24 @@ fn walk(
     let function = callback(engine, args)?;
     let receiver = argument(args, 1);
     let mut bare = None;
-    for count in 0..length {
-        let index = if backwards { length - 1 - count } else { count };
-        let value = match present(engine, this, index) {
-            Some(value) => value,
-            None if !holes && is_hole(engine, this, index, &mut bare, every)? => continue,
-            None => item(engine, this, index)?,
-        };
-        // The callback may give a prototype an index.
-        bare = None;
-        let passed = [value.clone(), Value::Number(index as f64), this.clone()];
-        let passed = engine.passing(passed);
-        let result = engine.call_function(function.clone(), receiver.clone(), passed)?;
-        if !step(engine, index, &value, result) {
-            break;
+    engine.calling(&function, &receiver, |engine, calls| {
+        for count in 0..length {
+            let index = if backwards { length - 1 - count } else { count };
+            let value = match present(engine, this, index) {
+                Some(value) => value,
+                None if !holes && is_hole(engine, this, index, &mut bare, every)? => continue,
+                None => item(engine, this, index)?,
+            };
+            // The callback may give a prototype an index.
+            bare = None;
+            let passed = [value.clone(), Value::Number(index as f64), this.clone()];
+            let result = calls.call(engine, passed)?;
+            if !step(engine, index, &value, result) {
+                break;
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 // ------------------------------------------------------------------- resizing
@@ -717,41 +719,51 @@ fn sorted(engine: &mut Engine, values: Vec<Value>, args: &[Value]) -> Result<Vec
         values = keyed.into_iter().map(|(_, value)| value).collect();
     } else {
         callback(engine, args)?;
-        let mut after = |left: &Value, right: &Value| {
-            let passed = engine.passing([left.clone(), right.clone()]);
-            let order = engine.call_function(comparator.clone(), Value::Undefined, passed)?;
-            Ok::<bool, JsError>(engine.number_of(&order)? > 0.0)
-        };
-        let mut merged = Vec::with_capacity(values.len());
-        let mut width = 1;
-        while width < values.len() {
-            for pair in values.chunks(width * 2) {
-                let (mut left, mut right) = pair.split_at(width.min(pair.len()));
-                // Already in order, as lists often are for the most part.
-                if let (true, Some(last), Some(first)) = (width > 1, left.last(), right.first())
-                    && !after(last, first)?
-                {
-                    merged.extend_from_slice(pair);
-                    continue;
-                }
-                while let ([first, left_rest @ ..], [second, right_rest @ ..]) = (left, right) {
-                    if after(first, second)? {
-                        merged.push(second.clone());
-                        right = right_rest;
-                    } else {
-                        merged.push(first.clone());
-                        left = left_rest;
-                    }
-                }
-                merged.extend_from_slice(left);
-                merged.extend_from_slice(right);
-            }
-            core::mem::swap(&mut values, &mut merged);
-            merged.clear();
-            width *= 2;
-        }
+        values = engine.calling(&comparator, &Value::Undefined, |engine, calls| {
+            merged_by(engine, calls, values)
+        })?;
     }
     values.resize(total, Value::Undefined);
+    Ok(values)
+}
+
+fn merged_by(
+    engine: &mut Engine,
+    calls: &mut Calls,
+    mut values: Vec<Value>,
+) -> Result<Vec<Value>, JsError> {
+    let mut after = |left: &Value, right: &Value| {
+        let order = calls.call(engine, [left.clone(), right.clone()])?;
+        Ok::<bool, JsError>(engine.number_of(&order)? > 0.0)
+    };
+    let mut merged = Vec::with_capacity(values.len());
+    let mut width = 1;
+    while width < values.len() {
+        for pair in values.chunks(width * 2) {
+            let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+            // Already in order, as lists often are for the most part.
+            if let (true, Some(last), Some(first)) = (width > 1, left.last(), right.first())
+                && !after(last, first)?
+            {
+                merged.extend_from_slice(pair);
+                continue;
+            }
+            while let ([first, left_rest @ ..], [second, right_rest @ ..]) = (left, right) {
+                if after(first, second)? {
+                    merged.push(second.clone());
+                    right = right_rest;
+                } else {
+                    merged.push(first.clone());
+                    left = left_rest;
+                }
+            }
+            merged.extend_from_slice(left);
+            merged.extend_from_slice(right);
+        }
+        core::mem::swap(&mut values, &mut merged);
+        merged.clear();
+        width *= 2;
+    }
     Ok(values)
 }
 
@@ -1129,18 +1141,19 @@ fn reduce<const RIGHT: bool>(engine: &mut Engine, this: Value, args: &[Value]) -
             }
         },
     };
-    for index in order {
-        let value = match present(engine, &this, index) {
-            Some(value) => value,
-            None if is_hole(engine, &this, index, &mut bare, every)? => continue,
-            None => item(engine, &this, index)?,
-        };
-        bare = None;
-        let passed = [total, value, Value::Number(index as f64), this.clone()];
-        let passed = engine.passing(passed);
-        total = engine.call_function(function.clone(), Value::Undefined, passed)?;
-    }
-    Ok(total)
+    engine.calling(&function, &Value::Undefined, |engine, calls| {
+        for index in order {
+            let value = match present(engine, &this, index) {
+                Some(value) => value,
+                None if is_hole(engine, &this, index, &mut bare, every)? => continue,
+                None => item(engine, &this, index)?,
+            };
+            bare = None;
+            let passed = [total, value, Value::Number(index as f64), this.clone()];
+            total = calls.call(engine, passed)?;
+        }
+        Ok(total)
+    })
 }
 
 fn index_of(engine: &mut Engine, this: Value, args: &[Value]) -> Res {
@@ -1379,10 +1392,12 @@ pub(crate) fn from<const TYPED: bool>(engine: &mut Engine, this: Value, args: &[
         engine.iterate_values(&source)?
     };
     if let Some(function) = function {
-        for (index, item) in items.iter_mut().enumerate() {
-            let passed = vec![item.clone(), Value::Number(index as f64)];
-            *item = engine.call_function(function.clone(), argument(args, 2), passed)?;
-        }
+        engine.calling(&function, &argument(args, 2), |engine, calls| {
+            for (index, item) in items.iter_mut().enumerate() {
+                *item = calls.call(engine, [item.clone(), Value::Number(index as f64)])?;
+            }
+            Ok::<(), JsError>(())
+        })?;
     }
     made::<TYPED>(engine, this, items)
 }
