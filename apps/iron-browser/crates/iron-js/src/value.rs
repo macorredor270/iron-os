@@ -1558,18 +1558,47 @@ impl Heap {
         }
     }
 
-    /// The value `hit` leads to from `receiver`, if nothing changed shape.
+    /// The names of a plain object or a function, which a site can remember.
     #[inline]
-    fn follow<'a>(&'a self, receiver: &'a PlainObject, hit: &Hit) -> Option<&'a Value> {
+    fn open(&self, id: ObjId) -> Option<&PlainObject> {
+        match self.get(id)? {
+            Object::Plain(fields) => Some(fields),
+            Object::Function { props, .. } | Object::Native { props, .. } => Some(props),
+            _ => None,
+        }
+    }
+
+    /// Whether `object` inherits from `Function.prototype` without saying so.
+    #[inline]
+    fn is_mere_function(id: ObjId, object: &Object) -> bool {
+        match object {
+            Object::Function { proto, .. } => !proto.is_generator,
+            Object::Native { .. } => id != Proto::Function.id(),
+            _ => false,
+        }
+    }
+
+    /// The value `hit` leads to from `receiver`, if nothing changed shape. Of a
+    /// `mere` function the prototype may go without saying.
+    #[inline]
+    fn follow<'a>(
+        &'a self,
+        receiver: &'a PlainObject,
+        mut mere: bool,
+        hit: &Hit,
+    ) -> Option<&'a Value> {
         if receiver.id() != hit.shape {
             return None;
         }
         let mut owner = receiver;
         for &Hop { id, shape } in &hit.hops[..hit.depth as usize] {
-            if owner.prototype != Link(id) {
+            if owner.prototype != Link(id)
+                && !(mere && owner.prototype == Link::NONE && id == Proto::Function.id())
+            {
                 return None;
             }
-            owner = self.plain(id)?;
+            mere = false;
+            owner = self.open(id)?;
             if owner.id() != shape {
                 return None;
             }
@@ -1612,17 +1641,19 @@ impl Heap {
 
     /// [`Heap::fast_get`] for a key written in the source.
     pub(crate) fn field(&mut self, id: ObjId, key: &Text, site: &Site) -> Option<Value> {
-        let (id, fields) = match self.get(id)? {
+        let object = self.get(id)?;
+        let mere = Heap::is_mere_function(id, object);
+        let (id, fields) = match object {
             Object::Typed(view) => {
                 if let Some(value) = self.typed_field(id, view, key) {
                     return Some(value);
                 }
                 (id, self.fields(id))
             }
-            Object::Array(elements) if !self.has_extras(id) => {
-                if &**key == "length" {
-                    return Some(Value::Number(elements.len() as f64));
-                }
+            Object::Array(elements) if &**key == "length" => {
+                return Some(Value::Number(elements.len() as f64));
+            }
+            Object::Array(_) if !self.has_extras(id) => {
                 // With nothing but elements, its names are `Array.prototype`'s.
                 let id = Proto::Array.id();
                 (id, self.fields(id))
@@ -1632,8 +1663,8 @@ impl Heap {
         let last = site.hit.get();
         if let Some(fields) = fields
             && let Some(value) = self
-                .follow(fields, &last)
-                .or_else(|| self.follow(fields, &site.other.get()?.get()))
+                .follow(fields, mere, &last)
+                .or_else(|| self.follow(fields, mere, &site.other.get()?.get()))
         {
             return Some(value.clone());
         }
@@ -1760,8 +1791,8 @@ impl Heap {
         Some(found)
     }
 
-    /// `entry` as a site keeps it: data of a plain object, two prototypes away
-    /// at most, every one of them plain.
+    /// `entry` as a site keeps it: data of a plain object or a function, two
+    /// prototypes away at most, every one of them such too.
     fn teachable(&self, id: ObjId, entry: &Cached) -> Option<Hit> {
         let mut hit = Hit {
             shape: entry.shape,
@@ -1773,10 +1804,15 @@ impl Heap {
         if !matches!(entry.found, Found::Data) || depth > hit.hops.len() {
             return None;
         }
-        let fields = self.plain(id)?;
+        let mut fields = self.open(id)?;
+        let mut mere = Heap::is_mere_function(id, self.get(id)?);
         hit.writable = depth == 0 && fields.writable(hit.slot as usize);
         for (place, hop) in hit.hops.iter_mut().zip(&entry.hops[..depth]) {
-            self.plain(hop.id)?;
+            if !mere && fields.prototype != Link(hop.id) {
+                return None;
+            }
+            mere = false;
+            fields = self.open(hop.id)?;
             *place = *hop;
         }
         Some(hit)
@@ -1917,7 +1953,7 @@ impl Heap {
         if hit.stamp != stamp {
             return None;
         }
-        self.follow(self.plain(id)?, &hit)
+        self.follow(self.plain(id)?, false, &hit)
     }
 
     /// Writes a global an instruction has found before.

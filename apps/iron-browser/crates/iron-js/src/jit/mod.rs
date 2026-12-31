@@ -82,6 +82,10 @@ const TIER_UP: u16 = if option_env!("IRON_JIT_EAGER").is_some() {
 #[cfg(jit)]
 const MAX_JIT_CALL_DEPTH: u32 = 128;
 
+/// As many calls of compiled code from built-in functions.
+#[cfg(jit)]
+const NATIVE_DEPTH: usize = MAX_JIT_CALL_DEPTH as usize;
+
 /// Maximum stack-resident locals for zero-allocation direct JIT function calls.
 #[cfg(jit)]
 const FAST_LOCALS: usize = 96;
@@ -501,8 +505,28 @@ extern "C" fn helper_get_field(
     ) else {
         return u32::from(TAG_OTHER);
     };
-    let Some(val) = engine.heap.field(obj_bits as u32, name, site) else {
-        return u32::from(TAG_OTHER);
+    let id = obj_bits as u32;
+    let Some(val) = engine.heap.field(id, name, site) else {
+        if &**name == "prototype" {
+            return match engine.jit_prototype_of(id) {
+                Some(value) if value != Value::Undefined => give(engine, &value, out_bits),
+                _ => u32::from(TAG_OTHER),
+            };
+        }
+        return match engine.heap.fast_get(id, name) {
+            Some(Slot::Accessor(Some(getter)))
+                if ctx.generic && engine.jit_can_nest(NATIVE_DEPTH) =>
+            {
+                engine.jit_sync_steps_left(ctx.steps_left);
+                let result = engine.jit_getter(getter, Value::Object(id));
+                ctx.steps_left = engine.jit_steps_left();
+                if matches!(result, Ok(Value::Undefined)) {
+                    engine.jit_note_missing(id, name.clone());
+                }
+                deliver(ctx, engine, result, out_bits)
+            }
+            _ => u32::from(TAG_OTHER),
+        };
     };
     if matches!(val, Value::Undefined) {
         engine.jit_note_missing(obj_bits as u32, name.clone());
@@ -576,7 +600,10 @@ extern "C" fn helper_get_prop(
             return u32::from(TAG_OTHER);
         };
         return match engine.heap.fast_get(id, &name) {
-            Some(Slot::Data(value)) if !matches!(value, Value::Undefined) => {
+            Some(Slot::Data(value)) => {
+                if matches!(value, Value::Undefined) {
+                    engine.jit_note_missing(id, name);
+                }
                 give(engine, &value, out_bits)
             }
             _ => u32::from(TAG_OTHER),
@@ -852,6 +879,14 @@ extern "C" fn helper_object_set(ctx: *mut JitContext, slots: *const JitVal) -> u
         return 0;
     };
     let value = decode(&engine.jit_held, chunk, val.bits, val.tag);
+    // The names of one literal are found where they were, as in assignments.
+    let first = chunk.constants.as_ptr() as usize;
+    let at = (key.bits as usize).wrapping_sub(first) / size_of::<Constant>();
+    if let Some(site) = chunk.hits.get(at)
+        && engine.heap.set_field(obj.bits as u32, name, site, &value)
+    {
+        return 1;
+    }
     engine.jit_define_prop(obj.bits as u32, name, value);
     1
 }
@@ -973,15 +1008,15 @@ extern "C" fn helper_iter_rest(
 extern "C" fn helper_in_op(ctx: *mut JitContext, slots: *const JitVal) -> u32 {
     let key = unsafe { *slots };
     let obj = unsafe { *slots.add(1) };
-    if obj.tag != TAG_OBJ || key.tag != TAG_STR_CONST {
+    if obj.tag != TAG_OBJ {
         return 0;
     }
     let ctx = unsafe { &mut *ctx };
     let engine = unsafe { &mut *ctx.engine };
-    let Some(name) = constant(key.bits) else {
+    let Some(name) = text(engine, unsafe { &*ctx.chunk }, &key).cloned() else {
         return 0;
     };
-    match engine.jit_has_prop(obj.bits as u32, name) {
+    match engine.jit_has_prop(obj.bits as u32, &name) {
         Ok(b) => 1 + u32::from(b),
         Err(err) => {
             ctx.pending_err = Some(err);
@@ -1333,12 +1368,14 @@ fn quick(
             Some(u32::from(item.tag))
         }
         (Op::Add, [left, right]) => {
+            let plain =
+                |item: &JitVal| (TAG_NUM..=TAG_NULL).contains(&item.tag) && item.tag != TAG_OBJ;
             let short = match text(engine, chunk, left) {
                 // A long one may grow where it is.
                 Some(left) => left.len() <= 32,
-                None => left.tag == TAG_NUM,
+                None => plain(left),
             };
-            if !short || right.tag != TAG_NUM && text(engine, chunk, right).is_none() {
+            if !short || !plain(right) && text(engine, chunk, right).is_none() {
                 return None;
             }
             let [left, right] =
