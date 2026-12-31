@@ -101,6 +101,7 @@ fn plain(op: Op) -> Op {
         | Op::RegOperand(slot)
         | Op::RegReg(slot, _)
         | Op::Bump(slot, ..) => Op::GetLocal(slot),
+        Op::This => Op::GetLocal(0),
         Op::SetReg(slot) | Op::PopReg(slot) => Op::SetLocal(slot),
         Op::ConstOperand(index) | Op::GetField(index) => Op::Const(index),
         other => other,

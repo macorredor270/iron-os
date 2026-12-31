@@ -462,17 +462,20 @@ impl Chunk {
     }
 
     /// Turns the locals of a function that only its own code reads into
-    /// registers. The first three slots stay where they are, and so does whatever a nested
+    /// registers. `this` and `new.target` stay where they are, and so does whatever a nested
     /// function, a loop environment or an iterator instruction names.
-    pub fn allocate_registers(&mut self, mapped_params: &[Option<u16>]) {
+    pub fn allocate_registers(&mut self, mapped_params: &[Option<u16>], is_arrow: bool) {
         let mut captured = vec![false; self.n_locals as usize];
         let mut keep = |slot: u16| {
             if let Some(flag) = captured.get_mut(slot as usize) {
                 *flag = true;
             }
         };
-        // `this` and `new.target`, which `super` reads from the environment.
-        (0..3).for_each(&mut keep);
+        // `this` and `new.target`, which `super` reads from the environment: an
+        // arrow function has parameters there.
+        if !is_arrow {
+            [0, 2].into_iter().for_each(&mut keep);
+        }
         for slot in mapped_params.iter().flatten() {
             keep(*slot);
         }

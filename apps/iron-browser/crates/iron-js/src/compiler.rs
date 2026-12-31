@@ -4433,6 +4433,7 @@ impl Compiler {
         self.loops = outer_loops;
         self.pending_label = outer_label;
         self.finalizers = outer_finalizers;
+        let derived = self.super_call;
         (self.super_call, self.in_field) = outer_eval;
         self.handler_depth = outer_handler_depth;
         self.env_layers = outer_env_layers;
@@ -4477,7 +4478,16 @@ impl Compiler {
         let mut code = core::mem::replace(&mut chunk.code, exact);
         code.clear();
         self.spare.push(code);
-        chunk.allocate_registers(&mapped_params);
+        // Only `super()` gives a function another `this`: compiled code has it
+        // at hand without an environment.
+        if !function.is_arrow && !derived {
+            for op in &mut chunk.code {
+                if *op == Op::GetLocal(0) {
+                    *op = Op::This;
+                }
+            }
+        }
+        chunk.allocate_registers(&mapped_params, function.is_arrow);
         chunk.fuse();
         chunk.runs_through =
             !(function.is_generator || function.is_async) && mapped_params.is_empty();

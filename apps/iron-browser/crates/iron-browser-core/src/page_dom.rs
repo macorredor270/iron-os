@@ -949,6 +949,27 @@ const NATIVES: &[(&str, Native)] = &[
             tag == "*" || element.tag.eq_ignore_ascii_case(&tag)
         })
     }),
+    // The same in the shadow trees too, each before what is in its host.
+    ("deepTag", |e, this, args| {
+        let tag = text_arg(e, args, 0);
+        let mut found = Vec::new();
+        if let (Some(root), Some(dom)) = (node_of(e, &this), document(e)) {
+            let mut left = alloc::vec![root];
+            while let Some(id) = left.pop() {
+                if id != root && !is_internal(dom, id) {
+                    match dom.element(id) {
+                        Some(element) if element.tag == tag => found.push(id),
+                        Some(_) => {}
+                        None => continue,
+                    }
+                }
+                let children = dom.children(id).iter().rev().copied();
+                left.extend(children.filter(|child| !is_internal(dom, *child)));
+                left.extend(dom.child_element(id, SHADOW));
+            }
+        }
+        Ok(objects(e, &found))
+    }),
     // The elements `dom.js` has to see when a subtree enters or leaves the
     // document, found in one walk.
     ("hooked", |e, this, _| {
