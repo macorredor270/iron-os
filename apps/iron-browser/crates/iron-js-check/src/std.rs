@@ -109,11 +109,11 @@ pub mod thread {
     /// A "thread" that runs when it is spawned, on the stack it asked for.
     pub struct Builder(usize);
 
-    pub struct Done;
+    pub struct Done<T>(T);
 
-    impl Done {
-        pub fn join(self) -> Result<(), Box<dyn core::any::Any>> {
-            Ok(())
+    impl<T> Done<T> {
+        pub fn join(self) -> Result<T, Box<dyn core::any::Any>> {
+            Ok(self.0)
         }
     }
 
@@ -126,9 +126,10 @@ pub mod thread {
             Builder(size)
         }
 
-        pub fn spawn<F: FnOnce()>(self, run: F) -> Result<Done, i64> {
-            on_stack(self.0, run);
-            Ok(Done)
+        pub fn spawn<T, F: FnOnce() -> T>(self, run: F) -> Result<Done<T>, i64> {
+            let mut out = None;
+            on_stack(self.0, || out = Some(run()));
+            Ok(Done(out.expect("it ran")))
         }
     }
 }

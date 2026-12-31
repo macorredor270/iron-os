@@ -4,8 +4,8 @@
 use std::fmt::Write;
 use std::path::Path;
 
-/// What needs a file system, other processes or a harness of its own.
-const LEFT_OUT: &[&str] = &["bench", "test262"];
+/// What needs files, processes or an allocator of its own.
+const LEFT_OUT: &[&str] = &["bench", "front", "test262"];
 
 const PRELUDE: &str = "#[allow(unused_imports)] use alloc::{borrow::ToOwned, boxed::Box, format, \
      string::{String, ToString}, vec, vec::Vec};\n";
