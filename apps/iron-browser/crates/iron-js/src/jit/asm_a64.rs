@@ -87,6 +87,22 @@ impl Xmm {
     }
 }
 
+/// Registers that cache the first slots of the stack.
+#[allow(dead_code)]
+pub const SLOT_CACHE: &[Xmm] = &[Xmm::Xmm4, Xmm::Xmm5, Xmm::Xmm6, Xmm::Xmm7];
+/// Registers that cache variables.
+#[allow(dead_code)]
+pub const REG_CACHE: &[Xmm] = &[
+    Xmm::Xmm8,
+    Xmm::Xmm9,
+    Xmm::Xmm10,
+    Xmm::Xmm11,
+    Xmm::Xmm12,
+    Xmm::Xmm13,
+    Xmm::Xmm14,
+    Xmm::Xmm15,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Cond {
@@ -174,6 +190,11 @@ impl Asm {
         let id = self.labels.len();
         self.labels.push(None);
         Label(id)
+    }
+
+    /// A label that no scratch register has a value at.
+    pub fn fresh_label(&mut self) -> Label {
+        self.label()
     }
 
     pub fn bind(&mut self, label: Label) {
@@ -377,6 +398,11 @@ impl Asm {
 
     pub fn mov_r_mem(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.mem(LDR_X, dst.x(), base.x(), disp);
+    }
+
+    /// Loads a pointer, whatever its size; `mov_r_mem` loads eight bytes.
+    pub fn mov_r_ptr(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.mov_r_mem(dst, base, disp);
     }
 
     pub fn mov_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
