@@ -1038,15 +1038,7 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(Cond::Ne, other);
         self.asm.jcc(Cond::P, other);
         self.emit_id(slot, Reg::Rcx, other);
-        self.asm
-            .mov_r_ptr(Reg::Rax, Reg::Rbx, offset_of!(JitContext, flags) as i32);
-        self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, 0);
-        self.asm.add_ptr(Reg::Rax, Reg::Rcx);
-        self.asm.movzx8_r_mem(Reg::Rax, Reg::Rax, 0);
-        self.asm.mov32_r_imm(Reg::Rdi, not.into());
-        self.asm.and32_rr(Reg::Rax, Reg::Rdi);
-        self.asm.test32_rr(Reg::Rax, Reg::Rax);
-        self.asm.jcc(Cond::Ne, other);
+        self.emit_flags(not, other);
         self.emit_object(Reg::Rdx, Reg::Rcx);
         self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::ARRAY);
         self.asm.jcc(Cond::Ne, other);
@@ -1058,6 +1050,39 @@ impl<'a> Compiler<'a> {
             .mov_r_ptr(Reg::Rdx, Reg::Rdx, self.array.pointer as i32);
         self.asm.scale32(Reg::Rsi, layout::VALUE_SIZE as u32);
         self.asm.add_ptr(Reg::Rdx, Reg::Rsi);
+    }
+
+    /// Puts the length of the array in `slot` over it and goes on at `done`;
+    /// anything else goes on here.
+    fn emit_length(&mut self, slot: usize, done: Label) {
+        let other = self.asm.label();
+        self.emit_id(slot, Reg::Rcx, other);
+        self.emit_flags(flag::NAMED, other);
+        self.emit_object(Reg::Rdx, Reg::Rcx);
+        self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::ARRAY);
+        self.asm.jcc(Cond::Ne, other);
+        self.asm
+            .mov32_r_mem(Reg::Rax, Reg::Rdx, self.array.len as i32);
+        self.asm.cvtsi2sd32(Xmm::Xmm0, Reg::Rax);
+        self.asm
+            .movsd_mem_x(Reg::Rbp, self.slot_bits(slot), Xmm::Xmm0);
+        self.asm
+            .mov8_mem_imm(Reg::Rbp, self.slot_tag(slot), TAG_NUM);
+        self.asm.jmp(done);
+        self.asm.bind(other);
+    }
+
+    /// Goes to `other` if any of `not` is said of the object in `RCX`.
+    fn emit_flags(&mut self, not: u8, other: Label) {
+        self.asm
+            .mov_r_ptr(Reg::Rax, Reg::Rbx, offset_of!(JitContext, flags) as i32);
+        self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, 0);
+        self.asm.add_ptr(Reg::Rax, Reg::Rcx);
+        self.asm.movzx8_r_mem(Reg::Rax, Reg::Rax, 0);
+        self.asm.mov32_r_imm(Reg::Rdi, not.into());
+        self.asm.and32_rr(Reg::Rax, Reg::Rdi);
+        self.asm.test32_rr(Reg::Rax, Reg::Rax);
+        self.asm.jcc(Cond::Ne, other);
     }
 
     /// Calls the function in `callee`, its id in `RCX`, as `direct` says; to
@@ -2341,6 +2366,10 @@ impl<'a> Compiler<'a> {
                         && let Some(site) = self.chunk.hits.get(idx as usize)
                     {
                         let call = self.asm.label();
+                        let name = self.chunk.constants.get(idx as usize);
+                        if matches!(name, Some(Constant::Str(name)) if &**name == "length") {
+                            self.emit_length(d - 1, done);
+                        }
                         self.emit_field(d - 1, site, site.hit.get().depth, false, call);
                         self.emit_load(layout::VALUES, d - 1, false, call);
                         self.asm.jmp(done);

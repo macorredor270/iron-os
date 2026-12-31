@@ -851,6 +851,14 @@ extern "C" fn helper_object_set(ctx: *mut JitContext, slots: *const JitVal) -> u
         return 0;
     };
     let value = decode(&engine.jit_held, chunk, val.bits, val.tag);
+    // The names of one literal are found where they were, as in assignments.
+    let first = chunk.constants.as_ptr() as usize;
+    let at = (key.bits as usize).wrapping_sub(first) / size_of::<Constant>();
+    if let Some(site) = chunk.hits.get(at)
+        && engine.heap.set_field(obj.bits as u32, name, site, &value)
+    {
+        return 1;
+    }
     engine.jit_define_prop(obj.bits as u32, name, value);
     1
 }

@@ -1555,7 +1555,7 @@
       byConstructor.set(constructor, def);
       customs += 1;
       if (def.tag !== def.name) builtins += 1;
-      eachElement(document, function (element) { if (dom.tag.call(element) === def.tag) upgrade(element); });
+      dom.deepTag.call(document, def.tag).forEach(upgrade);
       if (waiting.has(name)) { waiting.get(name).resolve(constructor); waiting.delete(name); }
     }
     get(name) { var def = definitions.get(String(name)); return def && def.constructor; }
