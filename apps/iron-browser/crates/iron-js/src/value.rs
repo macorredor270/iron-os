@@ -1388,6 +1388,7 @@ impl Heap {
 
     /// [`Heap::element`], to be written.
     #[inline]
+    #[cfg(jit)]
     pub(crate) fn element_mut(&mut self, id: ObjId, index: usize) -> Option<&mut Value> {
         if self.has_flag(id, flag::SEALED | flag::MAPPED) {
             return None;

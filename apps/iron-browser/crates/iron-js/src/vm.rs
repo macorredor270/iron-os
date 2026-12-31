@@ -5818,6 +5818,7 @@ impl Engine {
     }
 
     /// Only an own, writable data property: nothing runs when it is written.
+    #[cfg(jit)]
     pub(crate) fn release_property(&mut self, object: ObjId, name: &str, old: &Text) -> bool {
         let held = matches!(
             self.heap.own(object, name),
