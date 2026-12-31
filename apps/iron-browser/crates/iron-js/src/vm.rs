@@ -651,7 +651,11 @@ pub struct Engine {
     /// The stack floor of the outermost run.
     stack: usize,
     depth: usize,
-    jit_depth: usize,
+    pub(crate) jit_depth: usize,
+    /// The runs of compiled code, each with how long the trace was: its last
+    /// one is where the run started.
+    #[cfg(jit)]
+    pub(crate) jit_runs: Vec<(usize, *const crate::jit::JitContext)>,
     /// Values of compiled code that do not fit in a word.
     #[cfg(jit)]
     pub(crate) jit_held: Vec<Value>,
@@ -749,6 +753,8 @@ impl Engine {
             stack: 0,
             depth: 0,
             jit_depth: 0,
+            #[cfg(jit)]
+            jit_runs: Vec::new(),
             #[cfg(jit)]
             jit_held: Vec::new(),
             #[cfg(jit)]
@@ -1135,9 +1141,28 @@ impl Engine {
         at
     }
 
+    /// The functions that are running, newest first.
+    fn running(&self) -> impl Iterator<Item = &Chunk> {
+        #[cfg(jit)]
+        let mut runs = self.jit_runs.iter().rev().peekable();
+        let trace = self.trace.iter().enumerate().rev();
+        trace.flat_map(move |(_at, chunk)| {
+            let mut list: Vec<&Chunk> = Vec::new();
+            #[cfg(jit)]
+            while let Some((_, ctx)) = runs.next_if(|(len, _)| *len == _at + 1) {
+                // SAFETY: a run takes itself off before its context goes.
+                let run = unsafe { &**ctx };
+                list.extend(run.chunks());
+                list.pop();
+            }
+            list.push(chunk);
+            list
+        })
+    }
+
     /// Where the innermost running script that came from somewhere did.
     pub fn origin(&self) -> Option<Rc<str>> {
-        let mut scripts = self.trace.iter().rev().map(|chunk| chunk.script);
+        let mut scripts = self.running().map(|chunk| chunk.script);
         scripts.find_map(|script| Some(self.origins.get(&script)?.address.clone()))
     }
 
@@ -4057,13 +4082,20 @@ impl Engine {
     /// Among the running functions, for the stack of an error.
     #[cfg(jit)]
     #[inline(always)]
-    pub(crate) fn jit_begin(&mut self, chunk: &Rc<Chunk>) {
+    pub(crate) fn jit_begin(&mut self, chunk: &Rc<Chunk>, ctx: *const crate::jit::JitContext) {
         self.trace.push(chunk.clone());
+        self.jit_goes_on(ctx);
+    }
+
+    #[cfg(jit)]
+    pub(crate) fn jit_goes_on(&mut self, ctx: *const crate::jit::JitContext) {
+        self.jit_runs.push((self.trace.len(), ctx));
     }
 
     #[cfg(jit)]
     #[inline(always)]
     pub(crate) fn jit_end(&mut self) {
+        self.jit_runs.pop();
         self.trace.pop();
     }
 
@@ -6003,7 +6035,7 @@ impl Engine {
     // of the call; needs a table from instructions to source.
     pub(crate) fn call_trace(&self) -> String {
         let mut out = String::new();
-        for chunk in self.trace.iter().rev().take(10) {
+        for chunk in self.running().take(10) {
             let name = chunk.name.as_deref().unwrap_or("<anonymous>");
             out.push_str(&alloc::format!(
                 "\n    at {name} ({}:1:{})",

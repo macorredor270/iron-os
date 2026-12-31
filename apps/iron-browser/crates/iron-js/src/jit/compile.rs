@@ -13,12 +13,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 
-use crate::bytecode::{Chunk, Constant, Op};
+use crate::bytecode::{Chunk, Constant, FunctionProto, Op};
 use crate::jit::asm::{Asm, Cond, Label, Reg, Xmm};
+use crate::jit::direct::NOT_THIS_WAY;
 use crate::jit::mem::CodeBuf;
 use crate::jit::{
-    JitContext, JitHelpers, JitVal, STATUS_DEOPT, STATUS_RETURN, STATUS_STEP_LIMIT, TAG_BOOL,
-    TAG_NULL, TAG_NUM, TAG_OBJ, TAG_OTHER, TAG_STR_CONST, TAG_UNDEF,
+    JitContext, JitHelpers, JitSlot, JitVal, STATUS_DEOPT, STATUS_RETURN, STATUS_STEP_LIMIT,
+    TAG_BOOL, TAG_NULL, TAG_NUM, TAG_OBJ, TAG_OTHER, TAG_STR_CONST, TAG_UNDEF,
 };
 use crate::value::layout::{self, Words, flag, kind};
 use crate::value::{ALL, Site};
@@ -43,8 +44,7 @@ pub struct CompiledChunk {
     pub promoted_globals: Vec<(u32, bool)>,
     /// Some of its variables are in an environment that a call has to make.
     pub needs_env: bool,
-    /// Where a `Vec` has the address of its elements.
-    pub pointer: usize,
+    pub words: Words,
     /// By instruction, what is open there: an index into `states`. Empty when
     /// nothing ever is.
     state_at: Vec<u16>,
@@ -752,7 +752,6 @@ pub fn compile_chunk(chunk: &Chunk, wide: &[u32]) -> Option<CompiledChunk> {
     }
 
     let needs_env = chunk.code.iter().any(uses_env);
-    let vec_words = layout::vec_words();
     let mut c = Compiler::new(chunk, &cfg, &promoted_globals, wide);
     c.own_env = needs_env;
     c.scope = layout::scope_words();
@@ -769,7 +768,7 @@ pub fn compile_chunk(chunk: &Chunk, wide: &[u32]) -> Option<CompiledChunk> {
         osr_entries,
         promoted_globals,
         needs_env,
-        pointer: vec_words.pointer,
+        words: layout::vec_words(),
         state_at: cfg.state_at,
         states: cfg.states,
     })
@@ -1751,7 +1750,8 @@ impl<'a> Compiler<'a> {
                             self.store_num_slot(d, Xmm::Xmm0);
                         }
                         Some(Constant::Str(_)) => {
-                            self.asm.mov32_r_imm(Reg::Rax, idx);
+                            let text = &raw const self.chunk.constants[idx as usize];
+                            self.asm.mov_r_address(Reg::Rax, text as usize);
                             self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(d), Reg::Rax);
                             self.asm
                                 .mov8_mem_imm(Reg::Rbp, self.slot_tag(d), TAG_STR_CONST);
@@ -2838,6 +2838,38 @@ impl<'a> Compiler<'a> {
                     let base = d - total;
                     let [fail_before, resume] = self.slow_label(ip, ip + 1, d, total);
                     let fail_after = self.deopt_label(ip + 1, base, STATUS_DEOPT);
+                    let [call, done] = [self.asm.label(), self.asm.label()];
+                    let callee = base + usize::from(is_method);
+                    self.emit_id(callee, Reg::Rcx, call);
+                    self.emit_object(Reg::Rdi, Reg::Rcx);
+                    self.asm.cmp8_mem_imm(Reg::Rdi, 0, kind::FUNCTION);
+                    self.asm.jcc(Cond::Ne, call);
+                    self.asm.mov_r_ptr(Reg::Rax, Reg::Rdi, layout::CODE as i32);
+                    let chunk = layout::COUNTED + offset_of!(FunctionProto, chunk);
+                    self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, chunk as i32);
+                    let direct = layout::COUNTED + offset_of!(Chunk, jit) + JitSlot::DIRECT;
+                    self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, direct as i32);
+                    self.asm.test_rr(Reg::Rax, Reg::Rax);
+                    self.asm.jcc(Cond::E, call);
+                    self.asm
+                        .lea_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(callee));
+                    self.asm.mov32_r_imm(Reg::Rdx, u32::from(argc));
+                    self.asm.mov32_r_imm(Reg::Rcx, u32::from(is_method));
+                    self.asm.call_r(Reg::Rax);
+                    self.asm.cmp32_r_imm(Reg::Rax, NOT_THIS_WAY);
+                    self.asm.jcc(Cond::E, call);
+                    self.asm.cmp32_r_imm(Reg::Rax, 0xff);
+                    self.asm.jcc(Cond::E, fail_after);
+                    self.asm.movsd_x_mem(
+                        Xmm::Xmm0,
+                        Reg::Rbx,
+                        offset_of!(JitContext, ret_bits) as i32,
+                    );
+                    self.asm
+                        .movsd_mem_x(Reg::Rbp, self.slot_bits(base), Xmm::Xmm0);
+                    self.asm.mov8_mem_r(Reg::Rbp, self.slot_tag(base), Reg::Rax);
+                    self.asm.jmp(done);
+                    self.asm.bind(call);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm.mov32_r_imm(Reg::Rsi, u32::from(argc));
                     self.asm.mov32_r_imm(Reg::Rdx, u32::from(is_method));
@@ -2851,6 +2883,7 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.scratch_out());
                     self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(base), Reg::Rcx);
                     self.asm.mov8_mem_r(Reg::Rbp, self.slot_tag(base), Reg::Rax);
+                    self.asm.bind(done);
                     self.asm.bind(resume);
                     for s in base..d {
                         self.slot_tag_known[s] = 0;

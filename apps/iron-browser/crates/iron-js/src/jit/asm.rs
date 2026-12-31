@@ -479,6 +479,11 @@ impl Asm {
         self.mov_r_mem(dst, base, disp);
     }
 
+    /// Stores an address.
+    pub fn mov_ptr_r(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.mov_mem_r(base, disp, src);
+    }
+
     /// An address known now.
     pub fn mov_r_address(&mut self, dst: Reg, address: usize) {
         self.mov_r_imm64(dst, address as u64);
