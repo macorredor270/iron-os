@@ -2897,7 +2897,10 @@ pub fn array_index(key: &str) -> Option<usize> {
         if !byte.is_ascii_digit() {
             return None;
         }
-        value = value * 10 + usize::from(byte - b'0');
+        // Ten digits may not fit a 32-bit `usize`.
+        value = value
+            .saturating_mul(10)
+            .saturating_add(usize::from(byte - b'0'));
     }
     // `2**32 - 1` is a name like any other.
     (value < 0xffff_ffff).then_some(value)
