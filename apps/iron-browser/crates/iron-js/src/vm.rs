@@ -1882,11 +1882,6 @@ impl Engine {
     #[inline(never)]
     fn operator(&mut self, frame: &mut Frame, op: Op) -> Result<(), Unwind> {
         let (right, left) = (frame.pop(), frame.pop());
-        if let Value::Str(old) = &left
-            && matches!(op, Op::Add)
-        {
-            self.release_target(frame, old, &right);
-        }
         let value = self.binary(op, left, right)?;
         frame.push(value);
         Ok(())
@@ -5654,77 +5649,6 @@ impl Engine {
             .to_property_key(&self.heap))
     }
 
-    /// `s += x`: empties `s`, which is about to be overwritten, so that its
-    /// text has one owner left. Only when nothing can throw before the store.
-    fn release_target(&mut self, frame: &mut Frame, old: &Text, right: &Value) {
-        if !matches!(right, Value::Str(_) | Value::Number(_) | Value::Bool(_)) {
-            return;
-        }
-        // A script stores the result once more, as its completion value: that
-        // slot, about to be overwritten too, holds the same text.
-        if self.release_store(frame, frame.ip, old) {
-            self.release_store(frame, frame.ip + 1, old);
-        }
-    }
-
-    /// Empties what the store at `ip` will write, if that holds `old`.
-    fn release_store(&mut self, frame: &mut Frame, ip: usize, old: &Text) -> bool {
-        let holds = |value: &Value| matches!(value, Value::Str(text) if Text::ptr_eq(text, old));
-        match frame.chunk.code.get(ip) {
-            Some(&Op::SetLocal(slot)) if holds(&frame.env.get(slot)) => {
-                frame.env.set(slot, Value::Undefined);
-                true
-            }
-            Some(&(Op::SetReg(slot) | Op::PopReg(slot))) if holds(frame.reg(slot)) => {
-                frame.set_reg(slot, Value::Undefined);
-                true
-            }
-            Some(&Op::SetOuter(hops, slot)) => outer_env(&frame.env, hops).is_some_and(|env| {
-                let held = holds(&env.get(slot));
-                if held {
-                    env.set(slot, Value::Undefined);
-                }
-                held
-            }),
-            Some(&(Op::SetGlobal(index) | Op::SetGlobalStrict(index))) => {
-                let Ok(name) = text(&frame.chunk, index) else {
-                    return false;
-                };
-                if let Some(value) = self.lexicals.get_mut(&*name) {
-                    let held = holds(value);
-                    if held {
-                        *value = Value::Undefined;
-                    }
-                    held
-                } else {
-                    self.release_property(self.global_object, &name, old)
-                }
-            }
-            // `object.text += x`, with the object under the two operands.
-            Some(&Op::SetField(index, _)) => {
-                match (frame.stack.last(), text(&frame.chunk, index)) {
-                    (Some(&Value::Object(object)), Ok(name)) => {
-                        self.release_property(object, &name, old)
-                    }
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    /// Only an own, writable data property: nothing runs when it is written.
-    fn release_property(&mut self, object: ObjId, name: &str, old: &Text) -> bool {
-        let held = matches!(
-            self.heap.own(object, name),
-            Some(Slot::Data(Value::Str(text))) if Text::ptr_eq(&text, old)
-        ) && self.heap.is_writable(object, name);
-        if held {
-            self.heap.set_property(object, name, Value::Undefined);
-        }
-        held
-    }
-
     fn binary(&mut self, op: Op, left: Value, right: Value) -> Result<Value, Unwind> {
         if let (Value::Number(a), Value::Number(b)) = (&left, &right) {
             return Ok(Value::Number(arithmetic(op, *a, *b)));
@@ -5737,26 +5661,22 @@ impl Engine {
             };
             let right = self.to_primitive(&right, Hint::Default)?;
             if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
-                // A text with no other owner grows in place (amortised doubling).
-                let mut joined = match left {
-                    Value::Str(a) => a.into_string(match &right {
-                        Value::Str(b) => b.len(),
-                        _ => 0,
-                    }),
-                    other => self.text_of(&other)?,
+                let left = match left {
+                    Value::Str(text) => text,
+                    other => self.text_of(&other)?.into(),
                 };
-                let seam = joined.len();
-                match &right {
-                    Value::Str(text) => joined.push_str(text),
-                    _ => joined.push_str(&self.text_of(&right)?),
-                }
-                // Two halves of a surrogate pair that meet become one character.
-                if joined.as_bytes().get(seam) == Some(&0xf4)
-                    && let Some(whole) = crate::units::joined(&joined)
-                {
-                    joined = whole;
-                }
-                return Ok(Value::Str(joined.into()));
+                let right = match right {
+                    Value::Str(text) => text,
+                    other => self.text_of(&other)?.into(),
+                };
+                let Some(joined) = left.join(&right) else {
+                    return Err(Unwind::Error(JsError::new(
+                        "RangeError: Invalid string length",
+                        0,
+                        0,
+                    )));
+                };
+                return Ok(Value::Str(joined));
             }
             (left, right)
         } else {
