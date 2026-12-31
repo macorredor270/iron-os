@@ -25,8 +25,8 @@ use crate::known::Known;
 use crate::math;
 use crate::units;
 use crate::value::{
-    ALL, Attr, Heap, IterState, MAX_ARRAY, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot,
-    Value, int32, loose_equals, strict_equals,
+    ALL, Attr, Fields, Heap, IterState, Link, MAX_ARRAY, ObjId, Object, Part, Proto, ScopeEnv,
+    Slot, Value, int32, loose_equals, strict_equals,
 };
 
 /// Steps a call costs.
@@ -2362,7 +2362,7 @@ impl Engine {
         };
         // Bound functions, `call`, `apply` and natives that receive
         // themselves are `begin`'s.
-        if id == self.call_id || id == self.apply_id || props.props.iter().next().is_some() {
+        if id == self.call_id || id == self.apply_id || props.iter().next().is_some() {
             return Ok(false);
         }
         let function = *function;
@@ -2799,7 +2799,7 @@ impl Engine {
                 if let Value::Object(function) = function
                     && let Some(Object::Function { home, .. }) = self.heap.get_mut(function)
                 {
-                    *home = Some(object);
+                    *home = object.into();
                 }
                 let attr = Attr {
                     enumerable,
@@ -2854,8 +2854,8 @@ impl Engine {
                 let id = self.heap.alloc(Object::Function {
                     proto: proto.clone(),
                     env: Some(frame.env.clone()),
-                    home: None,
-                    props: PlainObject::default(),
+                    home: Link::NONE,
+                    props: Fields::default(),
                 });
                 frame.push(Value::Object(id));
             }
@@ -3346,7 +3346,7 @@ impl Engine {
     fn set_member(&mut self, object: &Value, key: &Value, value: Value) -> Result<bool, Unwind> {
         if let (Value::Object(id), Value::Number(number)) = (object, key)
             && *number as usize as f64 == *number
-            && !self.heap.sealed.contains(id)
+            && !self.heap.is_sealed(*id)
             && !self.heap.is_mapped(*id)
             && let Some(elements) = self.heap.array_mut(*id)
         {
@@ -3619,7 +3619,7 @@ impl Engine {
             return;
         };
         let generator = proto.is_generator;
-        if props.props.get("prototype").is_some()
+        if props.get("prototype").is_some()
             || (!generator && (proto.is_arrow || proto.is_async || home.is_some()))
         {
             return;
@@ -3853,7 +3853,7 @@ impl Engine {
         let Some(Object::Native { props, .. }) = self.heap.get(id) else {
             return None;
         };
-        let field = |key| props.props.get(key).map(|(_, value, _)| value.clone());
+        let field = |key| props.get(key).map(|(_, value, _)| value.clone());
         let Value::Object(first) = field("$args")? else {
             return None;
         };
@@ -3911,7 +3911,7 @@ impl Engine {
                 Some(Object::Native {
                     function, props, ..
                 }) => {
-                    if props.props.get("$args").is_some()
+                    if props.get("$args").is_some()
                         && let Some((target, bound_this)) = self.unbind(id, &mut args)
                     {
                         self.count()?;
@@ -3920,7 +3920,7 @@ impl Engine {
                     }
                     // A native with state of its own receives itself; one
                     // without must see `toString.call(null)` as it is.
-                    let own = &props.props;
+                    let own = props;
                     // Its state is in `$` names; a redefined `length` is none.
                     let stateful = own.get("$target").is_some()
                         || (this.is_nullish()
@@ -3980,7 +3980,7 @@ impl Engine {
         if !chunk.simple || proto.is_class || proto.rest.is_some() || proto.itself.is_some() {
             return Ok(None);
         }
-        let (chunk, parent, home) = (chunk.clone(), env.clone(), *home);
+        let (chunk, parent, home) = (chunk.clone(), env.clone(), home.get());
         let (arrow, strict) = (proto.is_arrow, proto.strict);
         // Sloppy code sees a primitive receiver wrapped, which `activate` does.
         if method
@@ -4205,8 +4205,8 @@ impl Engine {
         self.heap.alloc(Object::Function {
             proto: proto.clone(),
             env: Some(env),
-            home: None,
-            props: PlainObject::default(),
+            home: Link::NONE,
+            props: Fields::default(),
         })
     }
 
@@ -4271,7 +4271,7 @@ impl Engine {
         else {
             return None;
         };
-        if id == self.call_id || id == self.apply_id || props.props.iter().next().is_some() {
+        if id == self.call_id || id == self.apply_id || props.iter().next().is_some() {
             return None;
         }
         Some(*function)
@@ -4310,7 +4310,7 @@ impl Engine {
     #[cfg(jit)]
     pub(crate) fn jit_env(&mut self, id: ObjId, chunk: &Chunk) -> Rc<ScopeEnv> {
         let (parent, home) = match self.heap.get(id) {
-            Some(Object::Function { env, home, .. }) => (env.clone(), *home),
+            Some(Object::Function { env, home, .. }) => (env.clone(), home.get()),
             _ => (None, None),
         };
         let mut env = self.jit_envs.pop();
@@ -4647,7 +4647,7 @@ impl Engine {
         else {
             return Err(type_error("not a function"));
         };
-        let (mut proto, parent, home) = (proto.clone(), env.clone(), *home);
+        let (mut proto, parent, home) = (proto.clone(), env.clone(), home.get());
         if let Some(lazy) = &proto.lazy {
             let full = match lazy.compiled.get() {
                 Some(full) => full.clone(),
@@ -4725,9 +4725,9 @@ impl Engine {
         match self.heap.get(*id) {
             // A built-in class is a native with a `prototype` (`Proxy` has
             // none); a bound function is what its target is.
-            Some(Object::Native { name, props, .. }) => match props.props.get("$target") {
+            Some(Object::Native { name, props, .. }) => match props.get("$target") {
                 Some((_, target, _)) => self.is_constructor(target),
-                None => props.props.get("prototype").is_some() || name == "Proxy",
+                None => props.get("prototype").is_some() || &**name == "Proxy",
             },
             Some(Object::Function { proto, home, .. }) => {
                 proto.is_class
@@ -4862,7 +4862,7 @@ impl Engine {
         self.heap
             .define(class, "prototype", Value::Object(prototype), fixed);
         if let Some(Object::Function { home, .. }) = self.heap.get_mut(class) {
-            *home = Some(prototype);
+            *home = prototype.into();
         }
         Ok(())
     }
@@ -5333,7 +5333,7 @@ impl Engine {
         self.check_memory()?;
         if let Value::Str(text) = source {
             let items: Vec<Value> = text.chars().map(character).collect();
-            let state = IterState::Items(items.into_iter());
+            let state = IterState::Items(Box::new(items.into_iter()));
             return Ok(self.heap.alloc(Object::Iterator(state)));
         }
         if let Value::Object(id) = source
@@ -5356,7 +5356,7 @@ impl Engine {
             }
             _ => {
                 let next = self.get_known(&iterator, Known::Next)?;
-                IterState::Object(iterator, next)
+                IterState::Object(Box::new((iterator, next)))
             }
         };
         Ok(self.heap.alloc(Object::Iterator(state)))
@@ -5452,8 +5452,8 @@ impl Engine {
                 let (value, done) = self.generator_step(generator, input)?;
                 (!done).then_some(value)
             }
-            IterState::Object(iterator, next) => {
-                let (iterator, next) = (iterator.clone(), next.clone());
+            IterState::Object(parts) => {
+                let (iterator, next) = (**parts).clone();
                 let result = self.call_value(next, iterator, Vec::new())?;
                 let (value, done) = self.open_result(&result)?;
                 (!done).then_some(value)
@@ -5482,7 +5482,7 @@ impl Engine {
             // A page's own `next` is called, for arrays and all.
             let iterator = self.open_iterator(&source)?;
             let next = self.get_known(&iterator, Known::Next)?;
-            let state = IterState::Object(iterator, next);
+            let state = IterState::Object(Box::new((iterator, next)));
             return Ok(Value::Object(self.heap.alloc(Object::Iterator(state))));
         }
         if let Value::Object(id) = source
@@ -5514,7 +5514,7 @@ impl Engine {
                 let input = Resume::Return(Value::Undefined);
                 return self.generator_step(*generator, input).map(|_| ());
             }
-            Some(Object::Iterator(IterState::Object(iterator, _))) => iterator.clone(),
+            Some(Object::Iterator(IterState::Object(parts))) => parts.0.clone(),
             _ => return Ok(()),
         };
         // Once: a `return()` that throws must not be called again.
@@ -5589,7 +5589,7 @@ impl Engine {
 
     /// An iterator over `items`, as `values()` and the like return.
     pub(crate) fn iterator_over(&mut self, items: Vec<Value>) -> Value {
-        let state = IterState::Items(items.into_iter());
+        let state = IterState::Items(Box::new(items.into_iter()));
         Value::Object(self.heap.alloc(Object::Iterator(state)))
     }
 

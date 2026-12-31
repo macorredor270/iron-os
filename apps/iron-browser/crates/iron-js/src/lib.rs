@@ -35,6 +35,7 @@ pub mod parser;
 mod proxy;
 pub mod regex;
 mod regex_data;
+mod slots;
 pub mod stdlib;
 mod strings;
 mod temporal;
