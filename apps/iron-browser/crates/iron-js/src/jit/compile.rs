@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::mem::offset_of;
 
 use crate::bytecode::{Chunk, Constant, FunctionProto, Op};
-use crate::jit::asm::{Asm, Cond, Label, Reg, Xmm};
+use crate::jit::asm::{Asm, Cond, Label, REG_CACHE, Reg, SLOT_CACHE, Xmm};
 use crate::jit::direct::{MAKES, METHOD, NOT_THIS_WAY, PLAIN};
 use crate::jit::mem::CodeBuf;
 use crate::jit::{
@@ -833,8 +833,8 @@ impl<'a> Compiler<'a> {
         wide: &'a [u32],
     ) -> Compiler<'a> {
         let mut asm = Asm::new();
-        let op_labels = (0..chunk.code.len()).map(|_| asm.label()).collect();
-        let epilogue = asm.label();
+        let op_labels = (0..chunk.code.len()).map(|_| asm.fresh_label()).collect();
+        let epilogue = asm.fresh_label();
         let deopt_common = asm.label();
         let raw = (cfg.max_stack * 16 + 32) as i32;
         let sub_rsp = raw + 8;
@@ -1243,7 +1243,7 @@ impl<'a> Compiler<'a> {
     /// the place just after that code, to be bound there: from it on nothing is
     /// known of the result.
     fn slow_label(&mut self, ip: usize, next_ip: usize, depth: usize, takes: usize) -> [Label; 2] {
-        let (label, resume) = (self.asm.label(), self.asm.label());
+        let (label, resume) = (self.asm.fresh_label(), self.asm.fresh_label());
         self.slow.push(SlowStub {
             label,
             ip,
@@ -1306,29 +1306,13 @@ impl<'a> Compiler<'a> {
 
     #[inline(always)]
     fn slot_xmm(slot: usize) -> Option<Xmm> {
-        match slot {
-            0 => Some(Xmm::Xmm4),
-            1 => Some(Xmm::Xmm5),
-            2 => Some(Xmm::Xmm6),
-            3 => Some(Xmm::Xmm7),
-            _ => None,
-        }
+        SLOT_CACHE.get(slot).copied()
     }
 
     #[inline(always)]
     fn reg_xmm(reg_slot: u16) -> (usize, Xmm) {
-        let bank = (reg_slot as usize) & 7;
-        let xmm = match bank {
-            0 => Xmm::Xmm8,
-            1 => Xmm::Xmm9,
-            2 => Xmm::Xmm10,
-            3 => Xmm::Xmm11,
-            4 => Xmm::Xmm12,
-            5 => Xmm::Xmm13,
-            6 => Xmm::Xmm14,
-            _ => Xmm::Xmm15,
-        };
-        (bank, xmm)
+        let bank = reg_slot as usize % REG_CACHE.len();
+        (bank, REG_CACHE[bank])
     }
 
     #[inline(always)]
@@ -1380,7 +1364,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn deopt_label(&mut self, ip: usize, depth: usize, status: u32) -> Label {
-        let label = self.asm.label();
+        let label = self.asm.fresh_label();
         self.deopts.push(DeoptStub {
             label,
             ip,
@@ -1472,8 +1456,8 @@ impl<'a> Compiler<'a> {
 
     fn call_helper(&mut self, helper_off: i32) {
         self.asm
-            .mov_r_mem(Reg::Rax, Reg::Rbx, offset_of!(JitContext, helpers) as i32);
-        self.asm.mov_r_mem(Reg::Rax, Reg::Rax, helper_off);
+            .mov_r_ptr(Reg::Rax, Reg::Rbx, offset_of!(JitContext, helpers) as i32);
+        self.asm.mov_r_ptr(Reg::Rax, Reg::Rax, helper_off);
         self.asm.call_r(Reg::Rax);
         // System V ABI clobbers all XMM registers across calls.
         self.invalidate_all_xmm();
@@ -1495,13 +1479,13 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(Cond::Ne, done);
         self.asm.movsd_mem_x(Reg::Rbp, -32, Xmm::Xmm1);
         if dst != Reg::Rax {
-            self.asm.mov_mem_r(Reg::Rbp, -24, Reg::Rax);
+            self.asm.mov32_mem_r(Reg::Rbp, -24, Reg::Rax);
         }
         self.asm.movq_r_x(Reg::Rdi, src);
         self.call_helper(offset_of!(JitHelpers, int32) as i32);
         if dst != Reg::Rax {
             self.asm.mov_rr(dst, Reg::Rax);
-            self.asm.mov_r_mem(Reg::Rax, Reg::Rbp, -24);
+            self.asm.mov32_r_mem(Reg::Rax, Reg::Rbp, -24);
         }
         self.asm.movsd_x_mem(Xmm::Xmm1, Reg::Rbp, -32);
         self.asm.bind(done);
@@ -1756,8 +1740,9 @@ impl<'a> Compiler<'a> {
 
     fn emit_truthy_branch(&mut self, slot: usize, target: Label, jump_if_false: bool, fail: Label) {
         if self.slot_tag_known[slot] == TAG_BOOL {
-            self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot));
-            self.asm.test_rr(Reg::Rcx, Reg::Rcx);
+            self.asm
+                .mov32_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot));
+            self.asm.test32_rr(Reg::Rcx, Reg::Rcx);
             self.asm
                 .jcc(if jump_if_false { Cond::E } else { Cond::Ne }, target);
             return;
@@ -1771,8 +1756,9 @@ impl<'a> Compiler<'a> {
             .movzx8_r_mem(Reg::Rax, Reg::Rbp, self.slot_tag(slot));
         self.asm.cmp32_r_imm(Reg::Rax, TAG_BOOL as i32);
         self.asm.jcc(Cond::Ne, check_num);
-        self.asm.mov_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot));
-        self.asm.test_rr(Reg::Rcx, Reg::Rcx);
+        self.asm
+            .mov32_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot));
+        self.asm.test32_rr(Reg::Rcx, Reg::Rcx);
         self.asm
             .jcc(if jump_if_false { Cond::E } else { Cond::Ne }, target);
         self.asm.jmp(done);
@@ -1845,18 +1831,23 @@ impl<'a> Compiler<'a> {
 
         self.asm.mov_rr(Reg::Rbx, Reg::Rdi);
         self.asm
-            .mov_r_mem(Reg::R12, Reg::Rbx, offset_of!(JitContext, regs) as i32);
+            .mov_r_ptr(Reg::R12, Reg::Rbx, offset_of!(JitContext, regs) as i32);
         self.asm
-            .mov_r_mem(Reg::R13, Reg::Rbx, offset_of!(JitContext, tags) as i32);
+            .mov_r_ptr(Reg::R13, Reg::Rbx, offset_of!(JitContext, tags) as i32);
         self.asm
-            .mov_r_mem(Reg::R14, Reg::Rbx, offset_of!(JitContext, consts) as i32);
+            .mov_r_ptr(Reg::R14, Reg::Rbx, offset_of!(JitContext, consts) as i32);
         self.asm
-            .mov_r_mem(Reg::R15, Reg::Rbx, offset_of!(JitContext, dirty) as i32);
+            .mov_r_ptr(Reg::R15, Reg::Rbx, offset_of!(JitContext, dirty) as i32);
         self.asm.jmp_r(Reg::Rsi);
 
         let n = self.chunk.code.len();
         let mut ip = 0;
         while ip < n {
+            // Nothing gets there.
+            let Some(d) = self.cfg.depths[ip] else {
+                ip += 1;
+                continue;
+            };
             if self.cfg.is_target[ip] || ip == 0 {
                 self.reset_known();
             }
@@ -1867,11 +1858,6 @@ impl<'a> Compiler<'a> {
             if self.cfg.is_loop_header[ip] && self.cfg.depths[ip] == Some(0) {
                 self.osr_entries.push((ip, self.asm.offset()));
             }
-
-            let Some(d) = self.cfg.depths[ip] else {
-                ip += 1;
-                continue;
-            };
 
             let op = self.chunk.code[ip];
             let can_fuse1 = ip + 1 < n && !self.cfg.is_target[ip + 1];
@@ -2752,8 +2738,8 @@ impl<'a> Compiler<'a> {
                         .cmp8_mem_imm(Reg::Rbp, self.slot_tag(d - 2), TAG_BOOL);
                     self.asm.jcc(Cond::Ne, fail);
                     self.asm
-                        .mov_r_mem(Reg::Rax, Reg::Rbp, self.slot_bits(d - 2));
-                    self.asm.test_rr(Reg::Rax, Reg::Rax);
+                        .mov32_r_mem(Reg::Rax, Reg::Rbp, self.slot_bits(d - 2));
+                    self.asm.test32_rr(Reg::Rax, Reg::Rax);
                     self.asm.jcc(Cond::E, fail);
                     self.asm
                         .mov_r_mem(Reg::Rax, Reg::Rbp, self.slot_bits(d - 1));
@@ -3206,7 +3192,7 @@ impl<'a> Compiler<'a> {
         // ---- Shared deopt spill + exit
         self.asm.bind(self.deopt_common);
         self.asm
-            .mov_mem_r(Reg::Rbx, offset_of!(JitContext, exit_ip) as i32, Reg::Rax);
+            .mov32_mem_r(Reg::Rbx, offset_of!(JitContext, exit_ip) as i32, Reg::Rax);
         self.asm.mov32_mem_r(
             Reg::Rbx,
             offset_of!(JitContext, exit_depth) as i32,
@@ -3220,7 +3206,7 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(Cond::E, copy_done);
         self.asm.lea_r_mem(Reg::Rsi, Reg::Rbp, self.stack_base);
         self.asm
-            .mov_r_mem(Reg::Rdi, Reg::Rbx, offset_of!(JitContext, spill) as i32);
+            .mov_r_ptr(Reg::Rdi, Reg::Rbx, offset_of!(JitContext, spill) as i32);
         self.asm.bind(copy_loop);
         self.asm.mov_r_mem(Reg::R8, Reg::Rsi, 0);
         self.asm.mov_mem_r(Reg::Rdi, 0, Reg::R8);
@@ -3338,14 +3324,15 @@ impl<'a> Compiler<'a> {
         self.asm.jmp(ret_false);
 
         self.asm.bind(same_non_num);
-        // There is only one `undefined` and one `null`, whatever their bits.
+        // There is only one `undefined` and one `null`, whatever their bits; those
+        // of the others are 32.
         self.asm.cmp32_r_imm(Reg::Rax, TAG_UNDEF as i32);
         self.asm
             .jcc(Cond::Ae, if negate { ret_false } else { ret_true });
         self.asm
-            .mov_r_mem(Reg::Rax, Reg::Rbp, self.slot_bits(slot_a));
+            .mov32_r_mem(Reg::Rax, Reg::Rbp, self.slot_bits(slot_a));
         self.asm
-            .mov_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot_b));
+            .mov32_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot_b));
         self.asm.cmp_rr(Reg::Rax, Reg::Rcx);
         self.asm
             .jcc(if negate { Cond::Ne } else { Cond::E }, ret_true);

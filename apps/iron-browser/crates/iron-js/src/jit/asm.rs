@@ -77,6 +77,20 @@ impl Xmm {
     }
 }
 
+/// Registers that cache the first slots of the stack.
+pub const SLOT_CACHE: &[Xmm] = &[Xmm::Xmm4, Xmm::Xmm5, Xmm::Xmm6, Xmm::Xmm7];
+/// Registers that cache variables.
+pub const REG_CACHE: &[Xmm] = &[
+    Xmm::Xmm8,
+    Xmm::Xmm9,
+    Xmm::Xmm10,
+    Xmm::Xmm11,
+    Xmm::Xmm12,
+    Xmm::Xmm13,
+    Xmm::Xmm14,
+    Xmm::Xmm15,
+];
+
 /// x86-64 condition codes (`0F 8x` rel32 conditional jumps).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -130,6 +144,11 @@ impl Asm {
         let id = self.labels.len();
         self.labels.push(None);
         Label(id)
+    }
+
+    /// A label that no scratch register has a value at.
+    pub fn fresh_label(&mut self) -> Label {
+        self.label()
     }
 
     pub fn bind(&mut self, label: Label) {

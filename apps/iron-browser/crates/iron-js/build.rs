@@ -7,7 +7,7 @@ fn main() {
     // The AArch64 back end leaves the data cache clean to the kernel, which
     // only holds under IRON OS (`target_os = "none"`).
     let jit = match var("CARGO_CFG_TARGET_ARCH").as_str() {
-        "x86_64" => true,
+        "x86_64" | "x86" => true,
         "aarch64" => var("CARGO_CFG_TARGET_OS") == "none",
         _ => false,
     };

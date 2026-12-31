@@ -2,11 +2,12 @@
 //!
 //! Written 100% from scratch in `#![no_std]` + `alloc` Rust with W^X
 //! executable memory (`mmap` RW -> emit -> `mprotect` RX). One compiler, one
-//! assembler per architecture (x86-64 and AArch64); it compiles out to a
+//! assembler per architecture (x86-64, x86-32 and AArch64); it compiles out to a
 //! zero-cost stub elsewhere.
 
 #[cfg(jit)]
 #[cfg_attr(target_arch = "aarch64", path = "asm_a64.rs")]
+#[cfg_attr(target_arch = "x86", path = "asm_x86.rs")]
 mod asm;
 // The AArch64 encoder, checked from the host.
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -209,7 +210,7 @@ impl JitSlot {
 
 /// One 16-byte tagged slot on the JIT virtual operand stack.
 #[cfg(jit)]
-#[repr(C)]
+#[repr(C, align(8))] // x86-32 would make it 12 bytes
 #[derive(Clone, Copy, Default)]
 pub(crate) struct JitVal {
     pub bits: u64,

@@ -13,6 +13,13 @@ const SYS_MMAP: usize = 9;
 const SYS_MPROTECT: usize = 10;
 #[cfg(target_arch = "x86_64")]
 const SYS_MUNMAP: usize = 11;
+/// `mmap2`: the offset, always 0 here, counts pages.
+#[cfg(target_arch = "x86")]
+const SYS_MMAP: usize = 192;
+#[cfg(target_arch = "x86")]
+const SYS_MPROTECT: usize = 125;
+#[cfg(target_arch = "x86")]
+const SYS_MUNMAP: usize = 91;
 #[cfg(target_arch = "aarch64")]
 const SYS_MMAP: usize = 222;
 #[cfg(target_arch = "aarch64")]
@@ -108,6 +115,45 @@ fn is_err(ret: isize) -> bool {
     (-4095..0).contains(&ret)
 }
 
+#[cfg(target_arch = "x86")]
+unsafe fn syscall6(
+    num: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> isize {
+    // LLVM keeps some of these registers to itself, so all are loaded by hand.
+    let args = [num, a1, a2, a3, a4, a5, a6];
+    let ret: isize;
+    unsafe {
+        asm!(
+            "push ebp",
+            "push ebx",
+            "push esi",
+            "push edi",
+            "mov ebx, [eax + 4]",
+            "mov ecx, [eax + 8]",
+            "mov edx, [eax + 12]",
+            "mov esi, [eax + 16]",
+            "mov edi, [eax + 20]",
+            "mov ebp, [eax + 24]",
+            "mov eax, [eax]",
+            "int 0x80",
+            "pop edi",
+            "pop esi",
+            "pop ebx",
+            "pop ebp",
+            inlateout("eax") args.as_ptr() => ret,
+            out("ecx") _,
+            out("edx") _,
+        );
+    }
+    ret
+}
+
 #[cfg(target_arch = "aarch64")]
 unsafe fn syscall6(
     num: usize,
@@ -164,7 +210,7 @@ unsafe fn syscall6(
     ret
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "x86")))]
 mod tests {
     use super::*;
 

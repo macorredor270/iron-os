@@ -1050,3 +1050,16 @@ fn parameter_defaults_cannot_read_later_parameters() {
         .unwrap();
     assert_eq!(value.to_js_string(engine.heap()), "1,1,1,1,8");
 }
+
+/// Names above the last index are not indices, on 32-bit machines either.
+#[test]
+fn numbers_past_the_last_index_are_names() {
+    let mut engine = iron_js::Engine::new(iron_js::Limits::default());
+    let out = engine
+        .eval(
+            "var a = [0]; a[4294967296] = 1; a['4294967297'] = 2; a[4294967295] = 3;
+             [a.length, a[0], a[1], a[4294967296], a['4294967297'], a[4294967295]].join()",
+        )
+        .unwrap();
+    assert_eq!(out.to_js_string(engine.heap()), "1,0,,1,2,3");
+}
