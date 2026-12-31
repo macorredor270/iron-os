@@ -284,7 +284,7 @@ impl Frame {
 
     #[cfg(jit)]
     pub(crate) fn jit_this_encoded(&self, held: &mut Vec<Value>) -> (u64, u8) {
-        crate::jit::encode(held, &self.env.get(0))
+        crate::jit::encode(held, &self.env.of_call().get(0))
     }
 
     /// Whether the handlers open here are those that compiled code knows of.
