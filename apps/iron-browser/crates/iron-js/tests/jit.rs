@@ -410,3 +410,31 @@ fn calls_with_lists_of_arguments_are_compiled() {
          6|9|5||2|9||1|true|none|2|none|6|4"
     );
 }
+
+/// IRON OS gives a program 1 MiB of stack: compiled calls with many variables
+/// and operands, one inside another, also through natives, end in an error.
+#[test]
+fn deep_recursion_of_big_functions_fits_a_small_stack() {
+    let vars: String = (0..80).map(|i| format!("var v{i} = n + {i};")).collect();
+    let sum: String = (0..80).map(|i| format!(" + v{i}")).collect();
+    let args: String = (0..70).map(|i| format!("v{i}, ")).collect();
+    let source = format!(
+        "(function () {{
+            function last() {{ return arguments[arguments.length - 1] }}
+            function big(n) {{ {vars} return n <= 0 ? 0 : [{args} big(n - 1)].length + (0{sum}) * 0 }}
+            function through(n) {{ {vars} return n <= 0 ? 0 : [{args} [n].map(k => through(k - 1))[0]].length + (0{sum}) * 0 }}
+            function plain(n) {{ return n <= 0 ? 0 : 1 + plain(n - 1) }}
+            const out = [];
+            for (let i = 0; i < 40; i++) {{ big(3); through(3); plain(3) }}
+            for (const f of [big, through, plain]) {{
+                out.push(f(12));
+                try {{ f(1e9); out.push('no error') }} catch (error) {{ out.push(error.name) }}
+                out.push(f(12));
+            }}
+            return out.join();
+        }})()"
+    );
+    let thread = std::thread::Builder::new().stack_size(1 << 20);
+    let out = thread.spawn(move || eval(&source)).unwrap().join().unwrap();
+    assert_eq!(out, "71,RangeError,71,71,RangeError,71,12,RangeError,12");
+}

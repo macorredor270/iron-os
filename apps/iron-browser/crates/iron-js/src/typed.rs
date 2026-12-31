@@ -135,12 +135,8 @@ impl Kind {
             }
             _ => {
                 // The integer kinds wrap modulo their width.
-                let wrapped = if number.is_finite() {
-                    (crate::math::trunc(number) % 4294967296.0) as i64
-                } else {
-                    0
-                };
-                raw = wrapped.to_le_bytes();
+                let wrapped = crate::value::int32(number);
+                raw[..4].copy_from_slice(&wrapped.to_le_bytes());
             }
         }
         Ok(raw)

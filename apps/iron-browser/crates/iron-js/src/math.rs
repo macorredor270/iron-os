@@ -24,6 +24,11 @@ pub fn trunc(value: f64) -> f64 {
     if value.is_nan() || value.is_infinite() || value == 0.0 || abs(value) >= EXACT_INTEGER_LIMIT {
         return value;
     }
+    // 64-bit conversions are calls on 32-bit machines.
+    if abs(value) < 2_147_483_648.0 {
+        let whole = f64::from(abs(value) as i32);
+        return if value < 0.0 { -whole } else { whole };
+    }
     if value < 0.0 {
         -(((-value) as i64) as f64)
     } else {
