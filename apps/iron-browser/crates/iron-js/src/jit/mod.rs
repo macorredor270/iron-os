@@ -693,6 +693,8 @@ extern "C" fn helper_set_prop(ctx: *mut JitContext, slots: *const JitVal, _stric
             view.kind,
             crate::typed::Kind::View | crate::typed::Kind::I64 | crate::typed::Kind::U64
         ) || view.immutable
+            // It says what number it is by running something.
+            || matches!(value, Value::Object(_))
         {
             return 0;
         }

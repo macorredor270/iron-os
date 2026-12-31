@@ -565,3 +565,19 @@ fn built_ins_call_compiled_functions_many_times() {
                     246246|101|4950|60|200|199";
     assert_eq!(out, iron_js::Value::str(expected));
 }
+
+#[test]
+fn objects_say_their_number_to_typed_arrays() {
+    let mut engine = Engine::new(Limits::default());
+    let out = engine
+        .eval(
+            "(function () {
+                 const bytes = new Int8Array(1), seven = { valueOf() { return 7 } };
+                 let sum = 0;
+                 for (let i = 0; i < 100; i++) { bytes[0] = i % 2 ? seven : '3'; sum += bytes[0]; }
+                 return sum;
+             })()",
+        )
+        .unwrap();
+    assert_eq!(out, iron_js::Value::Number(500.0));
+}
