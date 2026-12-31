@@ -193,6 +193,8 @@ pub struct Compiler {
     names: Names,
     /// Some scope has a `with`.
     any_with: bool,
+    /// Lists of instructions to write the next functions in.
+    spare: Vec<Vec<Op>>,
 }
 
 /// A parameter, with or without a default, called `arguments`.
@@ -212,6 +214,7 @@ impl Compiler {
             script: Rc::default(),
             names: Names::default(),
             any_with: false,
+            spare: Vec::new(),
             scopes: Vec::new(),
             loops: Vec::new(),
             finalizers: Vec::new(),
@@ -4204,6 +4207,8 @@ impl Compiler {
         let sees_itself = !core::mem::take(&mut self.is_declaration) && !function.is_arrow;
         let fields_first = core::mem::take(&mut self.fields_first);
         let outer_chunk = core::mem::take(&mut self.chunk);
+        self.chunk.code = (self.spare.pop()).unwrap_or_else(|| Vec::with_capacity(128));
+        self.chunk.constants.reserve(16);
         let outer_loops = core::mem::take(&mut self.loops);
         // A function in a labelled loop's head must not steal its label.
         let outer_label = self.pending_label.take();
@@ -4467,6 +4472,11 @@ impl Compiler {
         chunk.name = name;
         chunk.at = function.span.start;
         chunk.script = self.source.as_ptr() as usize;
+        // The instructions move to a list of their size, the long one is kept.
+        let exact = chunk.code.as_slice().into();
+        let mut code = core::mem::replace(&mut chunk.code, exact);
+        code.clear();
+        self.spare.push(code);
         chunk.allocate_registers(&mapped_params);
         chunk.fuse();
         chunk.runs_through =

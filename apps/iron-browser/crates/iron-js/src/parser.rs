@@ -241,6 +241,8 @@ pub struct Parser {
     next_hash: usize,
     /// For telling a name given twice, by name.
     marks: Vec<u32>,
+    /// Room for lists of names, taken and given back.
+    room: Vec<Name>,
     mark: u32,
     /// Where the stack was at the start, and how long a chain has grown.
     stack: usize,
@@ -359,6 +361,7 @@ impl Parser {
             renames: 0,
             next_hash: 0,
             marks: Vec::new(),
+            room: Vec::new(),
             mark: 0,
             stack: crate::stack_floor(crate::MAX_NEST_BYTES),
             links: 0,
@@ -1268,7 +1271,8 @@ impl Parser {
         if !all().any(|statement| kind(statement).0) {
             return Ok(());
         }
-        let mut found = Vec::new();
+        let mut found = core::mem::take(&mut self.room);
+        found.clear();
         for only_plain in [true, false] {
             // Plain functions first: only the others may not come again.
             if only_plain && self.strict {
@@ -1286,13 +1290,14 @@ impl Parser {
             }
         }
         self.new_marks();
-        for name in found {
+        for &name in &found {
             // The parser's own names come more than once.
             if !self.names.str(name).starts_with('@') && !self.is_new(name) {
                 return Err(self.error("this name is already declared"));
             }
         }
-        let mut vars = Vec::new();
+        let mut vars = found;
+        vars.clear();
         for statement in all().filter(|statement| !kind(statement).0) {
             match statement {
                 Stmt::Function(f) => vars.extend(f.name),
@@ -1302,6 +1307,7 @@ impl Parser {
         if vars.iter().any(|&name| self.is_marked(name)) {
             return Err(self.error("this name is already declared"));
         }
+        self.room = vars;
         Ok(())
     }
 
@@ -1320,7 +1326,8 @@ impl Parser {
         if params.is_empty() {
             return Ok(());
         }
-        let mut found = Vec::new();
+        let mut found = core::mem::take(&mut self.room);
+        found.clear();
         params.iter().for_each(|p| bound(p, &mut found));
         if self.strict || directive {
             let kept =
@@ -1343,6 +1350,7 @@ impl Parser {
         if found.iter().any(|&name| self.is_marked(name)) {
             return Err(self.error("a parameter is declared again"));
         }
+        self.room = found;
         Ok(())
     }
 

@@ -162,12 +162,15 @@ pub struct Names {
     ends: Vec<u32>,
     /// The texts already made into constants, by [`Name::index`].
     texts: Vec<Option<Text>>,
+    /// The names of one ASCII character, which minified code is full of.
+    letters: Vec<Name>,
 }
 
 impl Names {
     pub fn new() -> Names {
         Names {
             table: SEED.to_vec(),
+            letters: alloc::vec![FREE.1; 128],
             ..Names::default()
         }
     }
@@ -182,7 +185,21 @@ impl Names {
         self.table.is_empty()
     }
 
+    #[inline]
     pub fn intern(&mut self, text: &str) -> Name {
+        let &[letter @ 0..128] = text.as_bytes() else {
+            return self.search(text);
+        };
+        let known = self.letters[usize::from(letter)];
+        if known != FREE.1 {
+            return known;
+        }
+        let name = self.search(text);
+        self.letters[usize::from(letter)] = name;
+        name
+    }
+
+    fn search(&mut self, text: &str) -> Name {
         let hash = hash(text.as_bytes());
         let mask = self.table.len() - 1;
         let mut at = hash as usize & mask;

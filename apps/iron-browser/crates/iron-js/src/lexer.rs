@@ -383,6 +383,8 @@ pub struct Lexer<'a> {
     nl_pending: bool,
     /// True before the first token has been emitted (for line-start `-->`).
     at_start: bool,
+    /// Nobody will read the errors.
+    quiet: bool,
 }
 
 /// What a lexer knows besides its text, to go on later from where it was.
@@ -437,6 +439,22 @@ const fn plain_part(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+/// The bytes that are a token whatever comes after them.
+static SINGLE: [Option<Punct>; 256] = {
+    let mut table = [None; 256];
+    table[b'{' as usize] = Some(Punct::LBrace);
+    table[b'}' as usize] = Some(Punct::RBrace);
+    table[b'(' as usize] = Some(Punct::LParen);
+    table[b')' as usize] = Some(Punct::RParen);
+    table[b'[' as usize] = Some(Punct::LBracket);
+    table[b']' as usize] = Some(Punct::RBracket);
+    table[b';' as usize] = Some(Punct::Semicolon);
+    table[b',' as usize] = Some(Punct::Comma);
+    table[b':' as usize] = Some(Punct::Colon);
+    table[b'~' as usize] = Some(Punct::BitNot);
+    table
+};
+
 static PLAIN_PART: [bool; 256] = {
     let mut table = [false; 256];
     let mut at = 0;
@@ -473,6 +491,7 @@ impl<'a> Lexer<'a> {
             after_dot: state.after_dot,
             nl_pending: state.nl_pending,
             at_start: state.at_start,
+            quiet: false,
         }
     }
 
@@ -496,7 +515,9 @@ impl<'a> Lexer<'a> {
             allow_regex: true,
             ..State::default()
         };
-        Lexer::resume(token, &mut state)
+        let mut lexer = Lexer::resume(token, &mut state);
+        lexer.quiet = true;
+        lexer
     }
 
     fn byte(&self) -> Option<u8> {
@@ -549,7 +570,13 @@ impl<'a> Lexer<'a> {
                     TokenKind::Ident(names.intern(&format!("@@#{name}")))
                 }
                 _ => {
-                    let punct = self.read_punct()?;
+                    let punct = match SINGLE[usize::from(b)] {
+                        Some(punct) => {
+                            self.pos += 1;
+                            punct
+                        }
+                        None => self.read_punct()?,
+                    };
                     match punct {
                         Punct::LBrace => self.brace_stack.push(b'{'),
                         // A `}` either closes an object literal, or closes a
@@ -674,6 +701,9 @@ impl<'a> Lexer<'a> {
 
     #[cold]
     fn error_at(&self, message: &str, at: usize) -> JsError {
+        if self.quiet {
+            return JsError::new(String::new(), 0, 0);
+        }
         let (line, column) = place(self.src, self.from, at);
         JsError::new(message, line, column)
     }
@@ -985,52 +1015,56 @@ impl<'a> Lexer<'a> {
     #[inline]
     fn skip_string(&mut self, quote: u8) -> Result<bool, JsError> {
         let bytes = self.src.as_bytes();
+        let (mut plain, mut dropped) = (true, String::new());
         let mut at = self.pos + 1;
         while let Some(&b) = bytes.get(at) {
             if b == quote {
                 self.pos = at + 1;
-                return Ok(true);
+                return Ok(plain);
             }
-            // An escape, the end of the line, or a half of a pair.
-            if matches!(b, b'\\' | b'\n' | b'\r' | 0xf4) || is_separator(bytes, at) {
+            if b == b'\\' {
+                plain = false;
+                self.pos = at + 1;
+                self.read_escape(&mut dropped)?;
+                dropped.clear();
+                at = self.pos;
+                continue;
+            }
+            if matches!(b, b'\n' | b'\r') || is_separator(bytes, at) {
                 break;
             }
+            // Half of a pair, which may meet the other.
+            plain &= b != 0xf4;
             at += 1;
         }
-        self.read_string(quote as char).map(|_| false)
+        Err(self.error_at("unterminated string literal", at))
     }
 
-    fn read_string(&mut self, quote: char) -> Result<String, JsError> {
-        self.bump();
-        let mut codepoints = Vec::new();
+    /// The value of the rest of the text, that of a string or a template.
+    fn read_value(&mut self) -> String {
+        let mut out = String::with_capacity(self.src.len());
         loop {
-            let c = match self.peek() {
-                Some(c) => c,
-                None => return Err(self.error("unterminated string literal")),
+            let rest = &self.src[self.pos..];
+            let run = rest.bytes().position(|b| matches!(b, b'\\' | b'\r'));
+            out.push_str(&rest[..run.unwrap_or(rest.len())]);
+            let Some(run) = run else {
+                return crate::units::joined(&out).unwrap_or(out);
             };
-            if c == quote {
-                self.bump();
-                break;
-            }
-            match c {
-                '\n' | '\r' | '\u{2028}' | '\u{2029}' => {
-                    return Err(self.error("unterminated string literal"));
-                }
-                '\\' => {
-                    self.bump();
-                    self.read_escape(&mut codepoints)?;
-                }
-                _ => {
-                    self.bump();
-                    codepoints.push(c as u32);
-                }
+            self.pos += run + 1;
+            if rest.as_bytes()[run] == b'\\' {
+                // shortcut: a wrong escape is dropped, as tag functions
+                // may take it raw; plain templates should fail instead.
+                let _ = self.read_escape(&mut out);
+            } else {
+                // Only in a template, which has its lines end in one way.
+                self.eat(b'\n');
+                out.push('\n');
             }
         }
-        Ok(crate::units::from_codes(codepoints))
     }
 
     /// Read the part after a backslash. Line continuations add nothing.
-    fn read_escape(&mut self, out: &mut Vec<u32>) -> Result<(), JsError> {
+    fn read_escape(&mut self, out: &mut String) -> Result<(), JsError> {
         let c = match self.peek() {
             Some(c) => c,
             None => return Err(self.error("unterminated escape sequence")),
@@ -1038,49 +1072,49 @@ impl<'a> Lexer<'a> {
         match c {
             'n' => {
                 self.bump();
-                out.push('\n' as u32);
+                out.push('\n');
             }
             't' => {
                 self.bump();
-                out.push('\t' as u32);
+                out.push('\t');
             }
             'r' => {
                 self.bump();
-                out.push('\r' as u32);
+                out.push('\r');
             }
             'b' => {
                 self.bump();
-                out.push(8);
+                out.push('\u{8}');
             }
             'f' => {
                 self.bump();
-                out.push(12);
+                out.push('\u{c}');
             }
             'v' => {
                 self.bump();
-                out.push(11);
+                out.push('\u{b}');
             }
             '0' if !matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) => {
                 self.bump();
-                out.push(0);
+                out.push('\0');
             }
             '1'..='7' => {
                 let value = self.read_legacy_octal(c)?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             '0' => {
                 let value = self.read_legacy_octal(c)?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             'x' => {
                 self.bump();
                 let value = self.read_hex_digits(2)?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             'u' => {
                 self.bump();
                 let value = self.read_unicode_escape()?;
-                out.push(value);
+                out.push(crate::units::from_code(value));
             }
             '\r' => {
                 self.bump();
@@ -1093,7 +1127,7 @@ impl<'a> Lexer<'a> {
             }
             other => {
                 self.bump();
-                out.push(other as u32);
+                out.push(other);
             }
         }
         Ok(())
@@ -1176,7 +1210,7 @@ impl<'a> Lexer<'a> {
     /// Goes past a template chunk. `self.pos` is just after the backtick or the
     /// `}` that closes a substitution.
     fn skip_template_chunk(&mut self, head: bool, plain: &mut bool) -> Result<TokenKind, JsError> {
-        let mut dropped = Vec::new();
+        let mut dropped = String::new();
         loop {
             match self.byte() {
                 None => return Err(self.error("unterminated template literal")),
@@ -1192,7 +1226,10 @@ impl<'a> Lexer<'a> {
                 Some(b'\\') => {
                     *plain = false;
                     self.pos += 1;
+                    // A wrong one is judged by who takes the value.
+                    let quiet = core::mem::replace(&mut self.quiet, true);
                     let _ = self.read_escape(&mut dropped);
+                    self.quiet = quiet;
                     dropped.clear();
                 }
                 Some(b) => {
@@ -1201,28 +1238,6 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
-    }
-
-    /// The value of a template chunk without its delimiters.
-    fn read_template_chunk(&mut self) -> String {
-        let mut codepoints = Vec::new();
-        while let Some(c) = self.bump() {
-            match c {
-                '\\' => {
-                    // shortcut: a wrong escape is dropped, as tag functions
-                    // may take it raw; plain templates should fail instead.
-                    let _ = self.read_escape(&mut codepoints);
-                }
-                '\r' => {
-                    if self.peek() == Some('\n') {
-                        self.bump();
-                    }
-                    codepoints.push('\n' as u32);
-                }
-                _ => codepoints.push(c as u32),
-            }
-        }
-        crate::units::from_codes(codepoints)
     }
 
     // ---------------------------------------------------------------- regexes
@@ -1255,6 +1270,7 @@ impl<'a> Lexer<'a> {
 
     // ------------------------------------------------------------- punctuators
 
+    /// One that is not in [`SINGLE`].
     fn read_punct(&mut self) -> Result<Punct, JsError> {
         let start = self.pos;
         let Some(b) = self.byte() else {
@@ -1262,16 +1278,6 @@ impl<'a> Lexer<'a> {
         };
         self.pos += 1;
         Ok(match b {
-            b'{' => Punct::LBrace,
-            b'}' => Punct::RBrace,
-            b'(' => Punct::LParen,
-            b')' => Punct::RParen,
-            b'[' => Punct::LBracket,
-            b']' => Punct::RBracket,
-            b';' => Punct::Semicolon,
-            b',' => Punct::Comma,
-            b':' => Punct::Colon,
-            b'~' => Punct::BitNot,
             b'.' => {
                 if self.byte() == Some(b'.') && self.byte_at(1) == Some(b'.') {
                     self.pos += 2;
@@ -1499,8 +1505,7 @@ pub fn big_int(text: &str) -> Option<crate::bigint::Big> {
 
 /// The value of a string literal with its quotes.
 pub fn string(text: &str) -> String {
-    let quote = if text.starts_with('"') { '"' } else { '\'' };
-    Lexer::over(text).read_string(quote).unwrap_or_default()
+    Lexer::over(&text[1..text.len() - 1]).read_value()
 }
 
 /// The pattern and the flags of a regular expression literal.
@@ -1516,7 +1521,7 @@ pub fn template_text(text: &str, tail: bool) -> &str {
 
 /// The value of that text.
 pub fn template(text: &str) -> String {
-    Lexer::over(text).read_template_chunk()
+    Lexer::over(text).read_value()
 }
 
 /// Tokenize `src` completely.
