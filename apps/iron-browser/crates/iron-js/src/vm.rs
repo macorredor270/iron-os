@@ -4289,6 +4289,23 @@ impl Engine {
         res
     }
 
+    /// Any read of a property, which may run any code.
+    #[cfg(jit)]
+    pub(crate) fn jit_member(&mut self, id: ObjId, name: Text) -> Result<Value, Unwind> {
+        let prev = core::mem::replace(&mut self.collectable, false);
+        let res = self.member(&Value::Object(id), &Value::Str(name));
+        self.collectable = prev;
+        res
+    }
+
+    #[cfg(jit)]
+    pub(crate) fn jit_iterator_close(&mut self, id: ObjId) -> Result<(), Unwind> {
+        let prev = core::mem::replace(&mut self.collectable, false);
+        let res = self.iterator_close(id);
+        self.collectable = prev;
+        res
+    }
+
     /// The `prototype` of a function, made if it was not needed before.
     #[cfg(jit)]
     pub(crate) fn jit_prototype_of(&mut self, id: ObjId) -> Option<Value> {

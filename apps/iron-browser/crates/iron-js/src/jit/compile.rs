@@ -22,13 +22,32 @@ use crate::jit::{
     TAG_BOOL, TAG_NULL, TAG_NUM, TAG_OBJ, TAG_OTHER, TAG_STR_CONST, TAG_UNDEF,
 };
 use crate::value::layout::{self, Words, flag, kind};
-use crate::value::{ALL, Site};
+use crate::value::{ALL, Proto, Site};
 
 /// Maximum locals / virtual stack depth handled by the baseline JIT.
 const MAX_JIT_LOCALS: usize = 256;
 const MAX_JIT_STACK: usize = 96;
 /// Maximum bytecode length compiled in one chunk (bounds compile time & code size).
 const MAX_JIT_OPS: usize = 4096;
+
+/// What is asked of texts so often that they are looked at first.
+const TEXT_METHODS: &[&str] = &[
+    "charAt",
+    "charCodeAt",
+    "codePointAt",
+    "endsWith",
+    "indexOf",
+    "match",
+    "replace",
+    "slice",
+    "split",
+    "startsWith",
+    "substring",
+    "toLowerCase",
+    "toString",
+    "toUpperCase",
+    "trim",
+];
 
 /// Compiled native code for one [`Chunk`].
 pub struct CompiledChunk {
@@ -756,6 +775,7 @@ pub fn compile_chunk(chunk: &Chunk, wide: &[u32]) -> Option<CompiledChunk> {
     c.own_env = needs_env;
     c.scope = layout::scope_words();
     c.array = layout::array_words();
+    c.words = layout::vec_words();
     c.emit_all()?;
     let entry_offset = c.entry_offset;
     let osr_entries = c.osr_entries;
@@ -867,6 +887,7 @@ struct Compiler<'a> {
     own_env: bool,
     scope: Words,
     array: Words,
+    words: Words,
 }
 
 impl<'a> Compiler<'a> {
@@ -905,6 +926,7 @@ impl<'a> Compiler<'a> {
             own_env: true,
             scope: Words::default(),
             array: Words::default(),
+            words: Words::default(),
         }
     }
 
@@ -1028,11 +1050,18 @@ impl<'a> Compiler<'a> {
         self.emit_object(Reg::Rdx, Reg::Rcx);
         if !write {
             // Those of a function are apart.
-            let plain = self.asm.label();
+            let [plain, native, found] = core::array::from_fn(|_| self.asm.label());
             self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::FUNCTION);
-            self.asm.jcc(Cond::Ne, plain);
+            self.asm.jcc(Cond::Ne, native);
             self.asm
                 .mov_r_ptr(Reg::Rdx, Reg::Rdx, layout::FIELDS as i32);
+            self.asm.jmp(found);
+            self.asm.bind(native);
+            self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::NATIVE);
+            self.asm.jcc(Cond::Ne, plain);
+            self.asm
+                .mov_r_ptr(Reg::Rdx, Reg::Rdx, layout::NATIVE_FIELDS as i32);
+            self.asm.bind(found);
             self.asm.test_rr(Reg::Rdx, Reg::Rdx);
             self.asm.jcc(Cond::E, other);
             self.asm.sub_r_imm32(Reg::Rdx, layout::FIELDS_AT as i32);
@@ -1041,6 +1070,42 @@ impl<'a> Compiler<'a> {
             return;
         }
         self.emit_site(site, depth, write, None, other);
+    }
+
+    /// Puts the method of texts that `site` found over the text in `slot` and
+    /// goes on at `done`; an object goes on here, anything else at `other`.
+    fn emit_text_method(
+        &mut self,
+        slot: usize,
+        site: &Site,
+        depth: u32,
+        other: Label,
+        done: Label,
+    ) {
+        let [text, object] = core::array::from_fn(|_| self.asm.label());
+        self.asm
+            .movzx8_r_mem(Reg::Rax, Reg::Rbp, self.slot_tag(slot));
+        self.asm.cmp32_r_imm(Reg::Rax, TAG_STR_CONST.into());
+        self.asm.jcc(Cond::B, object);
+        self.asm.jcc(Cond::E, text);
+        // Held: a text or a `BigInt`.
+        self.asm
+            .mov32_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot));
+        self.asm
+            .mov_r_ptr(Reg::Rdx, Reg::Rbx, offset_of!(JitContext, held) as i32);
+        let list = self.words.pointer as i32 - self.words.len as i32;
+        self.asm.mov_r_ptr(Reg::Rdx, Reg::Rdx, list);
+        self.asm.scale32(Reg::Rcx, layout::VALUE_SIZE as u32);
+        self.asm.add_ptr(Reg::Rdx, Reg::Rcx);
+        self.asm.cmp8_mem_imm(Reg::Rdx, 0, layout::tag::TEXT);
+        self.asm.jcc(Cond::Ne, other);
+        self.asm.bind(text);
+        self.asm.mov32_r_imm(Reg::Rcx, Proto::String.id());
+        self.emit_object(Reg::Rdx, Reg::Rcx);
+        self.emit_site(site, depth, false, None, other);
+        self.emit_load(layout::VALUES, slot, false, other);
+        self.asm.jmp(done);
+        self.asm.bind(object);
     }
 
     /// The same for a name of the global object.
@@ -2486,7 +2551,12 @@ impl<'a> Compiler<'a> {
                         if matches!(name, Some(Constant::Str(name)) if &**name == "length") {
                             self.emit_length(d - 1, done);
                         }
-                        self.emit_field(d - 1, site, site.hit.get().depth, false, call);
+                        let depth = site.hit.get().depth;
+                        if matches!(name, Some(Constant::Str(name)) if TEXT_METHODS.contains(&&**name))
+                        {
+                            self.emit_text_method(d - 1, site, depth, call, done);
+                        }
+                        self.emit_field(d - 1, site, depth, false, call);
                         self.emit_load(layout::VALUES, d - 1, false, call);
                         self.asm.jmp(done);
                         self.asm.bind(call);
@@ -3368,18 +3438,21 @@ impl<'a> Compiler<'a> {
         if is_strict {
             self.asm.jmp(if negate { ret_true } else { ret_false });
         } else {
-            self.asm.cmp32_r_imm(Reg::Rax, TAG_UNDEF as i32);
-            self.asm.jcc(Cond::Ne, not_both_num);
-            self.asm.cmp32_r_imm(Reg::Rcx, TAG_NULL as i32);
-            self.asm.jcc(Cond::Ne, fail);
-            self.asm.jmp(if negate { ret_false } else { ret_true });
-
-            self.asm.bind(not_both_num);
-            self.asm.cmp32_r_imm(Reg::Rax, TAG_NULL as i32);
-            self.asm.jcc(Cond::Ne, fail);
+            // `undefined` and `null` equal each other and nothing else here.
+            let [equal, other] = if negate {
+                [ret_false, ret_true]
+            } else {
+                [ret_true, ret_false]
+            };
             self.asm.cmp32_r_imm(Reg::Rcx, TAG_UNDEF as i32);
-            self.asm.jcc(Cond::Ne, fail);
-            self.asm.jmp(if negate { ret_false } else { ret_true });
+            self.asm.jcc(Cond::B, not_both_num);
+            self.asm.cmp32_r_imm(Reg::Rax, TAG_UNDEF as i32);
+            self.asm.jcc(Cond::Ae, equal);
+            self.asm.jmp(other);
+            self.asm.bind(not_both_num);
+            self.asm.cmp32_r_imm(Reg::Rax, TAG_UNDEF as i32);
+            self.asm.jcc(Cond::Ae, other);
+            self.asm.jmp(fail);
         }
 
         self.asm.bind(ret_true);

@@ -15,7 +15,7 @@
 //!   array:    +ARRAY_ITEMS pointer to the elements, +ARRAY_LEN usize; an
 //!             element with the tag UNSET is a hole
 //!   function: +HOME u32, +CODE, +ENV and +FIELDS pointers
-//!   native:   +NATIVE_CODE the function
+//!   native:   +NATIVE_CODE the function, +NATIVE_FIELDS pointer
 //! flags = *(engine + offset_of!(Engine, heap) + FLAGS) + id, a byte of `flag` bits
 //! ScopeEnv = what a counted pointer holds + COUNTED: +SCOPE_START usize, the
 //!             number of the first slot, +SCOPE_PARENT counted pointer or null,
@@ -99,6 +99,8 @@ pub(crate) const CODE: usize = size_of::<usize>().next_multiple_of(8);
 pub(crate) const ENV: usize = CODE + size_of::<usize>();
 pub(crate) const FIELDS: usize = ENV + size_of::<usize>();
 pub(crate) const NATIVE_CODE: usize = size_of::<usize>();
+pub(crate) const NATIVE_FIELDS: usize =
+    NATIVE_CODE + size_of::<usize>() + size_of::<crate::units::Text>();
 
 pub(crate) const SITE_SHAPE: usize = offset_of!(Site, hit) + offset_of!(Hit, shape);
 pub(crate) const SITE_SLOT: usize = offset_of!(Site, hit) + offset_of!(Hit, slot);
@@ -225,6 +227,8 @@ mod tests {
                 read::<usize>(object(native), NATIVE_CODE),
                 *function as usize
             );
+            let fields = read::<*const u8>(object(native), NATIVE_FIELDS);
+            assert_eq!(fields.is_null(), heap.fields(native).unwrap().id() == 0);
             assert_eq!(
                 [id, list, native].map(|id| *flags.add(id as usize)),
                 [0, flag::NAMED, flag::SEALED]
