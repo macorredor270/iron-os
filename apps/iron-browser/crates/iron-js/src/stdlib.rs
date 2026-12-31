@@ -241,12 +241,12 @@ fn make_symbol(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     }
     let description = match argument(args, 0) {
         Value::Undefined => None,
-        value => Some(engine.text_of(&value)?),
+        value => Some(engine.text_of(&value)?.into()),
     };
     let key = format!("@@symbol#{}", engine.next_symbol);
     engine.next_symbol += 1;
     let symbol = Object::Symbol {
-        key: key.clone(),
+        key: key.as_str().into(),
         description,
     };
     let id = engine.heap_mut().alloc(symbol);
@@ -262,8 +262,8 @@ fn symbol_for(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
         return Ok(Value::Object(*id));
     }
     let id = engine.heap_mut().alloc(Object::Symbol {
-        key: format!("@@symbol:for:{description}"),
-        description: Some(description.clone()),
+        key: format!("@@symbol:for:{description}").into(),
+        description: Some(description.as_str().into()),
     });
     engine.symbol_registry.push((description, id));
     Ok(Value::Object(id))
@@ -333,8 +333,8 @@ fn install_symbol(engine: &mut Engine) {
     );
     for name in WELL_KNOWN {
         let symbol = engine.heap_mut().alloc(Object::Symbol {
-            key: format!("@@{name}"),
-            description: Some(format!("Symbol.{name}")),
+            key: format!("@@{name}").into(),
+            description: Some(format!("Symbol.{name}").into()),
         });
         constant(engine, id, name, Value::Object(symbol));
     }

@@ -9,6 +9,8 @@
 //! chain. Every function call creates one, so an inner function can write to an
 //! outer variable and the change survives the return of the outer function.
 
+use self::layout::flag;
+use crate::slots::Slots;
 use crate::units::Text;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -24,19 +26,21 @@ use crate::bytecode::FunctionProto;
 /// Handle of an object in the heap.
 pub type ObjId = u32;
 
-/// A JavaScript value.
+/// A JavaScript value. Machine code reads it: see [`layout`].
 #[derive(Clone, Debug, PartialEq)]
+#[repr(C, u8)]
 pub enum Value {
-    Undefined,
     /// Slot of a `let`/`const` that has not been initialised yet (TDZ). Among
     /// the elements of an array, a hole; only this file and `array.rs` see it.
-    Tdz,
-    Null,
-    Bool(bool),
-    Number(f64),
-    BigInt(Rc<crate::bigint::Big>),
-    Str(Text),
-    Object(ObjId),
+    Tdz = 0,
+    Number(f64) = 1,
+    Object(ObjId) = 2,
+    Bool(bool) = 3,
+    Undefined = 4,
+    Null = 5,
+    /// From here on, values that count their references.
+    Str(Text) = 6,
+    BigInt(Rc<crate::bigint::Big>) = 7,
 }
 
 /// Environment of one function activation, or of one iteration of a loop.
@@ -280,14 +284,6 @@ impl Shape {
     }
 }
 
-/// Own properties, in insertion order: a layout and a value for each key.
-#[derive(Debug, Clone, Default)]
-pub struct Props {
-    /// `None` until there is a property.
-    shape: Option<Rc<Shape>>,
-    values: Vec<Value>,
-}
-
 /// A hash table of positions, probed one after another: 0 is a free place and
 /// [`GONE`] a removed one. Its length is a power of two.
 #[derive(Debug, Clone, Default)]
@@ -339,11 +335,14 @@ impl Index {
     }
 }
 
-impl Props {
+impl PlainObject {
+    /// Number of the layout: 0 before the first property.
+    #[inline(always)]
     fn id(&self) -> u32 {
-        self.shape.as_ref().map_or(0, |shape| shape.id)
+        self.shape_id
     }
 
+    #[inline]
     fn position(&self, key: &str) -> Option<usize> {
         self.shape.as_ref()?.position(key)
     }
@@ -366,7 +365,7 @@ impl Props {
     pub fn iter(&self) -> impl Iterator<Item = (&Rc<str>, &Value, Attr)> {
         let keys = self.shape.as_ref().map_or(&[][..], |shape| &shape.keys);
         keys.iter()
-            .zip(&self.values)
+            .zip(self.values.iter())
             .map(|((name, attr), value)| (name, value, *attr))
     }
 
@@ -374,21 +373,30 @@ impl Props {
         self.values.is_empty()
     }
 
-    /// The shape, made this object's own so that it can change.
-    fn own_shape(&mut self) -> Option<&mut Shape> {
-        let shape = self.shape.as_mut()?;
+    fn take_shape(&mut self, shape: Rc<Shape>) {
+        self.shape_id = shape.id;
+        self.shape = Some(shape);
+    }
+
+    /// Changes the shape, made this object's own first.
+    fn reshape(&mut self, change: impl FnOnce(&mut Shape)) {
+        let Some(shape) = self.shape.as_mut() else {
+            return;
+        };
         if shape.shared {
             *shape = Rc::new(Shape::clone(shape));
         }
-        Some(Rc::make_mut(shape))
+        let own = Rc::make_mut(shape);
+        change(own);
+        self.shape_id = own.id;
     }
 
     fn set_attr(&mut self, position: usize, attr: Attr) {
-        if self.at(position).is_some_and(|slot| slot.2 != attr)
-            && let Some(shape) = self.own_shape()
-        {
-            shape.id = new_shape_id();
-            shape.keys[position].1 = attr;
+        if self.at(position).is_some_and(|slot| slot.2 != attr) {
+            self.reshape(|shape| {
+                shape.id = new_shape_id();
+                shape.keys[position].1 = attr;
+            });
         }
     }
 
@@ -401,51 +409,56 @@ impl Props {
         }
         let shape = self.shape.get_or_insert_with(|| root.clone());
         match shape.child(key, attr) {
-            Some(child) => *shape = child,
-            None => {
-                if let Some(own) = self.own_shape() {
-                    own.push(key, attr);
-                }
-            }
+            Some(child) => self.take_shape(child),
+            None => self.reshape(|shape| shape.push(key, attr)),
         }
         self.values.push(value);
     }
 
-    fn remove(&mut self, key: &str) {
+    fn remove_value(&mut self, key: &str) {
         let Some(position) = self.position(key) else {
             return;
         };
         self.values.remove(position);
-        let Some(shape) = self.own_shape() else {
-            return;
-        };
-        shape.id = new_shape_id();
-        // The last one removed (a stack, a cache) needs no new index.
-        let is_last = position + 1 == shape.keys.len();
-        if is_last && let Some((place, _)) = shape.index.find(key, &shape.keys) {
-            shape.index.places[place] = GONE;
-        }
-        shape.keys.remove(position);
-        if !is_last && !shape.index.places.is_empty() {
-            shape.reindex();
-        }
+        self.reshape(|shape| {
+            shape.id = new_shape_id();
+            // The last one removed (a stack, a cache) needs no new index.
+            let is_last = position + 1 == shape.keys.len();
+            if is_last && let Some((place, _)) = shape.index.find(key, &shape.keys) {
+                shape.index.places[place] = GONE;
+            }
+            shape.keys.remove(position);
+            if !is_last && !shape.index.places.is_empty() {
+                shape.reindex();
+            }
+        });
     }
 }
 
 /// Where a property was last found, for objects of one shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
 pub struct Hit {
-    shape: u32,
-    slot: u32,
+    pub(crate) shape: u32,
+    pub(crate) slot: u32,
     /// The prototypes walked to the owner, each with its shape.
-    hops: [(ObjId, u32); 2],
-    depth: u8,
+    pub(crate) hops: [Hop; 2],
+    pub(crate) depth: u32,
     /// For a global: how many `let`/`const` names there were.
-    stamp: u32,
+    pub(crate) stamp: u32,
+}
+
+/// A prototype on the way to a property, and the shape it had.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub(crate) struct Hop {
+    pub(crate) id: ObjId,
+    pub(crate) shape: u32,
 }
 
 /// What one instruction remembers about the property it names.
 #[derive(Clone, Debug, Default)]
+#[repr(C)]
 pub struct Site {
     pub(crate) hit: Cell<Hit>,
     /// The shape a read found before that, for an instruction two shapes pass.
@@ -479,7 +492,7 @@ struct Cached {
     /// The receiver's.
     shape: u32,
     /// The prototypes walked, each with its shape.
-    hops: [(ObjId, u32); MAX_HOPS],
+    hops: [Hop; MAX_HOPS],
     depth: u8,
     found: Found,
     /// Where it is in the last object walked.
@@ -517,16 +530,90 @@ fn cache_place(shape: u32, key: &Text) -> usize {
     ((shape as usize).wrapping_mul(0x9E37_79B1) ^ (key >> 4)) & (CACHE - 1)
 }
 
-/// Named properties and prototype of any object.
-#[derive(Debug, Clone, Default)]
+/// Named properties and prototype of any object. Machine code reads it: see
+/// [`layout`].
+#[derive(Debug, Clone)]
+#[repr(C)]
 pub struct PlainObject {
-    /// An accessor keeps its place here with [`Value::Tdz`] as its value.
-    pub props: Props,
-    /// `None` is `null` for a plain object, and the prototype of its kind for
+    /// `shape.id`, or 0 without a shape.
+    shape_id: u32,
+    /// None is `null` for a plain object, and the prototype of its kind for
     /// the others.
-    pub prototype: Option<ObjId>,
-    /// Apart, as few objects have any.
-    accessors: Option<Box<Accessors>>,
+    pub prototype: Link,
+    /// `None` until there is a property.
+    shape: Option<Rc<Shape>>,
+    /// One for each key of the shape. An accessor keeps its place here with
+    /// [`Value::Tdz`]; its functions are behind [`Slots::extra`].
+    values: Slots<Accessors>,
+}
+
+impl Default for PlainObject {
+    fn default() -> PlainObject {
+        PlainObject::new(Link::NONE)
+    }
+}
+
+/// What an object without named properties of its own answers with.
+const NO_FIELDS: &PlainObject = &PlainObject::new(Link::NONE);
+
+/// An object, or none, in four bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Link(ObjId);
+
+impl Link {
+    pub const NONE: Link = Link(ObjId::MAX);
+
+    #[inline(always)]
+    pub fn get(self) -> Option<ObjId> {
+        (self.0 != ObjId::MAX).then_some(self.0)
+    }
+
+    pub fn is_none(self) -> bool {
+        self == Link::NONE
+    }
+
+    pub fn is_some(self) -> bool {
+        self != Link::NONE
+    }
+}
+
+impl From<ObjId> for Link {
+    fn from(id: ObjId) -> Link {
+        Link(id)
+    }
+}
+
+impl From<Option<ObjId>> for Link {
+    fn from(id: Option<ObjId>) -> Link {
+        id.map_or(Link::NONE, Link)
+    }
+}
+
+impl core::fmt::Debug for Link {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// The named properties of a function, made when it gets the first.
+#[derive(Debug, Clone, Default)]
+#[repr(transparent)]
+pub struct Fields(Option<Box<PlainObject>>);
+
+impl Fields {
+    fn make(&mut self) -> &mut PlainObject {
+        self.0.get_or_insert_default()
+    }
+}
+
+impl core::ops::Deref for Fields {
+    type Target = PlainObject;
+
+    #[inline]
+    fn deref(&self) -> &PlainObject {
+        self.0.as_deref().unwrap_or(NO_FIELDS)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -538,16 +625,25 @@ struct Accessors {
 }
 
 impl PlainObject {
+    const fn new(prototype: Link) -> PlainObject {
+        PlainObject {
+            shape_id: 0,
+            prototype,
+            shape: None,
+            values: Slots::new(),
+        }
+    }
+
     fn getter(&self, key: &str) -> Option<Value> {
-        accessor(&self.accessors.as_ref()?.getters, key)
+        accessor(&self.values.extra()?.getters, key)
     }
 
     fn setter(&self, key: &str) -> Option<Value> {
-        accessor(&self.accessors.as_ref()?.setters, key)
+        accessor(&self.values.extra()?.setters, key)
     }
 
     fn drop_accessor(&mut self, key: &str) {
-        if let Some(accessors) = &mut self.accessors {
+        if let Some(accessors) = self.values.extra_mut() {
             for list in [&mut accessors.getters, &mut accessors.setters] {
                 if let Ok(at) = place(list, key) {
                     list.remove(at);
@@ -557,7 +653,7 @@ impl PlainObject {
     }
 
     fn remove(&mut self, key: &str) {
-        self.props.remove(key);
+        self.remove_value(key);
         self.drop_accessor(key);
     }
 }
@@ -592,24 +688,6 @@ impl Extras {
 
     fn get_mut(&mut self, id: ObjId) -> Option<&mut PlainObject> {
         self.0.get_mut(id as usize)?.as_deref_mut()
-    }
-
-    /// Those of `id`, none yet if it had none.
-    fn make(&mut self, id: ObjId) -> &mut PlainObject {
-        let at = id as usize;
-        if at >= self.0.len() {
-            self.0.resize_with(at + 1, || None);
-        }
-        self.0[at].get_or_insert_default()
-    }
-
-    /// Forgets those of the objects without a mark.
-    fn keep(&mut self, marks: &[bool]) {
-        for (fields, marked) in self.0.iter_mut().zip(marks) {
-            if !marked {
-                *fields = None;
-            }
-        }
     }
 }
 
@@ -751,75 +829,77 @@ pub enum IterState {
     Array(ObjId, usize, Part),
     /// A `Map` or `Set`, and the place to go on from.
     Entries(ObjId, u64, Part),
-    Items(alloc::vec::IntoIter<Value>),
+    Items(Box<alloc::vec::IntoIter<Value>>),
     /// A generator nobody has given a `next` of its own.
     Generator(ObjId),
     /// Anything else, with its `next`.
-    Object(Value, Value),
+    Object(Box<(Value, Value)>),
     Done,
 }
 
-/// A heap object.
+/// A heap object, 32 bytes long where a pointer has 8: what is bigger or rare
+/// goes in a box. Machine code reads it: see [`layout`].
 #[derive(Debug)]
+#[repr(u8)]
 pub enum Object {
-    Plain(PlainObject),
-    Array(Vec<Value>),
-    /// An `ArrayBuffer`.
-    Buffer {
-        data: crate::typed::Bytes,
-        proto: ObjId,
-    },
-    /// A typed array or `DataView` over a buffer.
-    Typed(Box<crate::typed::Typed>),
+    Plain(PlainObject) = 1,
+    Array(Vec<Value>) = 2,
     /// Compilation unit plus the environment it closed over.
     Function {
+        /// The object a method was written in: where `super` starts.
+        home: Link,
         proto: Rc<FunctionProto>,
         env: Option<Rc<ScopeEnv>>,
-        /// The object a method was written in: where `super` starts.
-        home: Option<ObjId>,
-        props: PlainObject,
-    },
+        props: Fields,
+    } = 3,
+    Native {
+        function: crate::vm::NativeFn,
+        name: Text,
+        /// Own properties, e.g. `Promise.resolve`.
+        props: Fields,
+    } = 4,
+    /// An `ArrayBuffer`.
+    Buffer {
+        proto: ObjId,
+        data: crate::typed::Bytes,
+    } = 5,
+    /// A typed array or `DataView` over a buffer.
+    Typed(Box<crate::typed::Typed>) = 6,
     /// A `Map`, `Set`, `WeakMap` or `WeakSet`, named by its prototype.
     Collection {
-        entries: Entries,
         kind: Proto,
-    },
+        entries: Box<Entries>,
+    } = 7,
     /// A `Date`, holding milliseconds since the epoch.
     Date {
         time: f64,
-    },
+    } = 8,
     /// A compiled regular expression, with its `lastIndex`.
     RegExp {
-        regex: alloc::rc::Rc<crate::regex::Regex>,
-        last_index: Value,
         /// `lastIndex` was made read-only by `Object.defineProperty`.
         fixed: bool,
-    },
+        regex: alloc::rc::Rc<crate::regex::Regex>,
+        last_index: Value,
+    } = 9,
     /// A `Symbol`: a unique property key, optionally registered with
     /// `Symbol.for`.
     Symbol {
-        key: String,
-        description: Option<String>,
-    },
+        key: Text,
+        description: Option<Text>,
+    } = 10,
     /// `new Proxy(target, handler)`; a revoked one has no handler.
     Proxy {
+        depth: u8,
         target: ObjId,
         handler: Option<ObjId>,
-        depth: u8,
-    },
-    Native {
-        name: String,
-        function: crate::vm::NativeFn,
-        /// Own properties, e.g. `Promise.resolve`.
-        props: PlainObject,
-    },
+    } = 11,
     /// The state of a `for…of`, and what `values()` and the like return.
-    Iterator(IterState),
+    Iterator(IterState) = 12,
     /// A generator, or an async function that is waiting.
     Coroutine {
-        state: Box<crate::vm::Coroutine>,
         proto: ObjId,
-    },
+        state: Box<crate::vm::Coroutine>,
+    } = 13,
 }
 
 /// Longest array an assignment may grow, so a stray index cannot exhaust memory.
@@ -1046,12 +1126,12 @@ pub struct Heap {
     /// Bytes ever given to array buffers.
     pub(crate) buffer_bytes: usize,
     pub(crate) objects: Vec<Option<Object>>,
+    /// Bits of [`layout::flag`] for each object.
+    pub(crate) flags: Vec<u8>,
     /// Named properties of arrays, dates and the like, which seldom have any.
     extras: Extras,
     /// Sloppy mapped `arguments` objects: maps element index -> parameter slot in `ScopeEnv`.
     mapped_args: BTreeMap<ObjId, (Rc<ScopeEnv>, Vec<Option<u16>>)>,
-    /// The lowest and the highest of them.
-    mapped_ids: (ObjId, ObjId),
     /// Shapes of prototypes, upwards, seen to have no index.
     bare: Cell<[u32; 4]>,
     /// What the host put behind an object, such as which node it stands for.
@@ -1061,8 +1141,6 @@ pub struct Heap {
     pub(crate) internals: BTreeMap<ObjId, Rc<dyn core::any::Any>>,
     /// Their prototypes, by class name.
     pub(crate) intrinsics: Vec<(&'static str, ObjId)>,
-    /// Objects that take no new properties.
-    pub(crate) sealed: alloc::collections::BTreeSet<ObjId>,
     /// Slots freed by the collector, ready to be handed out again.
     free: Vec<ObjId>,
     /// Where each symbol key was last found, so it is not searched for again.
@@ -1087,15 +1165,14 @@ impl Heap {
             typed_getters: Default::default(),
             buffer_bytes: 0,
             objects: Vec::new(),
+            flags: Vec::new(),
             extras: Extras::default(),
             mapped_args: BTreeMap::new(),
-            mapped_ids: (ObjId::MAX, 0),
             bare: Cell::new([0; 4]),
             handles: BTreeMap::new(),
             internals: BTreeMap::new(),
             intrinsics: Vec::new(),
             free: Vec::new(),
-            sealed: Default::default(),
             symbols: BTreeMap::new(),
             collections: 0,
             root: Rc::new(Shape::new(Vec::new(), true)),
@@ -1105,19 +1182,11 @@ impl Heap {
         };
         for id in 0..=ALL {
             if id == Proto::Function.id() {
-                heap.alloc(Object::Native {
-                    name: String::new(),
-                    function: |_, _, _| Ok(Value::Undefined),
-                    props: PlainObject {
-                        prototype: Some(Proto::Object.id()),
-                        ..PlainObject::default()
-                    },
-                });
+                let id = heap.alloc_native("", |_, _, _| Ok(Value::Undefined));
+                heap.set_prototype(id, Proto::Object.id());
             } else {
-                heap.alloc(Object::Plain(PlainObject {
-                    prototype: (id != Proto::Object.id()).then_some(Proto::Object.id()),
-                    ..PlainObject::default()
-                }));
+                let above = (id != Proto::Object.id()).then_some(Proto::Object.id());
+                heap.alloc(Object::Plain(PlainObject::new(above.into())));
             }
         }
         heap
@@ -1125,7 +1194,7 @@ impl Heap {
 
     /// The elements of an array that `push` and `pop` may change directly.
     pub(crate) fn dense(&mut self, id: ObjId) -> Option<&mut Vec<Value>> {
-        if self.has_extras(id) || self.sealed.contains(&id) {
+        if self.flags.get(id as usize)? & (flag::NAMED | flag::SEALED) != 0 {
             return None;
         }
         self.array_mut(id)
@@ -1169,14 +1238,14 @@ impl Heap {
     /// The primitive a `new String`/`new Number`/`new Boolean` wraps.
     pub fn primitive_of(&self, id: ObjId) -> Option<Value> {
         match self.get(id) {
-            Some(Object::Plain(plain)) => plain.props.get("$prim").map(|p| p.1.clone()),
+            Some(Object::Plain(plain)) => plain.get("$prim").map(|p| p.1.clone()),
             _ => None,
         }
     }
 
     /// Whether `id` was made by `Error` or a class derived from it.
     pub fn is_error(&self, id: ObjId) -> bool {
-        matches!(self.get(id), Some(Object::Plain(plain)) if plain.props.get("$error").is_some())
+        matches!(self.get(id), Some(Object::Plain(plain)) if plain.get("$error").is_some())
     }
 
     /// `name: message` of an error.
@@ -1205,12 +1274,41 @@ impl Heap {
         if !cfg!(feature = "gc-stress")
             && let Some(id) = self.free.pop()
         {
-            self.sealed.remove(&id);
+            self.flags[id as usize] = 0;
             self.objects[id as usize] = Some(object);
             return id;
         }
+        self.flags.push(0);
         self.objects.push(Some(object));
         (self.objects.len() - 1) as ObjId
+    }
+
+    #[inline(always)]
+    fn has_flag(&self, id: ObjId, flag: u8) -> bool {
+        self.flags.get(id as usize).is_some_and(|f| f & flag != 0)
+    }
+
+    /// Whether the object takes no new properties.
+    #[inline(always)]
+    pub(crate) fn is_sealed(&self, id: ObjId) -> bool {
+        self.has_flag(id, flag::SEALED)
+    }
+
+    pub(crate) fn seal(&mut self, id: ObjId) {
+        if let Some(flags) = self.flags.get_mut(id as usize) {
+            *flags |= flag::SEALED;
+        }
+    }
+
+    /// The named properties of an object that is not plain, none yet if it had
+    /// none.
+    fn make_extras(&mut self, id: ObjId) -> &mut PlainObject {
+        let at = id as usize;
+        self.flags[at] |= flag::NAMED;
+        if at >= self.extras.0.len() {
+            self.extras.0.resize_with(at + 1, || None);
+        }
+        self.extras.0[at].get_or_insert_default()
     }
 
     /// Objects still alive, i.e. slots that are not holes.
@@ -1232,7 +1330,6 @@ impl Heap {
             }
         }
         self.collections = self.collections.wrapping_add(1).max(1);
-        let mut marks = alloc::vec![false; self.objects.len()];
         let mut work: Vec<ObjId> = (0..=ALL).collect();
         let mut weak: Vec<ObjId> = Vec::new();
         roots.iter().for_each(|value| push(&mut work, value));
@@ -1243,19 +1340,19 @@ impl Heap {
         loop {
             while let Some(id) = work.pop() {
                 let index = id as usize;
-                if index >= marks.len() || marks[index] {
-                    continue;
+                match self.flags.get_mut(index) {
+                    Some(flags) if *flags & flag::MARKED == 0 => *flags |= flag::MARKED,
+                    _ => continue,
                 }
-                marks[index] = true;
                 if !waiting.is_empty() {
                     work.extend(waiting.remove(&id).into_iter().flatten());
                 }
                 if let Some(fields) = self.fields(id) {
-                    for value in &fields.props.values {
+                    for value in fields.values.iter() {
                         push(&mut work, value);
                     }
                     if !self.symbols.is_empty() {
-                        for (name, ..) in fields.props.iter() {
+                        for (name, ..) in fields.iter() {
                             if name.starts_with("@@") {
                                 work.extend(self.symbols.get(&**name));
                             }
@@ -1264,14 +1361,16 @@ impl Heap {
                     // Accessors are values too: a getter left unmarked
                     // would be freed and its slot reused, so reading the
                     // property later would call whatever object took it.
-                    if let Some(accessors) = &fields.accessors {
+                    if let Some(accessors) = fields.values.extra() {
                         for (_, value) in accessors.getters.iter().chain(&accessors.setters) {
                             push(&mut work, value);
                         }
                     }
-                    work.extend(fields.prototype);
+                    work.extend(fields.prototype.get());
                 }
-                if let Some((env, _)) = self.mapped_args.get(&id) {
+                if self.is_mapped(id)
+                    && let Some((env, _)) = self.mapped_args.get(&id)
+                {
                     envs.push(env.clone());
                 }
                 match &self.objects[index] {
@@ -1280,7 +1379,7 @@ impl Heap {
                     }
                     Some(Object::Function { env, home, .. }) => {
                         envs.extend(env.clone());
-                        work.extend(*home);
+                        work.extend(home.get());
                     }
                     Some(Object::Collection {
                         kind: Proto::WeakMap | Proto::WeakSet,
@@ -1311,9 +1410,9 @@ impl Heap {
                                 .iter()
                                 .for_each(|value| push(&mut work, value));
                         }
-                        IterState::Object(iterator, next) => {
-                            push(&mut work, iterator);
-                            push(&mut work, next);
+                        IterState::Object(parts) => {
+                            push(&mut work, &parts.0);
+                            push(&mut work, &parts.1);
                         }
                         IterState::Done => {}
                     },
@@ -1345,7 +1444,7 @@ impl Heap {
                         if let Some(Object::Collection { entries, .. }) = self.get(*id) {
                             for (key, value) in entries.list.values() {
                                 if let (Value::Object(key), Value::Object(value)) = (key, value) {
-                                    if marks[*key as usize] {
+                                    if self.has_flag(*key, flag::MARKED) {
                                         work.push(*value);
                                     } else {
                                         waiting.entry(*key).or_default().push(*value);
@@ -1361,9 +1460,13 @@ impl Heap {
                 }
             }
         }
+        let marked = |flags: &[u8], id: ObjId| flags[id as usize] & flag::MARKED != 0;
         for id in weak {
-            if let Some(Object::Collection { entries, .. }) = self.get_mut(id) {
-                let dead = |key: &Value| matches!(key, Value::Object(key) if !marks[*key as usize]);
+            if let Some(Some(Object::Collection { entries, .. })) =
+                self.objects.get_mut(id as usize)
+            {
+                let flags = &self.flags;
+                let dead = |key: &Value| matches!(key, Value::Object(key) if !marked(flags, *key));
                 entries.list.retain(|_, (key, _)| !dead(key));
                 let list = &entries.list;
                 entries.index.retain(|_, place| list.contains_key(place));
@@ -1371,28 +1474,26 @@ impl Heap {
         }
 
         // A freed id is given to another object.
-        self.handles.retain(|id, _| marks[*id as usize]);
-        self.symbols.retain(|_, id| marks[*id as usize]);
+        let flags = &self.flags;
+        self.handles.retain(|id, _| marked(flags, *id));
+        self.symbols.retain(|_, id| marked(flags, *id));
+        self.mapped_args.retain(|id, _| marked(flags, *id));
+        self.internals.retain(|id, _| marked(flags, *id));
 
         let mut collected = 0;
-        for (index, slot) in self.objects.iter_mut().enumerate() {
-            if slot.is_some() && !marks[index] {
+        for (index, (slot, flags)) in self.objects.iter_mut().zip(&mut self.flags).enumerate() {
+            if *flags & flag::MARKED != 0 {
+                *flags &= !flag::MARKED;
+            } else if slot.is_some() {
                 *slot = None;
+                if *flags & flag::NAMED != 0 {
+                    self.extras.0[index] = None;
+                }
                 // Under stress `alloc` leaves it empty, so `get` can tell.
                 self.free.push(index as ObjId);
                 collected += 1;
             }
         }
-        self.extras.keep(&marks);
-        self.mapped_args.retain(|id, _| marks[*id as usize]);
-        self.mapped_ids = match (
-            self.mapped_args.keys().next(),
-            self.mapped_args.keys().last(),
-        ) {
-            (Some(&first), Some(&last)) => (first, last),
-            _ => (ObjId::MAX, 0),
-        };
-        self.internals.retain(|id, _| marks[*id as usize]);
         self.root.prune();
         collected
     }
@@ -1426,10 +1527,7 @@ impl Heap {
     }
 
     pub fn alloc_plain(&mut self) -> ObjId {
-        self.alloc(Object::Plain(PlainObject {
-            prototype: Some(Proto::Object.id()),
-            ..PlainObject::default()
-        }))
+        self.alloc(Object::Plain(PlainObject::new(Proto::Object.id().into())))
     }
 
     pub fn alloc_array(&mut self, elements: Vec<Value>) -> ObjId {
@@ -1438,9 +1536,9 @@ impl Heap {
 
     pub fn alloc_native(&mut self, name: &str, function: crate::vm::NativeFn) -> ObjId {
         self.alloc(Object::Native {
-            name: String::from(name),
+            name: Text::from(name),
             function,
-            props: PlainObject::default(),
+            props: Fields::default(),
         })
     }
 
@@ -1456,20 +1554,20 @@ impl Heap {
     /// The value `hit` leads to from `receiver`, if nothing changed shape.
     #[inline]
     fn follow<'a>(&'a self, receiver: &'a PlainObject, hit: &Hit) -> Option<&'a Value> {
-        if receiver.props.id() != hit.shape {
+        if receiver.id() != hit.shape {
             return None;
         }
         let mut owner = receiver;
-        for &(id, shape) in &hit.hops[..usize::from(hit.depth)] {
-            if owner.prototype != Some(id) {
+        for &Hop { id, shape } in &hit.hops[..hit.depth as usize] {
+            if owner.prototype != Link(id) {
                 return None;
             }
             owner = self.plain(id)?;
-            if owner.props.id() != shape {
+            if owner.id() != shape {
                 return None;
             }
         }
-        let value = owner.props.values.get(hit.slot as usize)?;
+        let value = owner.values.get(hit.slot as usize)?;
         (!matches!(value, Value::Tdz)).then_some(value)
     }
 
@@ -1477,26 +1575,29 @@ impl Heap {
     fn learn(&self, id: ObjId, key: &str) -> Option<(Hit, Value)> {
         let mut owner = self.plain(id)?;
         // A `new String` has properties its shape does not list.
-        if beyond_shape(key) && owner.props.position("$prim").is_some() {
+        if beyond_shape(key) && owner.position("$prim").is_some() {
             return None;
         }
         let mut hit = Hit {
-            shape: owner.props.id(),
+            shape: owner.id(),
             ..Hit::default()
         };
         loop {
-            if let Some(slot) = owner.props.position(key) {
+            if let Some(slot) = owner.position(key) {
                 hit.slot = slot as u32;
-                let value = &owner.props.values[slot];
+                let value = &owner.values[slot];
                 return (!matches!(value, Value::Tdz)).then(|| (hit, value.clone()));
             }
-            let next = owner.prototype?;
-            let depth = usize::from(hit.depth);
+            let next = owner.prototype.get()?;
+            let depth = hit.depth as usize;
             if depth == hit.hops.len() {
                 return None;
             }
             owner = self.plain(next)?;
-            hit.hops[depth] = (next, owner.props.id());
+            hit.hops[depth] = Hop {
+                id: next,
+                shape: owner.id(),
+            };
             hit.depth += 1;
         }
     }
@@ -1546,11 +1647,10 @@ impl Heap {
     /// for itself.
     fn layout(&self, id: ObjId) -> Option<u32> {
         Some(match self.get(id)? {
-            Object::Plain(fields)
-            | Object::Function { props: fields, .. }
-            | Object::Native { props: fields, .. } => fields.props.id(),
+            Object::Plain(fields) => fields.id(),
+            Object::Function { props, .. } | Object::Native { props, .. } => props.id(),
             Object::Proxy { .. } => return None,
-            _ => self.extras.get(id).map_or(0, |fields| fields.props.id()),
+            _ => self.extras.get(id).map_or(0, |fields| fields.id()),
         })
     }
 
@@ -1560,7 +1660,7 @@ impl Heap {
             return None;
         }
         let mut at = id;
-        for &(next, shape) in &entry.hops[..usize::from(entry.depth)] {
+        for &Hop { id: next, shape } in &entry.hops[..usize::from(entry.depth)] {
             if self.prototype(at) != Some(next) || self.layout(next) != Some(shape) {
                 return None;
             }
@@ -1571,7 +1671,7 @@ impl Heap {
             return ends.then_some(Slot::Data(Value::Undefined));
         }
         let fields = self.fields(at)?;
-        let value = fields.props.values.get(entry.slot as usize)?;
+        let value = fields.values.get(entry.slot as usize)?;
         match (entry.found, value) {
             (Found::Data, Value::Tdz) => None,
             (Found::Data, value) => Some(Slot::Data(value.clone())),
@@ -1590,10 +1690,10 @@ impl Heap {
         let mut at = id;
         loop {
             if let Some(fields) = self.fields(at)
-                && let Some(slot) = fields.props.position(key)
+                && let Some(slot) = fields.position(key)
             {
                 entry.slot = slot as u32;
-                entry.found = match fields.props.values[slot] {
+                entry.found = match fields.values[slot] {
                     Value::Tdz => Found::Accessor,
                     _ => Found::Data,
                 };
@@ -1606,7 +1706,10 @@ impl Heap {
             if depth == MAX_HOPS {
                 return None;
             }
-            entry.hops[depth] = (next, self.layout(next)?);
+            entry.hops[depth] = Hop {
+                id: next,
+                shape: self.layout(next)?,
+            };
             entry.depth += 1;
             at = next;
         }
@@ -1655,7 +1758,7 @@ impl Heap {
         let mut hit = Hit {
             shape: entry.shape,
             slot: entry.slot,
-            depth: entry.depth,
+            depth: u32::from(entry.depth),
             ..Hit::default()
         };
         let depth = usize::from(entry.depth);
@@ -1664,7 +1767,7 @@ impl Heap {
         }
         self.plain(id)?;
         for (place, hop) in hit.hops.iter_mut().zip(&entry.hops[..depth]) {
-            self.plain(hop.0)?;
+            self.plain(hop.id)?;
             *place = *hop;
         }
         Some(hit)
@@ -1683,9 +1786,9 @@ impl Heap {
             return None;
         }
         let concrete = self.plain(view.proto)?;
-        let shared = self.plain(concrete.prototype?)?;
+        let shared = self.plain(concrete.prototype.get()?)?;
         let original = Some(Value::Object(self.typed_getters[at]));
-        if concrete.props.position(key).is_some() || shared.getter(key) != original {
+        if concrete.position(key).is_some() || shared.getter(key) != original {
             return None;
         }
         Some(Value::Number(view.measure()[at] as f64))
@@ -1697,8 +1800,7 @@ impl Heap {
         let Some(Some(Object::Plain(fields))) = self.objects.get_mut(id as usize) else {
             return false;
         };
-        let props = &mut fields.props;
-        let Some(shape) = &props.shape else {
+        let Some(shape) = &fields.shape else {
             return false;
         };
         let slot = hit.slot as usize;
@@ -1708,7 +1810,7 @@ impl Heap {
         {
             return false;
         }
-        match props.values.get_mut(slot) {
+        match fields.values.get_mut(slot) {
             Some(Value::Tdz) | None => false,
             Some(held) => {
                 *held = value.clone();
@@ -1726,27 +1828,27 @@ impl Heap {
         let Some(fields) = self.plain(id) else {
             return false;
         };
-        if fields.props.id() != added.from {
+        if fields.id() != added.from {
             return false;
         }
-        let mut next = fields.prototype;
+        let mut next = fields.prototype.get();
         for &(proto, shape) in &added.protos[..usize::from(added.depth)] {
             let Some(fields) = (next == Some(proto)).then(|| self.plain(proto)).flatten() else {
                 return false;
             };
-            if fields.props.id() != shape {
+            if fields.id() != shape {
                 return false;
             }
-            next = fields.prototype;
+            next = fields.prototype.get();
         }
-        if next.is_some() || self.sealed.contains(&id) {
+        if next.is_some() || self.is_sealed(id) {
             return false;
         }
         let Some(Some(Object::Plain(fields))) = self.objects.get_mut(id as usize) else {
             return false;
         };
-        fields.props.shape = Some(added.to.clone());
-        fields.props.values.push(value.clone());
+        fields.take_shape(added.to.clone());
+        fields.values.push(value.clone());
         true
     }
 
@@ -1755,23 +1857,23 @@ impl Heap {
         let Some(fields) = self.plain(id) else {
             return false;
         };
-        let from = fields.props.id();
-        let mut next = fields.prototype;
+        let from = fields.id();
+        let mut next = fields.prototype.get();
         let mut protos = [(0, 0); 4];
         let mut depth = 0;
         while let Some(proto) = next
             && depth < protos.len()
             && let Some(fields) = self.plain(proto)
         {
-            protos[depth] = (proto, fields.props.id());
+            protos[depth] = (proto, fields.id());
             depth += 1;
-            next = fields.prototype;
+            next = fields.prototype.get();
         }
         if !self.fast_add(id, key, value) {
             return false;
         }
         if next.is_none()
-            && let Some(to) = self.plain(id).and_then(|f| f.props.shape.clone())
+            && let Some(to) = self.plain(id).and_then(|f| f.shape.clone())
             && to.shared
         {
             *site.added.borrow_mut() = Some(Box::new(Added {
@@ -1833,13 +1935,13 @@ impl Heap {
         let Some(fields) = self.plain(id) else {
             return false;
         };
-        let Some(shape) = &fields.props.shape else {
+        let Some(shape) = &fields.shape else {
             return false;
         };
         let slot = hit.slot as usize;
         shape.id == hit.shape
             && shape.keys.get(slot).is_some_and(|k| k.1.writable)
-            && !matches!(fields.props.values.get(slot), Some(Value::Tdz) | None)
+            && !matches!(fields.values.get(slot), Some(Value::Tdz) | None)
     }
 
     /// Remembers an own property of the global object, for a name that no
@@ -1895,21 +1997,21 @@ impl Heap {
             let Some(fields) = self.plain(id) else {
                 return false;
             };
-            if fields.props.position(key).is_some()
-                || (beyond_shape(key) && fields.props.position("$prim").is_some())
+            if fields.position(key).is_some()
+                || (beyond_shape(key) && fields.position("$prim").is_some())
             {
                 return false;
             }
-            next = fields.prototype;
+            next = fields.prototype.get();
         }
-        if next.is_some() || self.sealed.contains(&id) {
+        if next.is_some() || self.is_sealed(id) {
             return false;
         }
         let root = self.root.clone();
         let Some(Object::Plain(fields)) = self.get_mut(id) else {
             return false;
         };
-        fields.props.put(key, value.clone(), Attr::data(), &root);
+        fields.put(key, value.clone(), Attr::data(), &root);
         true
     }
 
@@ -1919,7 +2021,7 @@ impl Heap {
     /// Writes an own, writable data property; false when `[[Set]]` has to
     /// do more than that.
     pub(crate) fn overwrite(&mut self, id: ObjId, key: &str, value: &Value) -> bool {
-        let Some((slot, attr)) = self.fields_mut(id).and_then(|f| f.props.get_mut(key)) else {
+        let Some((slot, attr)) = self.fields_mut(id).and_then(|f| f.get_mut(key)) else {
             return false;
         };
         let plain = attr.writable && !matches!(slot, Value::Tdz);
@@ -1934,21 +2036,27 @@ impl Heap {
 
     fn fields(&self, id: ObjId) -> Option<&PlainObject> {
         match self.get(id)? {
-            Object::Plain(fields)
-            | Object::Function { props: fields, .. }
-            | Object::Native { props: fields, .. } => Some(fields),
+            Object::Plain(fields) => Some(fields),
+            Object::Function { props, .. } | Object::Native { props, .. } => Some(props),
             _ => self.extras.get(id),
         }
     }
 
     fn fields_mut(&mut self, id: ObjId) -> Option<&mut PlainObject> {
+        // A proxy keeps in the extras only the private members defined on it.
+        if !matches!(
+            self.objects.get(id as usize)?.as_ref()?,
+            Object::Plain(_)
+                | Object::Function { .. }
+                | Object::Native { .. }
+                | Object::Symbol { .. }
+        ) {
+            return Some(self.make_extras(id));
+        }
         match self.objects.get_mut(id as usize)?.as_mut()? {
-            Object::Plain(fields)
-            | Object::Function { props: fields, .. }
-            | Object::Native { props: fields, .. } => Some(fields),
-            Object::Symbol { .. } => None,
-            // A proxy keeps here only the private members defined on it.
-            _ => Some(self.extras.make(id)),
+            Object::Plain(fields) => Some(fields),
+            Object::Function { props, .. } | Object::Native { props, .. } => Some(props.make()),
+            _ => None,
         }
     }
 
@@ -1978,7 +2086,7 @@ impl Heap {
                     let writable = self
                         .extras
                         .get(id)
-                        .is_none_or(|fields| fields.props.get("$fixed").is_none());
+                        .is_none_or(|fields| fields.get("$fixed").is_none());
                     (count(elements.len()), Attr { writable, ..LENGTH })
                 }
                 None => return None,
@@ -1989,7 +2097,7 @@ impl Heap {
                 if index.is_none() && key != "length" {
                     return None;
                 }
-                let Some((_, Value::Str(text), _)) = fields.props.get("$prim") else {
+                let Some((_, Value::Str(text), _)) = fields.get("$prim") else {
                     return None;
                 };
                 match index {
@@ -2008,9 +2116,8 @@ impl Heap {
                 (view.get(array_index(key)?)?, Attr::data())
             }
             Object::Function { .. } | Object::Native { .. }
-                if Self::gone(key).is_some_and(|mark| {
-                    self.fields(id).is_some_and(|f| f.props.get(mark).is_some())
-                }) =>
+                if Self::gone(key)
+                    .is_some_and(|mark| self.fields(id).is_some_and(|f| f.get(mark).is_some())) =>
             {
                 return None;
             }
@@ -2023,10 +2130,7 @@ impl Heap {
             // two of the same name differ.
             Object::Native { name, props, .. } => match key {
                 "length" => {
-                    let bound = props
-                        .props
-                        .get("$length")
-                        .map(|(_, value, _)| value.clone());
+                    let bound = props.get("$length").map(|(_, value, _)| value.clone());
                     (bound.unwrap_or_else(|| count(native_length(name))), NAME)
                 }
                 "name" => (Value::str(name), NAME),
@@ -2062,7 +2166,7 @@ impl Heap {
             return Some(Slot::Data(val));
         }
         if let Some(fields) = self.fields(id)
-            && let Some((_, value, _)) = fields.props.get(key)
+            && let Some((_, value, _)) = fields.get(key)
         {
             return Some(match value {
                 Value::Tdz => Slot::Accessor(fields.getter(key)),
@@ -2073,7 +2177,7 @@ impl Heap {
     }
 
     pub fn prototype(&self, id: ObjId) -> Option<ObjId> {
-        let own = self.fields(id).and_then(|fields| fields.prototype);
+        let own = self.fields(id).and_then(|fields| fields.prototype.get());
         own.or_else(|| match self.get(id)? {
             Object::Plain(_) | Object::Proxy { .. } => None,
             Object::Array(_) => Some(Proto::Array.id()),
@@ -2098,7 +2202,7 @@ impl Heap {
     // shortcut: only plain objects can lose their prototype.
     pub fn set_prototype(&mut self, id: ObjId, prototype: impl Into<Option<ObjId>>) {
         if let Some(fields) = self.fields_mut(id) {
-            fields.prototype = prototype.into();
+            fields.prototype = prototype.into().into();
         }
     }
 
@@ -2128,8 +2232,8 @@ impl Heap {
         id: ObjId,
     ) -> Option<impl Iterator<Item = (&Rc<str>, &Value, Attr)>> {
         match self.get(id)? {
-            Object::Plain(fields) if fields.prototype == Some(Proto::Object.id()) => {
-                Some(fields.props.iter())
+            Object::Plain(fields) if fields.prototype == Link(Proto::Object.id()) => {
+                Some(fields.iter())
             }
             _ => None,
         }
@@ -2137,7 +2241,7 @@ impl Heap {
 
     /// Whether an array has anything besides its elements, accessors included.
     pub(crate) fn has_extras(&self, id: ObjId) -> bool {
-        self.extras.get(id).is_some()
+        self.has_flag(id, flag::NAMED)
     }
 
     /// Whether no prototype of `id` has an index property: a hole is then absent.
@@ -2178,10 +2282,7 @@ impl Heap {
             };
             elements == 0
                 && named.is_none_or(|object| {
-                    object
-                        .props
-                        .iter()
-                        .all(|(key, _, _)| array_index(key).is_none())
+                    object.iter().all(|(key, _, _)| array_index(key).is_none())
                 })
         })
     }
@@ -2199,7 +2300,6 @@ impl Heap {
             return Vec::new();
         };
         fields
-            .props
             .iter()
             .filter(|(name, ..)| name.starts_with("@@#"))
             .map(|(name, ..)| name.clone())
@@ -2281,8 +2381,8 @@ impl Heap {
         let Some(fields) = self.fields_mut(id) else {
             return;
         };
-        fields.props.put(key, Value::Tdz, attr, &root);
-        let accessors = fields.accessors.get_or_insert_default();
+        fields.put(key, Value::Tdz, attr, &root);
+        let accessors = fields.values.make_extra();
         let list = if getter {
             &mut accessors.getters
         } else {
@@ -2316,9 +2416,9 @@ impl Heap {
                     elements.resize(index + 1, Value::Tdz);
                 }
                 let root = self.root.clone();
-                let fields = self.extras.make(id);
+                let fields = self.make_extras(id);
                 fields.drop_accessor(key);
-                fields.props.put(
+                fields.put(
                     key,
                     core::mem::replace(&mut value, Value::Undefined),
                     attr,
@@ -2338,7 +2438,7 @@ impl Heap {
         let root = self.root.clone();
         if let Some(fields) = self.fields_mut(id) {
             fields.drop_accessor(key);
-            fields.props.put(key, value, attr, &root);
+            fields.put(key, value, attr, &root);
         }
     }
 
@@ -2357,9 +2457,11 @@ impl Heap {
             return true;
         }
         // An element kept by name is written like any other property.
-        if self.extras.get(id).is_some_and(|fields| {
-            array_index(key).is_some() && fields.props.position(key).is_some()
-        }) {
+        if self
+            .extras
+            .get(id)
+            .is_some_and(|fields| array_index(key).is_some() && fields.position(key).is_some())
+        {
             return false;
         }
         match self.get_mut(id) {
@@ -2405,7 +2507,6 @@ impl Heap {
             return false;
         };
         let mut gone: Vec<(usize, Rc<str>, bool)> = fields
-            .props
             .iter()
             .filter_map(|(name, _, attr)| {
                 let index = array_index(name)?;
@@ -2430,7 +2531,7 @@ impl Heap {
 
     /// Write `object[key] = value`, unless its attributes forbid it.
     pub fn set_property(&mut self, id: ObjId, key: &str, value: Value) {
-        if self.sealed.contains(&id)
+        if self.is_sealed(id)
             && self
                 .attributes(id, key)
                 .is_none_or(|attr| !attr.writable || self.is_frozen_array(id))
@@ -2443,7 +2544,7 @@ impl Heap {
         let fixed = matches!(self.built_in(id, key), Some((_, attr)) if !attr.writable);
         let root = self.root.clone();
         if let Some(fields) = self.fields_mut(id) {
-            match fields.props.get_mut(key) {
+            match fields.get_mut(key) {
                 Some((slot, attr)) => {
                     if attr.writable && !matches!(slot, Value::Tdz) {
                         *slot = value.clone();
@@ -2453,7 +2554,7 @@ impl Heap {
                     }
                 }
                 None if fixed => {}
-                None => fields.props.put(key, value, Attr::data(), &root),
+                None => fields.put(key, value, Attr::data(), &root),
             }
         }
     }
@@ -2484,23 +2585,29 @@ impl Heap {
     ) {
         if slots.iter().any(Option::is_some) {
             self.mapped_args.insert(id, (env, slots));
-            self.mapped_ids = (self.mapped_ids.0.min(id), self.mapped_ids.1.max(id));
+            self.flags[id as usize] |= flag::MAPPED;
         }
     }
 
     /// Whether elements of `id` may be parameters of a running function.
     #[inline(always)]
     pub(crate) fn is_mapped(&self, id: ObjId) -> bool {
-        id >= self.mapped_ids.0 && id <= self.mapped_ids.1 && self.mapped_args.contains_key(&id)
+        self.has_flag(id, flag::MAPPED)
     }
 
     pub(crate) fn mapped_get(&self, id: ObjId, index: usize) -> Option<Value> {
+        if !self.is_mapped(id) {
+            return None;
+        }
         let (env, slots) = self.mapped_args.get(&id)?;
         let slot = (*slots.get(index)?)?;
         Some(env.get(slot))
     }
 
     pub(crate) fn mapped_set(&self, id: ObjId, index: usize, value: Value) -> bool {
+        if !self.is_mapped(id) {
+            return false;
+        }
         let Some((env, slots)) = self.mapped_args.get(&id) else {
             return false;
         };
@@ -2523,12 +2630,13 @@ impl Heap {
         let Some((env, slots)) = self.mapped_args.remove(&id) else {
             return;
         };
+        self.flags[id as usize] &= !flag::MAPPED;
         for (index, slot) in slots.into_iter().enumerate() {
             let Some(slot) = slot else { continue };
             let val = env.get(slot);
             let key = index.to_string();
             if let Some(fields) = self.extras.get_mut(id)
-                && let Some((stored, _)) = fields.props.get_mut(&key)
+                && let Some((stored, _)) = fields.get_mut(&key)
                 && !matches!(stored, Value::Tdz)
             {
                 *stored = val;
@@ -2546,7 +2654,7 @@ impl Heap {
             return;
         };
         if let Some(fields) = self.extras.get_mut(id)
-            && let Some((stored, _)) = fields.props.get_mut(key)
+            && let Some((stored, _)) = fields.get_mut(key)
             && !matches!(stored, Value::Tdz)
         {
             *stored = val;
@@ -2561,7 +2669,7 @@ impl Heap {
     pub(crate) fn is_arguments(&self, id: ObjId) -> bool {
         self.extras
             .get(id)
-            .is_some_and(|fields| fields.props.get("$arguments").is_some())
+            .is_some_and(|fields| fields.get("$arguments").is_some())
     }
 
     pub(crate) fn is_array(&self, id: ObjId) -> bool {
@@ -2581,21 +2689,21 @@ impl Heap {
     // is what keeps the dense fast paths away from it.
     pub(crate) fn fix_length(&mut self, id: ObjId) {
         self.set_hidden_property(id, "$fixed", Value::Bool(true));
-        self.sealed.insert(id);
+        self.seal(id);
     }
 
     /// Arrays freeze as a whole: their elements have no attributes.
     pub fn is_frozen_array(&self, id: ObjId) -> bool {
-        self.sealed.contains(&id)
+        self.is_sealed(id)
             && matches!(self.get(id), Some(Object::Array(_)))
             && self
                 .fields(id)
-                .is_some_and(|fields| fields.props.get("$frozen").is_some())
+                .is_some_and(|fields| fields.get("$frozen").is_some())
     }
 
     pub fn freeze_array(&mut self, id: ObjId) {
         self.set_hidden_property(id, "$frozen", Value::Bool(true));
-        self.sealed.insert(id);
+        self.seal(id);
     }
 
     /// Whether an ordinary assignment would be kept.
@@ -2603,7 +2711,7 @@ impl Heap {
         !self.is_frozen_array(id)
             && match self.attributes(id, key) {
                 Some(attr) => attr.writable,
-                None => !self.sealed.contains(&id),
+                None => !self.is_sealed(id),
             }
     }
 
@@ -2620,9 +2728,9 @@ impl Heap {
         let Some(fields) = self.fields_mut(id) else {
             return false;
         };
-        match fields.props.position(key) {
+        match fields.position(key) {
             Some(position) => {
-                fields.props.set_attr(position, attr);
+                fields.set_attr(position, attr);
                 true
             }
             None => false,
@@ -2632,7 +2740,7 @@ impl Heap {
     /// Attributes of an own property, if it has one.
     pub fn attributes(&self, id: ObjId, key: &str) -> Option<Attr> {
         self.fields(id)
-            .and_then(|fields| fields.props.get(key))
+            .and_then(|fields| fields.get(key))
             .map(|(_, _, attr)| attr)
             .or_else(|| self.built_in(id, key).map(|(_, attr)| attr))
     }
@@ -2709,7 +2817,7 @@ impl Heap {
         let Some(fields) = self.fields(id) else {
             return names;
         };
-        let listed = fields.props.iter().filter(|(name, _, attr)| {
+        let listed = fields.iter().filter(|(name, _, attr)| {
             // Symbol keys (`@@…`) are listed apart, and the engine's own
             // notes (`$…`) not at all.
             !name.starts_with("@@") && (attr.enumerable || (hidden && !name.starts_with('$')))
@@ -2747,7 +2855,6 @@ impl Heap {
             return Vec::new();
         };
         fields
-            .props
             .iter()
             .filter(|(name, _, attr)| name.starts_with("@@") && (hidden || attr.enumerable))
             .map(|(name, ..)| name.to_string())
@@ -2880,7 +2987,7 @@ impl Value {
                 }
                 Some(Object::Date { time }) => crate::date::to_text(*time),
                 Some(Object::Plain(_)) if heap.is_error(*id) => heap.error_text(*id),
-                Some(Object::Plain(plain)) => match plain.props.get("$prim") {
+                Some(Object::Plain(plain)) => match plain.get("$prim") {
                     Some((_, primitive, _)) => primitive.to_js_string(heap),
                     None => String::from("[object Object]"),
                 },
@@ -2931,7 +3038,7 @@ impl Value {
             Value::Number(value) => number_to_string(*value),
             Value::Str(value) => value.to_string(),
             Value::Object(id) => match heap.get(*id) {
-                Some(Object::Symbol { key, .. }) => key.clone(),
+                Some(Object::Symbol { key, .. }) => key.to_string(),
                 _ => self.to_js_string(heap),
             },
             other => other.to_js_string(heap),
@@ -3135,6 +3242,11 @@ pub(crate) fn int32(number: f64) -> i32 {
     }
 }
 
+// Not every back end uses all of it.
+#[allow(dead_code)]
+#[path = "layout.rs"]
+pub(crate) mod layout;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3187,7 +3299,7 @@ mod tests {
         heap.set_property(prototype, "inherited", Value::Number(7.0));
         let object = heap.alloc_plain();
         if let Some(Object::Plain(plain)) = heap.get_mut(object) {
-            plain.prototype = Some(prototype);
+            plain.prototype = prototype.into();
         }
         heap.set_property(object, "own", Value::Number(1.0));
         assert_eq!(heap.get_property(object, "own"), Value::Number(1.0));

@@ -303,11 +303,11 @@ fn stringify(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
 /// The text of an object made by `JSON.rawJSON`.
 fn raw_text(engine: &Engine, id: ObjId) -> Option<Text> {
     // Sealed, so that an ordinary object with such a name is not taken for one.
-    if !engine.heap().sealed.contains(&id) {
+    if !engine.heap().is_sealed(id) {
         return None;
     }
     match engine.heap().get(id) {
-        Some(Object::Plain(plain)) => match plain.props.get("$raw")?.1 {
+        Some(Object::Plain(plain)) => match plain.get("$raw")?.1 {
             Value::Str(text) => Some(text.clone()),
             _ => None,
         },
@@ -343,7 +343,7 @@ fn raw_json(engine: &mut Engine, _this: Value, args: &[Value]) -> Res {
     heap.set_prototype(id, None);
     heap.set_hidden_property(id, "$raw", value.clone());
     heap.define(id, "rawJSON", value, Attr::frozen());
-    heap.sealed.insert(id);
+    heap.seal(id);
     Ok(Value::Object(id))
 }
 

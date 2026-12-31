@@ -113,7 +113,7 @@ impl Engine {
         let count = self.heap().len() as ObjId;
         let id = (0..count).find(|&id| is(id, self.heap()));
         let id = id.unwrap_or_else(|| {
-            let (key, description) = (key.into(), Some(String::new()));
+            let (key, description) = (key.into(), Some(Default::default()));
             self.heap_mut().alloc(Object::Symbol { key, description })
         });
         self.heap_mut().symbols.insert(key.into(), id);
@@ -638,7 +638,7 @@ impl Engine {
 
     pub(crate) fn extensible(&mut self, id: ObjId) -> Res<bool> {
         let Some((target, handler, trap)) = self.trap(id, "isExtensible")? else {
-            return Ok(!self.heap().sealed.contains(&id));
+            return Ok(!self.heap().is_sealed(id));
         };
         let real = self.extensible(target)?;
         if let Some(trap) = trap
@@ -654,7 +654,7 @@ impl Engine {
 
     pub(crate) fn prevent_extensions(&mut self, id: ObjId) -> Res<bool> {
         let Some((target, handler, trap)) = self.trap(id, "preventExtensions")? else {
-            self.heap_mut().sealed.insert(id);
+            self.heap_mut().seal(id);
             return Ok(true);
         };
         let Some(trap) = trap else {
