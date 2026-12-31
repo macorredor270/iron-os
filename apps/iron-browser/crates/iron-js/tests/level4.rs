@@ -37,7 +37,7 @@ fn prototype_chain_is_followed() {
 
     let child = heap.alloc_plain();
     if let Some(Object::Plain(plain)) = heap.get_mut(child) {
-        plain.prototype = Some(proto);
+        plain.prototype = proto.into();
     }
 
     assert_eq!(heap.get_property(child, "kind"), Value::str("animal"));
@@ -86,6 +86,6 @@ fn objects_without_roots_are_all_collected() {
 #[test]
 fn plain_objects_start_with_no_properties() {
     let plain = PlainObject::default();
-    assert!(plain.props.is_empty());
+    assert!(plain.is_empty());
     assert!(plain.prototype.is_none());
 }

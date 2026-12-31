@@ -422,7 +422,7 @@ fn function_object(engine: &mut Engine, f: Func) -> ObjId {
         _ => engine.heap.alloc_plain(),
     };
     if let Some(Object::Native { name: own, .. }) = engine.heap.get_mut(id) {
-        *own = name;
+        *own = name.into();
     }
     engine
         .heap

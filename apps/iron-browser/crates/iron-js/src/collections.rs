@@ -56,7 +56,7 @@ fn make<const KIND: u8>(engine: &mut Engine, _: Value, args: &[Value]) -> Res {
     };
     let pairs = matches!(KIND, MAP | WEAK_MAP);
     let this = Value::Object(engine.heap_mut().alloc(Object::Collection {
-        entries: Entries::default(),
+        entries: Default::default(),
         kind,
     }));
     let source = argument(args, 0);
