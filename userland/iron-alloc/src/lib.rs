@@ -390,6 +390,27 @@ mod tests {
         }
     }
 
+    /// What a block gave up by shrinking is free for its neighbours too: one
+    /// that ends where the heap does and grows again takes it back.
+    #[test]
+    fn a_block_that_shrank_and_grew_overlaps_no_other() {
+        let arena = Arena::new();
+        for size in (64..3 * PAGE).step_by(ALIGN) {
+            let heap = Heap::new(&arena);
+            let layout = |size| Layout::from_size_align(size, 8).unwrap();
+            // SAFETY: non-zero layouts, each block resized with its own.
+            unsafe {
+                let block = heap.alloc(layout(size));
+                let block = heap.realloc(block, layout(size), size / 2);
+                let block = heap.realloc(block, layout(size / 2), size * 2);
+                let own = block.addr()..block.addr() + size * 2;
+                for other in (1..40).map(|i| heap.alloc(layout(i * 16)).addr()) {
+                    assert!(!own.contains(&other), "{size}");
+                }
+            }
+        }
+    }
+
     /// A block that grows at the end of the heap is not copied.
     #[test]
     fn the_last_block_grows_in_place() {

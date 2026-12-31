@@ -774,6 +774,50 @@ pub fn compile_chunk(chunk: &Chunk, wide: &[u32]) -> Option<CompiledChunk> {
     })
 }
 
+/// The x86 form of what `asm_a64.rs` has other instructions for.
+#[cfg(not(target_arch = "aarch64"))]
+impl Asm {
+    /// The integer part of `src` if it is an `i32`; anything otherwise, so that
+    /// only a caller that converts it back and compares can use it.
+    fn truncate32(&mut self, dst: Reg, src: Xmm) {
+        self.cvttsd2si32(dst, src);
+    }
+
+    /// `dst += src * by`, an address and a `src` whose upper half is clear;
+    /// `src` is lost.
+    fn add_scaled(&mut self, dst: Reg, src: Reg, by: u32) {
+        self.scale32(src, by);
+        self.add_ptr(dst, src);
+    }
+
+    /// `ToInt32(src)` in `dst`, and to `done`; goes on if it takes more work.
+    fn to_int32(&mut self, dst: Reg, src: Xmm, done: Label) {
+        self.cvttsd2si32(dst, src);
+        self.cmp32_r_imm(dst, i32::MIN);
+        self.jcc(Cond::Ne, done);
+    }
+
+    /// `R8 = Rax % divisor`, both 32 bits, not negative: by multiplying with
+    /// the reciprocal, ~6 cycles instead of the ~35 of `idiv`. Changes `Rax`,
+    /// `Rcx` and `Rdx`.
+    fn rem_const(&mut self, dst: Reg, src: Reg, divisor: i32) {
+        debug_assert!(dst == Reg::R8 && src == Reg::Rax);
+        // Exact quotient q = (a * ceil(2^64 / d)) >> 64 for all 0 <= a <= i32::MAX.
+        let magic = (1u128 << 64).div_ceil(divisor as u128) as u64;
+        self.mov_rr(dst, src);
+        self.mov_r_imm64(Reg::Rcx, magic);
+        self.mul64(Reg::Rcx); // RDX = q
+        self.imul32_r_r_imm32(Reg::Rdx, Reg::Rdx, divisor);
+        self.sub32_rr(dst, Reg::Rdx); // a - q * d
+    }
+
+    /// Loads a constant. Changes `Rax`.
+    fn mov_x_f64(&mut self, dst: Xmm, value: f64) {
+        self.mov_r_imm64(Reg::Rax, value.to_bits());
+        self.movq_x_r(dst, Reg::Rax);
+    }
+}
+
 struct DeoptStub {
     label: Label,
     ip: usize,
@@ -872,8 +916,7 @@ impl<'a> Compiler<'a> {
         self.asm
             .mov_r_ptr(into, Reg::Rbx, offset_of!(JitContext, objects) as i32);
         self.asm.mov_r_ptr(into, into, 0);
-        self.asm.scale32(id, layout::OBJECT_SIZE as u32);
-        self.asm.add_ptr(into, id);
+        self.asm.add_scaled(into, id, layout::OBJECT_SIZE as u32);
     }
 
     /// Goes to `other` unless the slot holds an object; its id to `into`.
@@ -974,8 +1017,8 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(Cond::Ae, other);
         self.asm
             .mov_r_ptr(Reg::Rdx, Reg::Rdx, (at + self.scope.pointer) as i32);
-        self.asm.scale32(Reg::Rcx, layout::VALUE_SIZE as u32);
-        self.asm.add_ptr(Reg::Rdx, Reg::Rcx);
+        self.asm
+            .add_scaled(Reg::Rdx, Reg::Rcx, layout::VALUE_SIZE as u32);
     }
 
     /// `RDX` = the address of the value of a field of the object in `slot`, if
@@ -1072,8 +1115,8 @@ impl<'a> Compiler<'a> {
         self.asm.mov_r_ptr(Reg::Rdx, Reg::Rdx, layout::SLOTS as i32);
         self.asm
             .mov32_r_mem(Reg::Rcx, Reg::Rdi, layout::SITE_SLOT as i32);
-        self.asm.scale32(Reg::Rcx, layout::VALUE_SIZE as u32);
-        self.asm.add_ptr(Reg::Rdx, Reg::Rcx);
+        self.asm
+            .add_scaled(Reg::Rdx, Reg::Rcx, layout::VALUE_SIZE as u32);
     }
 
     /// `RDX` = the address of an element of the array in `slot`, its index in
@@ -1086,11 +1129,11 @@ impl<'a> Compiler<'a> {
         }
         self.asm
             .movsd_x_mem(Xmm::Xmm0, Reg::Rbp, self.slot_bits(slot + 1));
-        self.asm.cvttsd2si32(Reg::Rsi, Xmm::Xmm0);
+        self.asm.truncate32(Reg::Rsi, Xmm::Xmm0);
         self.asm.cvtsi2sd32(Xmm::Xmm1, Reg::Rsi);
         self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
-        self.asm.jcc(Cond::Ne, other);
         self.asm.jcc(Cond::P, other);
+        self.asm.jcc(Cond::Ne, other);
         self.emit_id(slot, Reg::Rcx, other);
         self.emit_flags(not, other);
         self.emit_object(Reg::Rdx, Reg::Rcx);
@@ -1102,8 +1145,8 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(Cond::Ae, other);
         self.asm
             .mov_r_ptr(Reg::Rdx, Reg::Rdx, self.array.pointer as i32);
-        self.asm.scale32(Reg::Rsi, layout::VALUE_SIZE as u32);
-        self.asm.add_ptr(Reg::Rdx, Reg::Rsi);
+        self.asm
+            .add_scaled(Reg::Rdx, Reg::Rsi, layout::VALUE_SIZE as u32);
     }
 
     /// Puts over the value in `slot` whether its type is (or is not) `name` and
@@ -1272,9 +1315,8 @@ impl<'a> Compiler<'a> {
         match op {
             Op::Pos | Op::ToNumeric => {}
             Op::Inc | Op::Dec => {
-                let delta = if op == Op::Inc { 1.0f64 } else { -1.0f64 }.to_bits();
-                self.asm.mov_r_imm64(Reg::Rax, delta);
-                self.asm.movq_x_r(Xmm::Xmm1, Reg::Rax);
+                let delta = if op == Op::Inc { 1.0 } else { -1.0 };
+                self.asm.mov_x_f64(Xmm::Xmm1, delta);
                 self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
                 self.store_num_slot(base, Xmm::Xmm0);
             }
@@ -1474,9 +1516,7 @@ impl<'a> Compiler<'a> {
     /// Converts `src` (`f64`) to exact ECMA-262 `i32` in `dst`.
     fn emit_to_int32(&mut self, dst: Reg, src: Xmm) {
         let done = self.asm.label();
-        self.asm.cvttsd2si32(dst, src);
-        self.asm.cmp32_r_imm(dst, i32::MIN);
-        self.asm.jcc(Cond::Ne, done);
+        self.asm.to_int32(dst, src, done);
         self.asm.movsd_mem_x(Reg::Rbp, -32, Xmm::Xmm1);
         if dst != Reg::Rax {
             self.asm.mov32_mem_r(Reg::Rbp, -24, Reg::Rax);
@@ -1491,9 +1531,7 @@ impl<'a> Compiler<'a> {
         self.asm.bind(done);
     }
 
-    /// Constant positive integer divisor `2 <= d <= i32::MAX` fast path using
-    /// exact 64x64->128 reciprocal multiplication (`mul64` + `imul32` + `sub32`,
-    /// ~6 cycles vs ~35 cycles for `idiv`). Falls back to `helper_modulo` for
+    /// Constant positive integer divisor `2 <= d <= i32::MAX` fast path. Falls back to `helper_modulo` for
     /// negative, `-0.0`, fractional, NaN, or out-of-range dividends.
     fn emit_mod_const(&mut self, divisor: i32, dst_slot: usize) {
         debug_assert!(divisor >= 2);
@@ -1501,8 +1539,8 @@ impl<'a> Compiler<'a> {
         let done = self.asm.label();
         let a_nonzero = self.asm.label();
 
-        self.asm.cvttsd2si32(Reg::Rax, Xmm::Xmm0);
-        // Reject a < 0 and a == i32::MIN (which covers NaN, Inf, overflow)
+        self.asm.truncate32(Reg::Rax, Xmm::Xmm0);
+        // Reject a < 0; what is no integer in range differs when converted back.
         self.asm.test32_rr(Reg::Rax, Reg::Rax);
         self.asm.jcc(Cond::L, slow);
         // Verify exact integer: cvtsi2sd(eax) == xmm0
@@ -1518,19 +1556,12 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(Cond::L, slow);
         self.asm.bind(a_nonzero);
 
-        // Exact quotient q = (a * ceil(2^64 / d)) >> 64 for all 0 <= a <= i32::MAX.
-        let magic = (((1u128 << 64) + (divisor as u128 - 1)) / (divisor as u128)) as u64;
-        self.asm.mov_rr(Reg::R8, Reg::Rax);
-        self.asm.mov_r_imm64(Reg::Rcx, magic);
-        self.asm.mul64(Reg::Rcx); // RDX = q
-        self.asm.imul32_r_r_imm32(Reg::Rdx, Reg::Rdx, divisor);
-        self.asm.sub32_rr(Reg::R8, Reg::Rdx); // R8d = a - q * d
+        self.asm.rem_const(Reg::R8, Reg::Rax, divisor);
         self.asm.cvtsi2sd32(Xmm::Xmm0, Reg::R8);
         self.asm.jmp(done);
 
         self.asm.bind(slow);
-        self.asm.mov_r_imm64(Reg::Rax, f64::from(divisor).to_bits());
-        self.asm.movq_x_r(Xmm::Xmm1, Reg::Rax);
+        self.asm.mov_x_f64(Xmm::Xmm1, f64::from(divisor));
         self.call_float_helper(offset_of!(JitHelpers, modulo));
 
         self.asm.bind(done);
@@ -1558,8 +1589,8 @@ impl<'a> Compiler<'a> {
         let done = self.asm.label();
 
         // Fast check: convert a -> eax, b -> ecx and verify exact round-trip!
-        self.asm.cvttsd2si32(Reg::Rax, Xmm::Xmm0);
-        self.asm.cvttsd2si32(Reg::Rcx, Xmm::Xmm1);
+        self.asm.truncate32(Reg::Rax, Xmm::Xmm0);
+        self.asm.truncate32(Reg::Rcx, Xmm::Xmm1);
         // Reject b == 0, b == i32::MIN, a == i32::MIN
         self.asm.test32_rr(Reg::Rcx, Reg::Rcx);
         self.asm.jcc(Cond::E, slow);
@@ -1999,9 +2030,7 @@ impl<'a> Compiler<'a> {
                     if narrow && next_ip <= n && !(ip + 1..next_ip).any(|k| self.cfg.is_target[k]) {
                         let fail = self.deopt_label(ip, d, STATUS_DEOPT);
                         self.load_reg_num(Xmm::Xmm0, slot, fail);
-                        let delta = f64::from(step).to_bits();
-                        self.asm.mov_r_imm64(Reg::Rax, delta);
-                        self.asm.movq_x_r(Xmm::Xmm1, Reg::Rax);
+                        self.asm.mov_x_f64(Xmm::Xmm1, f64::from(step));
                         self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
                         self.store_reg_num(slot, Xmm::Xmm0);
                         ip = next_ip;
@@ -2367,9 +2396,8 @@ impl<'a> Compiler<'a> {
                 Op::Inc | Op::Dec => {
                     let fail = self.deopt_label(ip, d, STATUS_DEOPT);
                     self.load_num_slot(Xmm::Xmm0, d - 1, fail);
-                    let delta = if op == Op::Inc { 1.0f64 } else { -1.0f64 }.to_bits();
-                    self.asm.mov_r_imm64(Reg::Rax, delta);
-                    self.asm.movq_x_r(Xmm::Xmm1, Reg::Rax);
+                    let delta = if op == Op::Inc { 1.0 } else { -1.0 };
+                    self.asm.mov_x_f64(Xmm::Xmm1, delta);
                     self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
                     self.store_num_slot(d - 1, Xmm::Xmm0);
                     ip += 1;
@@ -2601,13 +2629,11 @@ impl<'a> Compiler<'a> {
                             let fail = self.deopt_label(ip, d, STATUS_DEOPT);
                             self.load_reg_num(Xmm::Xmm0, slot, fail);
                             let delta = if self.chunk.code[ip + 2] == Op::Inc {
-                                1.0f64
+                                1.0
                             } else {
-                                -1.0f64
-                            }
-                            .to_bits();
-                            self.asm.mov_r_imm64(Reg::Rax, delta);
-                            self.asm.movq_x_r(Xmm::Xmm1, Reg::Rax);
+                                -1.0
+                            };
+                            self.asm.mov_x_f64(Xmm::Xmm1, delta);
                             self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
                             self.store_reg_num(slot, Xmm::Xmm0);
                             ip += 5;

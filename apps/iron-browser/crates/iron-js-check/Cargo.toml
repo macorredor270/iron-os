@@ -1,0 +1,19 @@
+[package]
+name = "iron-js-check"
+version.workspace = true
+edition.workspace = true
+description = "The tests of iron-js as one IRON OS program, for architectures the host cannot run"
+
+# Built only by `iron-js/tests/suite.sh`; never packed in an image.
+[[bin]]
+name = "iron-js-check"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+gc-stress = ["iron-js/gc-stress"]
+
+[dependencies]
+iron-js = { path = "../iron-js" }
+iron-rt = { path = "../../../../userland/iron-rt" }

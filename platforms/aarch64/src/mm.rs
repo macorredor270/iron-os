@@ -692,6 +692,22 @@ pub fn user_translate(root: u64, address: u64, write: bool) -> Option<u64> {
     Some((value & ADDRESS_MASK) | (address & 0xfff))
 }
 
+/// Writes the data cache lines of a frame back to where instructions are
+/// fetched from: `ic` alone would bring in what memory had before. QEMU keeps
+/// no caches, so only hardware can tell when this is missing.
+fn clean_dcache(frame: u64) {
+    let start = phys_to_virt(frame);
+    // SAFETY: cache maintenance by address over one frame in the direct map.
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack));
+        let line = 4usize << (ctr >> 16 & 15);
+        for at in (0..FRAME_SIZE as usize).step_by(line) {
+            core::arch::asm!("dc cvau, {}", in(reg) start.add(at), options(nostack));
+        }
+    }
+}
+
 fn flush_icache() {
     // SAFETY: cache maintenance after populating/modifying executable EL0 pages.
     unsafe {
@@ -748,6 +764,9 @@ pub fn clone_address_space(root: u64) -> Option<u64> {
                 let writable = pte & AP_READ_ONLY == 0;
                 let executable = pte & UXN == 0;
                 copied_exec |= executable;
+                if executable {
+                    clean_dcache(frame);
+                }
                 if !map_user(dst, va, frame, writable, executable) {
                     free_frame(frame);
                     destroy_address_space(dst);
@@ -798,6 +817,9 @@ pub fn protect_user(root: u64, address: u64, readable: bool, writable: bool, exe
     }
     flush_user(root, address);
     if executable {
+        if let Some(frame) = user_translate(root, address & !0xfff, false) {
+            clean_dcache(frame);
+        }
         flush_icache();
     }
 }

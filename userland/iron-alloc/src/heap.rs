@@ -214,6 +214,8 @@ impl<R: Region> State<R> {
             let rest = after(b, size);
             (*rest).size = (all - size) | PREV_USED;
             (*next).prev = all - size;
+            // A block in use that shrinks had one in use before `next`.
+            (*next).size &= !PREV_USED;
             self.insert(rest);
         }
     }

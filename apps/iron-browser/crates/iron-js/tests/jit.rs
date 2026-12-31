@@ -460,3 +460,55 @@ fn this_is_there_after_a_loop_with_scopes_of_its_own() {
         .unwrap();
     assert_eq!(out, iron_js::Value::Number(0.0));
 }
+
+#[test]
+fn a_text_added_to_itself_is_whole_on_both_sides() {
+    assert_eq!(
+        eval(
+            "(function () {
+                var a = 's';
+                for (var i = 0; i < 24; i++) {
+                    a += i;
+                    if (a.length > 4000) a = 's';
+                    a += a;
+                }
+                return a.length + a.includes('undefined') + a.slice(-6);
+            })()"
+        ),
+        eval(
+            "var a = 's';
+             for (var i = 0; i < 24; i++) {
+                a = [a, i].join('');
+                if (a.length > 4000) a = 's';
+                a = [a, a].join('');
+             }
+             a.length + a.includes('undefined') + a.slice(-6)"
+        )
+    );
+}
+
+/// Garbage is collected below compiled code: it has to stop for a function that
+/// is not compiled yet, or never is, and allocates in a loop.
+#[test]
+fn garbage_of_functions_called_once_by_compiled_ones_is_collected() {
+    let body = "var s = 0; for (var i = 0; i < 90000; i++) { var o = { i: [i] }; s += o.i[0]; }
+                return s";
+    let many: String = (0..260).map(|i| format!("var _{i};")).collect();
+    let calls = "var last; for (var q = 0; q < 40; q++) last = b(q == 39); last";
+    for source in [
+        format!("function w() {{ {body} }} function b(z) {{ return z ? w() : 1 }} {calls}"),
+        format!("function w() {{ {many} {body} }} function b(z) {{ return z ? w() : 1 }} {calls}"),
+        format!("function b(z) {{ return z ? new Function('{many}' + `{body}`)() : 1 }} {calls}"),
+        format!(
+            "function W() {{ {many} this.s = (() => {{ {body} }})() }}
+                 function b(z) {{ return z ? new W().s : 1 }} {calls}"
+        ),
+    ] {
+        let mut engine = Engine::new(Limits {
+            max_memory: 60_000,
+            ..Limits::default()
+        });
+        let value = engine.eval(&source).map_err(|error| error.message);
+        assert_eq!(value, Ok(Value::Number(4_049_955_000.0)), "{source}");
+    }
+}
