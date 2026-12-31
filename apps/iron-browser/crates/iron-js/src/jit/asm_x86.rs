@@ -27,6 +27,10 @@
 //!   stack: a wide one as two words, a narrow one as one. So a `u64` parameter
 //!   has to come from `mov_r_mem`, `mov_r_imm64` or `movq_r_x`, and any other
 //!   from a 32-bit method, `mov_r_ptr`, `lea_r_mem` or `mov_rr` of an address.
+//! - Compiled code is called the same way, with narrow arguments only: they are
+//!   in the registers of the convention from `mov_rr(RBP, RSP)` on. A function
+//!   that does not push `R14` finds it and `R15` in the frame of its caller,
+//!   which has to be one that did, and may only read them.
 //! - A result of a call is narrow, except to a `movq_x_r` or `mov_mem_r` of
 //!   `RAX` that comes right after it.
 //! - Across a label a register keeps its value only if it was narrow, or wide,
