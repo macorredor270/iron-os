@@ -46,6 +46,13 @@ known! {
     Index = "index",
     Input = "input",
     Groups = "groups",
+    Undefined = "undefined",
+    Object = "object",
+    Boolean = "boolean",
+    Number = "number",
+    String = "string",
+    Function = "function",
+    Symbol = "symbol",
 }
 
 /// The texts of every [`Known`], in order.

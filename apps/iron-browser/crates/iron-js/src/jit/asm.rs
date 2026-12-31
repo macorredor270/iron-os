@@ -460,6 +460,47 @@ impl Asm {
         self.modrm(3, b.low(), a.low());
     }
 
+    /// `cmp a32, b32`
+    pub fn cmp32_rr(&mut self, a: Reg, b: Reg) {
+        self.rex(0, b.hi(), 0, a.hi());
+        self.byte(0x39);
+        self.modrm(3, b.low(), a.low());
+    }
+
+    /// Adds two addresses or lengths of the machine's size.
+    pub fn add_ptr(&mut self, dst: Reg, src: Reg) {
+        self.rex(1, src.hi(), 0, dst.hi());
+        self.byte(0x01);
+        self.modrm(3, src.low(), dst.low());
+    }
+
+    /// Loads an address: less than `mov_r_mem` where those have 32 bits.
+    pub fn mov_r_ptr(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.mov_r_mem(dst, base, disp);
+    }
+
+    /// Stores an address.
+    pub fn mov_ptr_r(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.mov_mem_r(base, disp, src);
+    }
+
+    /// An address known now.
+    pub fn mov_r_address(&mut self, dst: Reg, address: usize) {
+        self.mov_r_imm64(dst, address as u64);
+    }
+
+    /// `dst32 * by`, a size: what is above 32 bits ends up clear.
+    pub fn scale32(&mut self, dst: Reg, by: u32) {
+        if by.is_power_of_two() {
+            self.rex(0, 0, 0, dst.hi());
+            self.byte(0xc1);
+            self.modrm(3, 4, dst.low());
+            self.byte(by.trailing_zeros() as u8);
+        } else {
+            self.imul32_r_r_imm32(dst, dst, by as i32);
+        }
+    }
+
     /// `cmp r32, imm32`
     pub fn cmp32_r_imm(&mut self, r: Reg, imm: i32) {
         self.rex(0, 0, 0, r.hi());

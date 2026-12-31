@@ -4341,6 +4341,7 @@ impl Compiler {
         self.loops = outer_loops;
         self.pending_label = outer_label;
         self.finalizers = outer_finalizers;
+        let derived = self.super_call;
         (self.super_call, self.in_field) = outer_eval;
         self.handler_depth = outer_handler_depth;
         self.env_layers = outer_env_layers;
@@ -4380,7 +4381,16 @@ impl Compiler {
         chunk.name = name;
         chunk.at = function.span.start;
         chunk.script = self.source.as_ptr() as usize;
-        chunk.allocate_registers(&mapped_params);
+        // Only `super()` gives a function another `this`: compiled code has it
+        // at hand without an environment.
+        if !function.is_arrow && !derived {
+            for op in &mut chunk.code {
+                if *op == Op::GetLocal(0) {
+                    *op = Op::This;
+                }
+            }
+        }
+        chunk.allocate_registers(&mapped_params, function.is_arrow);
         chunk.fuse();
         chunk.runs_through =
             !(function.is_generator || function.is_async) && mapped_params.is_empty();

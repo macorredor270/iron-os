@@ -431,6 +431,11 @@ impl Index {
 }
 
 impl PlainObject {
+    fn writable(&self, slot: usize) -> bool {
+        let shape = self.shape.as_ref();
+        shape.is_some_and(|shape| shape.keys.get(slot).is_some_and(|key| key.1.writable))
+    }
+
     /// Number of the layout: 0 before the first property.
     #[inline(always)]
     fn id(&self) -> u32 {
@@ -551,6 +556,8 @@ pub struct Hit {
     pub(crate) depth: u32,
     /// For a global: how many `let`/`const` names there were.
     pub(crate) stamp: u32,
+    /// Its own, and assignments keep.
+    pub(crate) writable: bool,
 }
 
 /// A prototype on the way to a property, and the shape it had.
@@ -1748,6 +1755,7 @@ impl Heap {
         loop {
             if let Some(slot) = owner.position(key) {
                 hit.slot = slot as u32;
+                hit.writable = hit.depth == 0 && owner.writable(slot);
                 let value = &owner.values[slot];
                 return (!matches!(value, Value::Tdz)).then(|| (hit, value.clone()));
             }
@@ -1946,7 +1954,8 @@ impl Heap {
         if !matches!(entry.found, Found::Data) || depth > hit.hops.len() {
             return None;
         }
-        self.plain(id)?;
+        let fields = self.plain(id)?;
+        hit.writable = depth == 0 && fields.writable(hit.slot as usize);
         for (place, hop) in hit.hops.iter_mut().zip(&entry.hops[..depth]) {
             self.plain(hop.id)?;
             *place = *hop;
