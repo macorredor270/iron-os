@@ -983,6 +983,58 @@ impl<'a> Compiler<'a> {
     fn emit_field(&mut self, slot: usize, site: &Site, depth: u32, write: bool, other: Label) {
         self.emit_id(slot, Reg::Rcx, other);
         self.emit_object(Reg::Rdx, Reg::Rcx);
+        if !write {
+            // Those of a function are apart.
+            let plain = self.asm.label();
+            self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::FUNCTION);
+            self.asm.jcc(Cond::Ne, plain);
+            self.asm
+                .mov_r_ptr(Reg::Rdx, Reg::Rdx, layout::FIELDS as i32);
+            self.asm.test_rr(Reg::Rdx, Reg::Rdx);
+            self.asm.jcc(Cond::E, other);
+            self.asm.sub_r_imm32(Reg::Rdx, layout::FIELDS_AT as i32);
+            let known = self.asm.label();
+            self.emit_site(site, depth, write, Some((plain, known)), other);
+            return;
+        }
+        self.emit_site(site, depth, write, None, other);
+    }
+
+    /// The same for a name of the global object.
+    fn emit_global(&mut self, site: &Site, other: Label) {
+        self.asm
+            .mov32_r_mem(Reg::Rcx, Reg::Rbx, offset_of!(JitContext, global) as i32);
+        self.emit_object(Reg::Rdx, Reg::Rcx);
+        // No `let` or `const` was added that could hide it.
+        self.asm
+            .mov_r_address(Reg::Rdi, core::ptr::from_ref(site) as usize);
+        self.asm
+            .mov_r_ptr(Reg::Rcx, Reg::Rbx, offset_of!(JitContext, stamp) as i32);
+        self.asm.mov32_r_mem(Reg::Rcx, Reg::Rcx, 0);
+        self.asm
+            .mov32_r_mem(Reg::Rax, Reg::Rdi, layout::SITE_STAMP as i32);
+        self.asm.cmp32_rr(Reg::Rcx, Reg::Rax);
+        self.asm.jcc(Cond::Ne, other);
+        self.emit_site(site, 0, false, None, other);
+    }
+
+    /// The same for the object at `RDX`. With two labels, it is the names of a
+    /// function that are there; at the first one goes on what is no function.
+    fn emit_site(
+        &mut self,
+        site: &Site,
+        depth: u32,
+        write: bool,
+        function: Option<(Label, Label)>,
+        other: Label,
+    ) {
+        if let Some((plain, known)) = function {
+            self.asm.jmp(known);
+            self.asm.bind(plain);
+            self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::PLAIN);
+            self.asm.jcc(Cond::Ne, other);
+            self.asm.bind(known);
+        }
         self.asm
             .mov_r_address(Reg::Rdi, core::ptr::from_ref(site) as usize);
         self.asm
@@ -995,8 +1047,10 @@ impl<'a> Compiler<'a> {
         }
         let mut shape = layout::SITE_SHAPE;
         for hop in 0..=depth as usize {
-            self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::PLAIN);
-            self.asm.jcc(Cond::Ne, other);
+            if hop > 0 || function.is_none() {
+                self.asm.cmp8_mem_imm(Reg::Rdx, 0, kind::PLAIN);
+                self.asm.jcc(Cond::Ne, other);
+            }
             self.asm
                 .mov32_r_mem(Reg::Rcx, Reg::Rdx, layout::SHAPE as i32);
             self.asm.mov32_r_mem(Reg::Rax, Reg::Rdi, shape as i32);
@@ -1050,6 +1104,53 @@ impl<'a> Compiler<'a> {
             .mov_r_ptr(Reg::Rdx, Reg::Rdx, self.array.pointer as i32);
         self.asm.scale32(Reg::Rsi, layout::VALUE_SIZE as u32);
         self.asm.add_ptr(Reg::Rdx, Reg::Rsi);
+    }
+
+    /// Puts over the value in `slot` whether its type is (or is not) `name` and
+    /// goes on at `done`; what takes a closer look goes to `other`.
+    fn emit_typeof_is(&mut self, slot: usize, name: &str, same: bool, done: Label, other: Label) {
+        let tag = match name {
+            "number" => TAG_NUM,
+            "boolean" => TAG_BOOL,
+            "undefined" => TAG_UNDEF,
+            "string" => TAG_STR_CONST,
+            "object" => TAG_NULL,
+            "function" => TAG_OTHER,
+            _ => return,
+        };
+        let [yes, no, rest] = core::array::from_fn(|_| self.asm.label());
+        self.asm
+            .movzx8_r_mem(Reg::Rax, Reg::Rbp, self.slot_tag(slot));
+        self.asm.cmp32_r_imm(Reg::Rax, TAG_STR_CONST.into());
+        self.asm.jcc(Cond::A, other);
+        if let "object" | "function" = name {
+            self.asm.cmp32_r_imm(Reg::Rax, TAG_OBJ.into());
+            self.asm.jcc(Cond::Ne, rest);
+            self.asm
+                .mov32_r_mem(Reg::Rcx, Reg::Rbp, self.slot_bits(slot));
+            self.emit_object(Reg::Rdx, Reg::Rcx);
+            self.asm.movzx8_r_mem(Reg::Rax, Reg::Rdx, 0);
+            self.asm.cmp32_r_imm(Reg::Rax, kind::NATIVE.into());
+            self.asm.jcc(Cond::A, other);
+            self.asm.cmp32_r_imm(Reg::Rax, kind::FUNCTION.into());
+            let [function, object] = if name == "function" {
+                [yes, no]
+            } else {
+                [no, yes]
+            };
+            self.asm.jcc(Cond::Ae, function);
+            self.asm.jmp(object);
+            self.asm.bind(rest);
+        }
+        if name != "function" {
+            self.asm.cmp32_r_imm(Reg::Rax, tag.into());
+            self.asm.jcc(Cond::E, yes);
+        }
+        for (label, found) in [(no, false), (yes, true)] {
+            self.asm.bind(label);
+            self.store_const_tag_slot(slot, i32::from(found == same), TAG_BOOL);
+            self.asm.jmp(done);
+        }
     }
 
     /// Puts the length of the array in `slot` over it and goes on at `done`;
@@ -2586,6 +2687,13 @@ impl<'a> Compiler<'a> {
                         self.emit_get_reg(slot, d, fail);
                     } else {
                         let [fail, resume] = self.slow_label(ip, ip + 1, d, 0);
+                        let [call, done] = [self.asm.label(), self.asm.label()];
+                        if let Some(site) = self.chunk.hits.get(idx as usize) {
+                            self.emit_global(site, call);
+                            self.emit_load(layout::VALUES, d, false, call);
+                            self.asm.jmp(done);
+                        }
+                        self.asm.bind(call);
                         self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                         self.asm.mov32_r_imm(Reg::Rsi, idx);
                         self.asm.lea_r_mem(Reg::Rdx, Reg::Rbp, self.scratch_out());
@@ -2596,6 +2704,7 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_mem_r(Reg::Rbp, self.slot_bits(d), Reg::Rcx);
                         self.asm.mov8_mem_r(Reg::Rbp, self.slot_tag(d), Reg::Rax);
                         self.asm.bind(resume);
+                        self.asm.bind(done);
                         self.slot_tag_known[d] = 0;
                     }
                     ip += 1;
@@ -2997,6 +3106,11 @@ impl<'a> Compiler<'a> {
                             self.chunk.code[ip + 2] =>
                 {
                     let same = matches!(self.chunk.code[ip + 2], Op::Eq | Op::StrictEq);
+                    let [call, done] = [self.asm.label(), self.asm.label()];
+                    if let Some(Constant::Str(name)) = self.chunk.constants.get(name as usize) {
+                        self.emit_typeof_is(d - 1, name, same, done, call);
+                    }
+                    self.asm.bind(call);
                     self.asm.mov_rr(Reg::Rdi, Reg::Rbx);
                     self.asm
                         .mov_r_mem(Reg::Rsi, Reg::Rbp, self.slot_bits(d - 1));
@@ -3016,6 +3130,7 @@ impl<'a> Compiler<'a> {
                         .mov_mem_r(Reg::Rbp, self.slot_bits(d - 1), Reg::Rax);
                     self.asm
                         .mov8_mem_imm(Reg::Rbp, self.slot_tag(d - 1), TAG_BOOL);
+                    self.asm.bind(done);
                     self.slot_tag_known[d - 1] = TAG_BOOL;
                     ip += 3;
                 }

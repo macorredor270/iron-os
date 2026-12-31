@@ -20,7 +20,7 @@
 //! ScopeEnv = what a counted pointer holds + COUNTED: +SCOPE_START usize, the
 //!             number of the first slot, +SCOPE_PARENT counted pointer or null,
 //!             +scope_words() pointer to the slots and how many there are
-//! Site: +SITE_SHAPE, +SITE_SLOT, +SITE_HOPS ({id, shape} twice), +SITE_DEPTH, all u32,
+//! Site: +SITE_SHAPE, +SITE_SLOT, +SITE_HOPS ({id, shape} twice), +SITE_DEPTH, +SITE_STAMP, all u32,
 //!             +SITE_WRITABLE a byte
 //! ```
 //!
@@ -85,6 +85,8 @@ const fn after_kind<T>() -> usize {
     align_of::<T>()
 }
 
+/// From where a plain object would start to what `FIELDS` points at.
+pub(crate) const FIELDS_AT: usize = after_kind::<PlainObject>();
 pub(crate) const SHAPE: usize = after_kind::<PlainObject>() + offset_of!(PlainObject, shape_id);
 pub(crate) const PROTOTYPE: usize =
     after_kind::<PlainObject>() + offset_of!(PlainObject, prototype);
@@ -101,6 +103,7 @@ pub(crate) const SITE_SHAPE: usize = offset_of!(Site, hit) + offset_of!(Hit, sha
 pub(crate) const SITE_SLOT: usize = offset_of!(Site, hit) + offset_of!(Hit, slot);
 pub(crate) const SITE_HOPS: usize = offset_of!(Site, hit) + offset_of!(Hit, hops);
 pub(crate) const SITE_DEPTH: usize = offset_of!(Site, hit) + offset_of!(Hit, depth);
+pub(crate) const SITE_STAMP: usize = offset_of!(Site, hit) + offset_of!(Hit, stamp);
 pub(crate) const SITE_WRITABLE: usize = offset_of!(Site, hit) + offset_of!(Hit, writable);
 
 /// From the pointer of an `Rc` to what it holds: the two counts go first.

@@ -595,7 +595,7 @@ pub struct Engine {
     /// The names scripts declared with `var` or `function`.
     script_vars: alloc::collections::BTreeSet<String>,
     /// Counts the declarations that may hide a global an instruction cached.
-    lexical_stamp: u32,
+    pub(crate) lexical_stamp: u32,
     /// `Array.prototype.pop` and `push`, by their number of arguments.
     array_methods: [Option<ObjId>; 2],
     /// Every other global is a property of this object.
@@ -685,6 +685,11 @@ pub struct Engine {
     next_origin: Option<Rc<str>>,
     /// `call` and `apply`, which run without nesting.
     call_id: ObjId,
+    /// `String.prototype.charCodeAt` and `Array.prototype.push`.
+    #[cfg(jit)]
+    pub(crate) code_at_id: ObjId,
+    #[cfg(jit)]
+    pub(crate) push_id: ObjId,
     apply_id: ObjId,
     /// The built-in `Function.prototype[Symbol.hasInstance]`.
     has_instance_id: ObjId,
@@ -776,6 +781,10 @@ impl Engine {
             origins: BTreeMap::new(),
             next_origin: None,
             call_id: ObjId::MAX,
+            #[cfg(jit)]
+            code_at_id: ObjId::MAX,
+            #[cfg(jit)]
+            push_id: ObjId::MAX,
             apply_id: ObjId::MAX,
             has_instance_id: ObjId::MAX,
             new_target: None,
@@ -808,6 +817,15 @@ impl Engine {
             engine.push_log(alloc::format!("error: prelude.js: {error}"));
         }
         crate::wasm::install(&mut engine);
+        #[cfg(jit)]
+        {
+            let id = |of: Proto, name| match engine.heap.get_property(of.id(), name) {
+                Value::Object(id) => id,
+                _ => ObjId::MAX,
+            };
+            let ids = (id(Proto::String, "charCodeAt"), id(Proto::Array, "push"));
+            (engine.code_at_id, engine.push_id) = ids;
+        }
         engine.array_methods =
             ["pop", "push"].map(
                 |name| match engine.heap.get_property(Proto::Array.id(), name) {
@@ -3464,10 +3482,15 @@ impl Engine {
             .clone()
     }
 
-    /// `left + right` of texts and numbers.
+    /// An operator on numbers, and on primitives it makes numbers or texts of.
     #[cfg(jit)]
-    pub(crate) fn jit_add(&mut self, left: Value, right: Value) -> Result<Value, Unwind> {
-        self.binary(Op::Add, left, right)
+    pub(crate) fn jit_binary(
+        &mut self,
+        op: Op,
+        left: Value,
+        right: Value,
+    ) -> Result<Value, Unwind> {
+        self.binary(op, left, right)
     }
 
     /// Whether the next value of an iterator comes from a list or an array.
@@ -4352,7 +4375,10 @@ impl Engine {
         else {
             return None;
         };
-        if id == self.call_id || id == self.apply_id || props.iter().next().is_some() {
+        // Bound functions, and those that settle a promise, are the call they
+        // stand for.
+        let stands_for = props.iter().any(|(name, ..)| name.starts_with('$'));
+        if id == self.call_id || id == self.apply_id || stands_for {
             return None;
         }
         Some(*function)

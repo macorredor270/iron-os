@@ -325,6 +325,9 @@ pub(crate) struct JitContext {
     pub nest: *mut usize,
     /// The calls under this one that share the context.
     pub calls: *const direct::Call,
+    /// The global object, and where the number of `let` and `const` names is.
+    pub global: u32,
+    pub stamp: *const u32,
     pub global_bits: u64,
     pub global_tag: u8,
     // Rust-side context for helpers (never accessed by offset from asm):
@@ -1122,6 +1125,35 @@ extern "C" fn helper_call(
     let caller_chunk = unsafe { &*ctx.chunk };
     let this_slot = method.then(|| unsafe { *slots });
 
+    // What loops over texts and arrays call most.
+    if let (Some(this), [arg]) = (this_slot, arg_slots) {
+        if callee_id == engine.code_at_id
+            && let (Some(at), Some(text)) = (
+                fast_index(arg.bits, arg.tag),
+                text(engine, caller_chunk, &this),
+            )
+        {
+            let unit = text.unit_at(at);
+            let code = unit.map_or(f64::NAN, |unit| f64::from(crate::units::code_of(unit)));
+            unsafe { *out_bits = code.to_bits() };
+            return u32::from(TAG_NUM);
+        }
+        if callee_id == engine.push_id
+            && this.tag == TAG_OBJ
+            && arg.tag != TAG_OTHER
+            && let array = this.bits as u32
+            && engine.heap.bare_prototypes(array)
+            && !engine.heap.is_frozen_array(array)
+        {
+            let value = decode(&engine.jit_held, caller_chunk, arg.bits, arg.tag);
+            if let Some(items) = engine.heap.dense(array) {
+                items.push(value);
+                unsafe { *out_bits = (items.len() as f64).to_bits() };
+                return u32::from(TAG_NUM);
+            }
+        }
+    }
+
     // `f.call(…)` and `f.apply(…)` are the call they stand for.
     if let Some(function) = this_slot
         && function.tag == TAG_OBJ
@@ -1355,6 +1387,7 @@ fn quick(
     out_bits: *mut u64,
 ) -> Option<u32> {
     use crate::bytecode::Op;
+    let plain = |item: &JitVal| (TAG_NUM..=TAG_NULL).contains(&item.tag) && item.tag != TAG_OBJ;
     match (op, operands) {
         (Op::Typeof, [item]) => {
             let value = decode(&engine.jit_held, chunk, item.bits, item.tag);
@@ -1367,8 +1400,6 @@ fn quick(
             Some(u32::from(item.tag))
         }
         (Op::Add, [left, right]) => {
-            let plain =
-                |item: &JitVal| (TAG_NUM..=TAG_NULL).contains(&item.tag) && item.tag != TAG_OBJ;
             let short = match text(engine, chunk, left) {
                 // A long one may grow where it is.
                 Some(left) => left.len() <= 32,
@@ -1379,8 +1410,30 @@ fn quick(
             }
             let [left, right] =
                 [left, right].map(|item| decode(&engine.jit_held, chunk, item.bits, item.tag));
-            let sum = engine.jit_add(left, right);
+            let sum = engine.jit_binary(Op::Add, left, right);
             Some(deliver(ctx, engine, sum, out_bits))
+        }
+        (
+            Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Mod
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::UShr,
+            [left, right],
+        ) => {
+            let known = |item: &JitVal| plain(item) || text(engine, chunk, item).is_some();
+            if !known(left) || !known(right) {
+                return None;
+            }
+            let [left, right] =
+                [left, right].map(|item| decode(&engine.jit_held, chunk, item.bits, item.tag));
+            let result = engine.jit_binary(*op, left, right);
+            Some(deliver(ctx, engine, result, out_bits))
         }
         (Op::GetField(name), [item]) if matches!(item.tag, TAG_NUM | TAG_BOOL) => {
             let Some(Constant::Str(key)) = chunk.constants.get(*name as usize) else {
@@ -1799,6 +1852,8 @@ impl Ready {
             held: table(&raw const engine.jit_held, compiled.words.len),
             nest: &raw mut engine.jit_depth,
             calls: core::ptr::null(),
+            global: engine.jit_global_object_id(),
+            stamp: &raw const engine.lexical_stamp,
             global_bits,
             global_tag,
             engine: engine as *mut Engine,
@@ -2130,6 +2185,8 @@ pub(crate) fn try_osr(
         held: table(&raw const engine.jit_held, compiled.words.len),
         nest: &raw mut engine.jit_depth,
         calls: core::ptr::null(),
+        global: engine.jit_global_object_id(),
+        stamp: &raw const engine.lexical_stamp,
         global_bits,
         global_tag,
         engine: engine as *mut Engine,
