@@ -581,3 +581,17 @@ fn objects_say_their_number_to_typed_arrays() {
         .unwrap();
     assert_eq!(out, iron_js::Value::Number(500.0));
 }
+
+#[test]
+fn texts_from_getters_reach_built_ins() {
+    let mut engine = Engine::new(Limits::default());
+    let out = engine
+        .eval(
+            "const o = { n: 0, get text() { return 'a' + this.n++ } };
+             let sum = 0;
+             for (let i = 0; i < 100; i++) sum += Reflect.get(o, 'text').length + { ...o }.text.length;
+             sum + Object.entries(o)[1][1]",
+        )
+        .unwrap();
+    assert_eq!(out, iron_js::Value::str("690a200"));
+}

@@ -12,6 +12,7 @@ use crate::jit::{
     HELPERS, JitContext, JitVal, MAX_JIT_CALL_DEPTH, MAX_SPILL, Ready, STATUS_DEOPT, TAG_OTHER,
     TAG_UNDEF, decode, encode, table, takes_lists,
 };
+use crate::value::layout;
 use crate::value::{ObjId, Value};
 use crate::vm::{Engine, Unwind};
 
@@ -78,6 +79,7 @@ pub(crate) struct Quick {
     proto: Rc<FunctionProto>,
     id: ObjId,
     how: u32,
+    words: layout::Words,
     /// `this`, the function and the arguments.
     slots: [JitVal; 2 + MOST],
     spill: MaybeUninit<[JitVal; MAX_SPILL]>,
@@ -126,16 +128,17 @@ impl Quick {
                 status: STATUS_DEOPT,
                 ret_tag: TAG_UNDEF,
                 this_tag: TAG_UNDEF,
-                objects: table(&raw const engine.heap.objects, words.pointer),
-                flags: table(&raw const engine.heap.flags, words.pointer),
-                held: table(&raw const engine.jit_held, words.len),
-                nest: &raw mut engine.jit_depth,
+                // These are the engine's: each call puts them there.
+                objects: core::ptr::null(),
+                flags: core::ptr::null(),
+                held: core::ptr::null(),
+                nest: nowhere.cast(),
                 calls: core::ptr::null(),
                 global: engine.jit_global_object_id(),
-                stamp: &raw const engine.lexical_stamp,
+                stamp: core::ptr::null(),
                 global_bits,
                 global_tag,
-                engine: engine as *mut Engine,
+                engine: nowhere.cast(),
                 // Under the functions that run there is a built-in, which
                 // nobody asks for.
                 chunk: Rc::as_ptr(&proto.chunk),
@@ -152,6 +155,7 @@ impl Quick {
             proto,
             id,
             how,
+            words,
             slots: [JitVal::default(); 2 + MOST],
             spill: MaybeUninit::uninit(),
         };
@@ -204,6 +208,20 @@ impl Quick {
                 return Went::Nowhere;
             }
         }
+        let function = (&raw const engine.heap.objects[self.id as usize]).cast();
+        let outer = core::mem::replace(&mut engine.collectable, false);
+        // By way of this very borrow, or what the call does to the engine would
+        // go unseen here: the compiler takes `engine` for the only way to it.
+        let shared: *mut Engine = engine;
+        // SAFETY: `shared` is `engine`, which nothing else uses until the call.
+        unsafe {
+            self.ctx.engine = shared;
+            self.ctx.objects = table(&raw const (*shared).heap.objects, self.words.pointer);
+            self.ctx.flags = table(&raw const (*shared).heap.flags, self.words.pointer);
+            self.ctx.held = table(&raw const (*shared).jit_held, self.words.len);
+            self.ctx.nest = &raw mut (*shared).jit_depth;
+            self.ctx.stamp = &raw const (*shared).lexical_stamp;
+        }
         self.ctx.steps_left = left;
         self.ctx.spill = self.spill.as_mut_ptr().cast();
         if self.how == direct::MAKES {
@@ -211,12 +229,11 @@ impl Quick {
         }
         let going = Going {
             code: code.as_ptr(),
-            function: (&raw const engine.heap.objects[self.id as usize]).cast(),
+            function,
             slots: &raw const self.slots[1],
             count: args.len() as u32,
             how: self.how,
         };
-        let outer = core::mem::replace(&mut engine.collectable, false);
         // SAFETY: `door` made it for these arguments, and `Direct` the entry.
         let enter: Door = unsafe { core::mem::transmute(door) };
         let tag = enter(&mut self.ctx, &going);
