@@ -76,7 +76,29 @@ pub fn round(value: f64) -> f64 {
 /// that `e - shift` is even, the integer square root gives 56+ significant
 /// bits, and a sticky bit for a non-zero remainder makes the final
 /// integer-to-float conversion round exactly once.
+#[inline]
 pub fn sqrt(value: f64) -> f64 {
+    #[cfg(target_feature = "sse2")]
+    {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_sd};
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::{_mm_cvtsd_f64, _mm_set_sd, _mm_sqrt_sd};
+        // SAFETY: the target has the instruction.
+        #[allow(unused_unsafe)]
+        let root = unsafe {
+            let value = _mm_set_sd(value);
+            _mm_cvtsd_f64(_mm_sqrt_sd(value, value))
+        };
+        if root.is_nan() { f64::NAN } else { root }
+    }
+    #[cfg(not(target_feature = "sse2"))]
+    sqrt_by_hand(value)
+}
+
+/// [`sqrt`] where the processor has none at hand.
+#[cfg(any(test, not(target_feature = "sse2")))]
+fn sqrt_by_hand(value: f64) -> f64 {
     if value.is_nan() || value < 0.0 {
         return f64::NAN;
     }
@@ -137,19 +159,19 @@ const HALF_PI: [f64; 4] = [
 ];
 
 /// `a + b` exactly.
-fn sum(a: f64, b: f64) -> Wide {
+const fn sum(a: f64, b: f64) -> Wide {
     let total = a + b;
     let part = total - a;
     Wide(total, (a - (total - part)) + (b - part))
 }
 
 /// `a * b` exactly (Dekker), for factors below about 1e150.
-fn product(a: f64, b: f64) -> Wide {
-    let halves = |x: f64| {
+const fn product(a: f64, b: f64) -> Wide {
+    const fn halves(x: f64) -> (f64, f64) {
         let scaled = 134_217_729.0 * x;
         let high = scaled - (scaled - x);
         (high, x - high)
-    };
+    }
     let ((a1, a2), (b1, b2)) = (halves(a), halves(b));
     let total = a * b;
     Wide(total, ((a1 * b1 - total) + a1 * b2 + a2 * b1) + a2 * b2)
@@ -160,19 +182,19 @@ impl Wide {
         self.0 + self.1
     }
 
-    fn plus(self, other: Wide) -> Wide {
+    const fn plus(self, other: Wide) -> Wide {
         let high = sum(self.0, other.0);
         let low = sum(self.1, other.1);
         let high = sum(high.0, high.1 + low.0);
         sum(high.0, high.1 + low.1)
     }
 
-    fn times(self, other: Wide) -> Wide {
+    const fn times(self, other: Wide) -> Wide {
         let high = product(self.0, other.0);
         sum(high.0, high.1 + (self.0 * other.1 + self.1 * other.0))
     }
 
-    fn scaled(self, factor: f64) -> Wide {
+    const fn scaled(self, factor: f64) -> Wide {
         self.times(Wide(factor, 0.0))
     }
 
@@ -180,7 +202,7 @@ impl Wide {
         Wide(-self.0, -self.1)
     }
 
-    fn over(self, other: Wide) -> Wide {
+    const fn over(self, other: Wide) -> Wide {
         let first = self.0 / other.0;
         let rest = self.plus(other.scaled(-first));
         let second = rest.0 / other.0;
@@ -197,6 +219,28 @@ impl Wide {
         sum(root, rest.0 / (2.0 * root))
     }
 }
+
+/// `1 / n`, for the series below.
+const INVERSES: [Wide; 26] = {
+    let mut list = [Wide(0.0, 0.0); 26];
+    let mut n = 1;
+    while n < list.len() {
+        list[n] = Wide(1.0, 0.0).over(Wide(n as f64, 0.0));
+        n += 1;
+    }
+    list
+};
+
+/// `1 / n!`.
+const FACTORIALS: [Wide; 22] = {
+    let mut list = [Wide(1.0, 0.0); 22];
+    let mut n = 1;
+    while n < list.len() {
+        list[n] = list[n - 1].over(Wide(n as f64, 0.0));
+        n += 1;
+    }
+    list
+};
 
 /// `value * 2^exponent`; two steps, so that tiny results round once.
 pub(crate) fn scale(value: f64, exponent: i32) -> f64 {
@@ -217,7 +261,7 @@ fn exp_wide(x: Wide) -> (Wide, i32) {
     }
     let mut total = Wide(inner, 0.0);
     for n in (1..12).rev() {
-        total = Wide(1.0, 0.0).plus(total.times(r).over(Wide(f64::from(n), 0.0)));
+        total = Wide(1.0, 0.0).plus(total.times(r).times(INVERSES[n]));
     }
     (total, k as i32)
 }
@@ -266,6 +310,110 @@ fn ln_wide(x: Wide) -> Wide {
     LN2.scaled(f64::from(e)).plus(log)
 }
 
+/// Half of pi again: 33 bits, 33 more, and the rest. A whole number of up to 20
+/// bits times either of the first two is exact.
+const STEPS: [f64; 3] = {
+    const fn cut(x: f64) -> f64 {
+        f64::from_bits(x.to_bits() >> 20 << 20)
+    }
+    let first = cut(HALF_PI[0]);
+    let rest = HALF_PI[0] - first;
+    let second = cut(rest + HALF_PI[1]);
+    [first, second, (rest - second) + HALF_PI[1]]
+};
+
+/// What is left of `x` after whole quarters of a turn, and how many; `None`
+/// where that takes more care. Good to about 2^-68 of itself.
+#[inline(always)]
+fn quarters(x: f64) -> Option<(Wide, i32)> {
+    if abs(x) > 1.0e6 {
+        return None;
+    }
+    let turns = x * core::f64::consts::FRAC_2_PI;
+    let turns = (turns + 0.5f64.copysign(turns)) as i32;
+    if turns == 0 {
+        return Some((Wide(x, 0.0), 0));
+    }
+    let k = f64::from(turns);
+    let near = x - k * STEPS[0];
+    let left = sum(near, -k * STEPS[1]);
+    let low = left.1 - k * STEPS[2];
+    let r = sum(left.0, low);
+    (abs(r.0) > 1.0e-5).then_some((r, turns))
+}
+
+/// Sine of an angle up to an eighth of a turn, with an error below 2^-59.
+#[inline(always)]
+fn sin_near(r: Wide) -> Wide {
+    let square = product(r.0, r.0);
+    let square = Wide(square.0, square.1 + 2.0 * r.0 * r.1);
+    let z = square.0;
+    // r + r z (-1/3! + z/5! - …), with only the first term of it in two parts.
+    let f = |n: usize| FACTORIALS[n].0;
+    let rest = ((f(17) - z * f(19)) * z - f(15)) * z + f(13);
+    let rest = ((rest * z - f(11)) * z + f(9)) * z - f(7);
+    let rest = (rest * z + f(5)) * z;
+    let first = sum(-FACTORIALS[3].0, rest);
+    let first = Wide(first.0, first.1 - FACTORIALS[3].1);
+    let high = product(square.0, first.0);
+    let low = high.1 + square.0 * first.1 + square.1 * first.0;
+    let more = product(r.0, high.0);
+    let total = sum(r.0, more.0);
+    let low = total.1 + (more.1 + r.1 + r.0 * low + r.1 * high.0);
+    Wide(total.0, low)
+}
+
+/// The same for the cosine.
+#[inline(always)]
+fn cos_near(r: Wide) -> Wide {
+    let square = product(r.0, r.0);
+    let square = Wide(square.0, square.1 + 2.0 * r.0 * r.1);
+    let z = square.0;
+    // 1 - z/2 + z z (1/4! - z/6! + …)
+    let f = |n: usize| FACTORIALS[n].0;
+    let rest = ((z * f(20) - f(18)) * z + f(16)) * z - f(14);
+    let rest = ((rest * z + f(12)) * z - f(10)) * z + f(8);
+    let rest = (rest * z - f(6)) * z;
+    let first = sum(FACTORIALS[4].0, rest);
+    let first = Wide(first.0, first.1 + FACTORIALS[4].1);
+    let inner = product(square.0, first.0);
+    let low = inner.1 + square.0 * first.1 + square.1 * first.0;
+    let half = sum(-0.5, inner.0);
+    let low = half.1 + low;
+    let outer = product(square.0, half.0);
+    let low = outer.1 + square.0 * low + square.1 * half.0;
+    let total = sum(1.0, outer.0);
+    Wide(total.0, total.1 + low)
+}
+
+/// Sine and cosine with an error below 2^-58 of themselves, for most numbers.
+#[inline(always)]
+fn sin_cos_near(x: f64) -> Option<(Wide, Wide)> {
+    let (r, turns) = quarters(x)?;
+    let (sin, cos) = (sin_near(r), cos_near(r));
+    Some(match turns & 3 {
+        0 => (sin, cos),
+        1 => (cos, sin.negated()),
+        2 => (sin.negated(), cos.negated()),
+        _ => (cos.negated(), sin),
+    })
+}
+
+impl Wide {
+    /// The closest number, if an error of `error` of it changes nothing: the
+    /// slow way finds the others.
+    #[inline(always)]
+    fn settled(self, error: f64) -> Option<f64> {
+        let error = self.0 * error;
+        let (one, other) = (self.0 + (self.1 + error), self.0 + (self.1 - error));
+        (one == other).then_some(one)
+    }
+}
+
+/// More than [`sin_near`] and [`cos_near`] are ever off: 2^-59.3 was the most
+/// seen.
+const NEAR: f64 = 2.45e-18;
+
 /// Sine and cosine of a finite number.
 fn sin_cos_wide(x: Wide) -> (Wide, Wide) {
     let mut turns = 0i64;
@@ -292,8 +440,11 @@ fn sin_cos_wide(x: Wide) -> (Wide, Wide) {
         }
         let mut total = Wide(inner, 0.0);
         for n in (0..6).rev() {
-            let a = start + 2 * n;
-            let term = total.times(square).over(Wide(f64::from(a * (a + 1)), 0.0));
+            let a = (start + 2 * n) as usize;
+            let term = total
+                .times(square)
+                .times(INVERSES[a])
+                .times(INVERSES[a + 1]);
             total = Wide(1.0, 0.0).plus(term.negated());
         }
         total
@@ -584,14 +735,32 @@ pub fn sin(value: f64) -> f64 {
     if is_tiny(value) {
         return value;
     }
-    sin_cos_wide(Wide(value, 0.0)).0.round()
+    let near = quarters(value).and_then(|(r, turns)| {
+        let near = if turns & 1 == 0 {
+            sin_near(r)
+        } else {
+            cos_near(r)
+        };
+        let near = near.settled(NEAR)?;
+        Some(if turns & 2 == 0 { near } else { -near })
+    });
+    near.unwrap_or_else(|| sin_cos_wide(Wide(value, 0.0)).0.round())
 }
 
 pub fn cos(value: f64) -> f64 {
     if !value.is_finite() {
         return f64::NAN;
     }
-    sin_cos_wide(Wide(value, 0.0)).1.round()
+    let near = quarters(value).and_then(|(r, turns)| {
+        let near = if turns & 1 == 0 {
+            cos_near(r)
+        } else {
+            sin_near(r)
+        };
+        let near = near.settled(NEAR)?;
+        Some(if (turns + 1) & 2 == 0 { near } else { -near })
+    });
+    near.unwrap_or_else(|| sin_cos_wide(Wide(value, 0.0)).1.round())
 }
 
 /// `cos` is never exactly zero for a finite `f64`, so this never divides by
@@ -603,14 +772,31 @@ pub fn tan(value: f64) -> f64 {
     if is_tiny(value) {
         return value;
     }
-    let (sin, cos) = sin_cos_wide(Wide(value, 0.0));
-    sin.over(cos).round()
+    let near = sin_cos_near(value).and_then(|(sin, cos)| sin.over(cos).settled(4.0 * NEAR));
+    near.unwrap_or_else(|| {
+        let (sin, cos) = sin_cos_wide(Wide(value, 0.0));
+        sin.over(cos).round()
+    })
 }
 
-/// The angle of the point (x, y) with `x >= 0`, `y > 0` and sizes near 1.
-fn angle(y: Wide, x: Wide) -> Wide {
-    // A first answer: two half angles, then the series; then a Newton step.
-    let (small, large) = if y.0 > x.0 { (x.0, y.0) } else { (y.0, x.0) };
+/// `finish` of the angle of the point (x, y), with `x >= 0`, `y > 0` and sizes
+/// near 1.
+fn angle(y: Wide, x: Wide, finish: impl Fn(Wide) -> Wide) -> f64 {
+    let guess = rough_angle(y.0, x.0);
+    let near = sin_cos_near(guess).and_then(|trig| {
+        // The guess is good to 50 bits, and the step only as much as `trig`.
+        finish(turned(y, x, guess, trig)).settled(16.0 * NEAR)
+    });
+    near.unwrap_or_else(|| {
+        let trig = sin_cos_wide(Wide(guess, 0.0));
+        finish(turned(y, x, guess, trig)).round()
+    })
+}
+
+/// The angle to about 50 bits.
+fn rough_angle(y: f64, x: f64) -> f64 {
+    // Two half angles, then the series.
+    let (small, large) = if y > x { (x, y) } else { (y, x) };
     let mut t = small / large;
     for _ in 0..2 {
         t /= 1.0 + sqrt(1.0 + t * t);
@@ -620,11 +806,12 @@ fn angle(y: Wide, x: Wide) -> Wide {
     for n in (0..14).rev() {
         series = 1.0 / f64::from(2 * n + 1) - series * square;
     }
-    let mut guess = 4.0 * t * series;
-    if y.0 > x.0 {
-        guess = HALF_PI[0] - guess;
-    }
-    let (sin, cos) = sin_cos_wide(Wide(guess, 0.0));
+    let guess = 4.0 * t * series;
+    if y > x { HALF_PI[0] - guess } else { guess }
+}
+
+/// A Newton step from `guess`, whose sine and cosine are given.
+fn turned(y: Wide, x: Wide, guess: f64, (sin, cos): (Wide, Wide)) -> Wide {
     let across = y.times(cos).plus(x.times(sin).negated());
     let along = x.times(cos).plus(y.times(sin));
     Wide(guess, 0.0).plus(across.over(along))
@@ -639,9 +826,7 @@ pub fn atan(value: f64) -> f64 {
     if size > 1.0e18 {
         return HALF_PI[0].copysign(value);
     }
-    angle(Wide(size, 0.0), Wide(1.0, 0.0))
-        .round()
-        .copysign(value)
+    angle(Wide(size, 0.0), Wide(1.0, 0.0), |near| near).copysign(value)
 }
 
 /// `Math.atan2(y, x)`, quadrant by quadrant (ECMAScript 21.3.2.9).
@@ -665,16 +850,20 @@ pub fn atan2(y: f64, x: f64) -> f64 {
         } else {
             // The same power of two for both keeps the products in range.
             let e = ((abs(x).to_bits() >> 52) & 0x7ff) as i32 - 1023;
-            let near = angle(Wide(scale(abs(y), -e), 0.0), Wide(scale(abs(x), -e), 0.0));
-            if left {
-                let half = Wide(2.0 * HALF_PI[0], 2.0 * HALF_PI[1]);
-                half.plus(near.negated()).round()
-            } else {
-                near.round()
-            }
+            let place = [y, x].map(|side| Wide(scale(abs(side), -e), 0.0));
+            angle(place[0], place[1], |near| from_side(near, left))
         }
     };
     result.copysign(y)
+}
+
+/// An angle, or what it leaves of half a turn.
+fn from_side(near: Wide, left: bool) -> Wide {
+    if !left {
+        return near;
+    }
+    let half = Wide(2.0 * HALF_PI[0], 2.0 * HALF_PI[1]);
+    half.plus(near.negated())
 }
 
 /// The other side of a right triangle with hypotenuse 1.
@@ -690,9 +879,7 @@ pub fn asin(value: f64) -> f64 {
     if size < 1.0e-9 {
         return value;
     }
-    angle(Wide(size, 0.0), other_side(size))
-        .round()
-        .copysign(value)
+    angle(Wide(size, 0.0), other_side(size), |near| near).copysign(value)
 }
 
 pub fn acos(value: f64) -> f64 {
@@ -703,13 +890,9 @@ pub fn acos(value: f64) -> f64 {
     if side.0 == 0.0 {
         return if value > 0.0 { 0.0 } else { PI };
     }
-    let near = angle(side, Wide(abs(value), 0.0));
-    if value < 0.0 {
-        let half = Wide(2.0 * HALF_PI[0], 2.0 * HALF_PI[1]);
-        half.plus(near.negated()).round()
-    } else {
-        near.round()
-    }
+    angle(side, Wide(abs(value), 0.0), |near| {
+        from_side(near, value < 0.0)
+    })
 }
 
 /// Cube root.
@@ -938,6 +1121,64 @@ mod tests {
         assert!(close(hypot(3.0, 4.0), 5.0));
     }
 
+    /// Numbers of every size up to `most`, some of them near multiples of pi/4.
+    fn sample(most: i32, mut each: impl FnMut(f64)) {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for n in 0..400_000u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let part = (seed >> 12) as f64 * pow2(-52);
+            let sign = if seed & 1 == 0 { 1.0 } else { -1.0 };
+            let size = scale(1.0 + part, (seed >> 2 & 31) as i32 % (most + 28) - 27);
+            each(sign * size);
+            if n % 16 == 0 && most > 5 {
+                let near = f64::from(n / 16) * core::f64::consts::FRAC_PI_4;
+                each(sign * near);
+                each(near + part * 1.0e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_way_gives_what_the_long_one_does() {
+        let (mut all, mut slow, mut most) = (0, 0, 0.0f64);
+        sample(21, |x| {
+            let (s, c) = sin_cos_wide(Wide(x, 0.0));
+            if !is_tiny(x) {
+                assert_eq!(sin(x).to_bits(), s.round().to_bits(), "sin {x:e}");
+                assert_eq!(tan(x).to_bits(), s.over(c).round().to_bits(), "tan {x:e}");
+            }
+            assert_eq!(cos(x).to_bits(), c.round().to_bits(), "cos {x:e}");
+            all += 1;
+            if let Some((sin, cos)) = sin_cos_near(x) {
+                let off = |near: Wide, far: Wide| {
+                    let rest = near.plus(far.negated());
+                    abs(rest.round() / far.0)
+                };
+                most = most.max(off(sin, s)).max(off(cos, c));
+            }
+            let near = quarters(x).and_then(|(r, _)| {
+                sin_near(r).settled(NEAR)?;
+                cos_near(r).settled(NEAR)
+            });
+            slow += i32::from(near.is_none());
+        });
+        assert!(most < NEAR * 0.6, "off by {most:e}");
+        // Most have to go the quick way for it to be one.
+        assert!(slow * 4 < all, "{slow} of {all}");
+        sample(3, |x| {
+            let size = abs(x);
+            if size > 1.0e-9 {
+                let (y, one) = (Wide(size, 0.0), Wide(1.0, 0.0));
+                let guess = rough_angle(size, 1.0);
+                let long = turned(y, one, guess, sin_cos_wide(Wide(guess, 0.0)));
+                let long = long.round().copysign(x);
+                assert_eq!(atan(x).to_bits(), long.to_bits(), "atan {x:e}");
+            }
+        });
+    }
+
     #[test]
     fn square_root_is_correctly_rounded() {
         // `std` is available in tests: compare with the hardware square root.
@@ -952,7 +1193,7 @@ mod tests {
         ];
         for value in values {
             assert_eq!(
-                sqrt(value).to_bits(),
+                sqrt_by_hand(value).to_bits(),
                 value.sqrt().to_bits(),
                 "sqrt({value})"
             );

@@ -142,6 +142,10 @@ const WORKLOADS: &[(&str, &str)] = &[
         "var s=0; async function f(i){await null; s+=i; return i} for(var i=0;i<8000;i++)f(i).then(x=>{s+=x})",
     ),
     (
+        "trigonometry",
+        "var s=0; for(var i=0;i<200000;i++){var x=i*0.37; s+=Math.sin(x)*Math.cos(x)+Math.sqrt(i)+Math.atan2(i,1000)}",
+    ),
+    (
         "loop",
         "var s=0; for(var i=0;i<2000000;i++){s=(s+i*3)%1000003}",
     ),
