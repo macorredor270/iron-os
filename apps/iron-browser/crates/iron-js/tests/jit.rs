@@ -438,3 +438,25 @@ fn deep_recursion_of_big_functions_fits_a_small_stack() {
     let out = thread.spawn(move || eval(&source)).unwrap().join().unwrap();
     assert_eq!(out, "71,RangeError,71,71,RangeError,71,12,RangeError,12");
 }
+
+#[test]
+fn this_is_there_after_a_loop_with_scopes_of_its_own() {
+    let mut engine = Engine::new(Limits::default());
+    let out = engine
+        .eval(
+            "class C { constructor(list) {
+                 this.seen = [];
+                 for (let c of list) { let f = () => c; this.seen.push(f()); }
+                 this.done = list.length;
+             } }
+             const list = Array.from({ length: 60 }, (_, i) => i);
+             let bad = 0;
+             for (let i = 0; i < 40; i++) {
+                 const c = new C(list);
+                 if (c.done !== 60 || c.seen.length !== 60) bad++;
+             }
+             bad",
+        )
+        .unwrap();
+    assert_eq!(out, iron_js::Value::Number(0.0));
+}

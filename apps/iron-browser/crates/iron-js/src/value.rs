@@ -98,6 +98,18 @@ impl ScopeEnv {
         self.seen.set(0);
     }
 
+    /// The environment of the whole call, from one of a loop in it.
+    #[cfg(jit)]
+    pub(crate) fn of_call(&self) -> &ScopeEnv {
+        let mut env = self;
+        while env.start != 0
+            && let Some(parent) = env.parent.as_deref()
+        {
+            env = parent;
+        }
+        env
+    }
+
     pub fn get(&self, slot: u16) -> Value {
         (slot as usize)
             .checked_sub(self.start)
