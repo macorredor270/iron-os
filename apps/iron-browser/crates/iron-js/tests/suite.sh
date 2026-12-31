@@ -4,10 +4,11 @@
 # program goes on a data disk.
 #
 # Usage: suite.sh [-a aarch64|x86_64|x86_32] [-m normal|eager|off|stress] [ARGUMENTS]
-#   ARGUMENTS  part of a test name, `--bench [workload]`, or `--eval FILE`
-#              (a script of the host, whose answer is printed)
+#   ARGUMENTS  part of a test name, `--bench [workload]`, or `--eval FILE...`
+#              (scripts of the host, whose answers are printed)
 #   -m eager   compiles everything at once; off never compiles; stress is eager
 #              with a collection at every safepoint
+#   QEMU_MORE=… more arguments for it, as `-d int -D file`
 #   ICOUNT=1   counts instructions instead of time: 1 ms is a million of them
 #   KERNEL=…   boots this kernel instead of building one (aarch64)
 # Exits 0 only if everything passed.
@@ -58,8 +59,11 @@ env "${settings[@]}" RUSTFLAGS="$link" cargo build --release --locked \
 cp "$targets/$target/release/iron-js-check" "$OUT/root/check"
 arguments="$*"
 if [[ "${1:-}" == --eval ]]; then
-    cp "$2" "$OUT/root/script.js"
-    arguments="--eval /mnt/script.js"
+    shift
+    cp "$@" "$OUT/root/"
+    arguments="--eval"
+    for file in "$@"; do arguments+=" /mnt/${file##*/}"; done
+    set -- --eval
 fi
 disk="$OUT/disk.img"
 truncate -s 64M "$disk"
@@ -75,6 +79,8 @@ stop() {
 }
 trap stop EXIT
 [[ -z "${ICOUNT:-}" ]] || qemu+=(-icount shift=0,sleep=off)
+# shellcheck disable=SC2206
+qemu+=(${QEMU_MORE:-})
 timeout "${LIMIT:-3000}s" "${qemu[@]}" -m 1024M \
     -drive "id=iron-data,if=none,file=$disk,format=raw" \
     -display none -monitor none -serial stdio -no-reboot <"$OUT/keys" >"$log" 2>&1 &
@@ -94,8 +100,7 @@ sleep 3
 printf '/mnt/check %s; echo left-$((40+2))\r' "$arguments" >&3
 wait_for 'left-42' || true
 exec 3>&-
-tr -d '\r' <"$log" | grep -aE '^(ok|SLOW|BAD|SUITE|BENCH|panic|assertion|  (left|right):)' || true
-if [[ "${1:-}" == --eval ]]; then tr -d '\r' <"$log" | grep -aB40 '^SUITE eval'; fi
+tr -d '\r' <"$log" | grep -aE '^(ok|SLOW|BAD|SUITE|BENCH|EVAL|panic|assertion|  (left|right):)' || true
 grep -aqE 'SUITE (.* 0 failed|.* done)' "$log" && ! grep -aq '^BAD' "$log" || {
     echo "FAIL: log in $log" >&2
     exit 1

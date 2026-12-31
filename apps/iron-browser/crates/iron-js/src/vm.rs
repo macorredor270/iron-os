@@ -25,8 +25,8 @@ use crate::known::Known;
 use crate::math;
 use crate::units;
 use crate::value::{
-    ALL, Attr, Heap, IterState, MAX_ARRAY, ObjId, Object, Part, PlainObject, Proto, ScopeEnv, Slot,
-    Value, int32, loose_equals, strict_equals,
+    ALL, Attr, Fields, Heap, IterState, Link, MAX_ARRAY, ObjId, Object, Part, Proto, ScopeEnv,
+    Slot, Value, int32, loose_equals, strict_equals,
 };
 
 /// Steps a call costs.
@@ -339,9 +339,19 @@ impl Frame {
         self.env = env;
     }
 
+    /// It is a call by `new`.
     #[cfg(jit)]
-    pub(crate) fn jit_env_ptr(&self) -> *const ScopeEnv {
-        Rc::as_ptr(&self.env)
+    pub(crate) fn jit_makes(&mut self) {
+        self.construct = Some(self.env.clone());
+    }
+
+    #[cfg(jit)]
+    pub(crate) fn jit_env_ptr(&self, parent: bool) -> *const ScopeEnv {
+        match (parent, &self.env.parent) {
+            (false, _) => Rc::as_ptr(&self.env),
+            (true, Some(env)) => Rc::as_ptr(env),
+            (true, None) => core::ptr::null(),
+        }
     }
 
     #[cfg(jit)]
@@ -483,6 +493,17 @@ pub(crate) enum Exit {
     Safepoint,
 }
 
+/// The texts `typeof` gives.
+const TYPES: [(&str, Known); 7] = [
+    ("undefined", Known::Undefined),
+    ("object", Known::Object),
+    ("boolean", Known::Boolean),
+    ("number", Known::Number),
+    ("string", Known::String),
+    ("function", Known::Function),
+    ("symbol", Known::Symbol),
+];
+
 /// What a paused frame goes on with.
 #[derive(Clone, Debug)]
 pub enum Resume {
@@ -590,6 +611,8 @@ pub struct Engine {
     pub(crate) array_slice: ObjId,
     /// The texts of [`crate::known::Known`].
     pub(crate) known: Vec<Text>,
+    /// Texts of one ASCII character, once each was asked for.
+    units: Vec<Option<Text>>,
     /// The typed array an array method was just called on for.
     pub(crate) typed_this: Option<ObjId>,
     /// Everything written with `console.log`.
@@ -634,7 +657,11 @@ pub struct Engine {
     /// The stack floor of the outermost run.
     stack: usize,
     depth: usize,
-    jit_depth: usize,
+    pub(crate) jit_depth: usize,
+    /// The runs of compiled code, each with how long the trace was: its last
+    /// one is where the run started.
+    #[cfg(jit)]
+    pub(crate) jit_runs: Vec<(usize, *const crate::jit::JitContext)>,
     /// Values of compiled code that do not fit in a word.
     #[cfg(jit)]
     pub(crate) jit_held: Vec<Value>,
@@ -709,6 +736,7 @@ impl Engine {
             array_species: Default::default(),
             array_slice: ObjId::MAX,
             known: crate::known::texts(),
+            units: vec![None; 128],
             typed_this: None,
             logs: Vec::new(),
             microtasks: VecDeque::new(),
@@ -731,6 +759,8 @@ impl Engine {
             stack: 0,
             depth: 0,
             jit_depth: 0,
+            #[cfg(jit)]
+            jit_runs: Vec::new(),
             #[cfg(jit)]
             jit_held: Vec::new(),
             #[cfg(jit)]
@@ -1117,9 +1147,28 @@ impl Engine {
         at
     }
 
+    /// The functions that are running, newest first.
+    fn running(&self) -> impl Iterator<Item = &Chunk> {
+        #[cfg(jit)]
+        let mut runs = self.jit_runs.iter().rev().peekable();
+        let trace = self.trace.iter().enumerate().rev();
+        trace.flat_map(move |(_at, chunk)| {
+            let mut list: Vec<&Chunk> = Vec::new();
+            #[cfg(jit)]
+            while let Some((_, ctx)) = runs.next_if(|(len, _)| *len == _at + 1) {
+                // SAFETY: a run takes itself off before its context goes.
+                let run = unsafe { &**ctx };
+                list.extend(run.chunks());
+                list.pop();
+            }
+            list.push(chunk);
+            list
+        })
+    }
+
     /// Where the innermost running script that came from somewhere did.
     pub fn origin(&self) -> Option<Rc<str>> {
-        let mut scripts = self.trace.iter().rev().map(|chunk| chunk.script);
+        let mut scripts = self.running().map(|chunk| chunk.script);
         scripts.find_map(|script| Some(self.origins.get(&script)?.address.clone()))
     }
 
@@ -2348,7 +2397,7 @@ impl Engine {
         };
         // Bound functions, `call`, `apply` and natives that receive
         // themselves are `begin`'s.
-        if id == self.call_id || id == self.apply_id || props.props.iter().next().is_some() {
+        if id == self.call_id || id == self.apply_id || props.iter().next().is_some() {
             return Ok(false);
         }
         let function = *function;
@@ -2785,7 +2834,7 @@ impl Engine {
                 if let Value::Object(function) = function
                     && let Some(Object::Function { home, .. }) = self.heap.get_mut(function)
                 {
-                    *home = Some(object);
+                    *home = object.into();
                 }
                 let attr = Attr {
                     enumerable,
@@ -2840,8 +2889,8 @@ impl Engine {
                 let id = self.heap.alloc(Object::Function {
                     proto: proto.clone(),
                     env: Some(frame.env.clone()),
-                    home: None,
-                    props: PlainObject::default(),
+                    home: Link::NONE,
+                    props: Fields::default(),
                 });
                 frame.push(Value::Object(id));
             }
@@ -3187,7 +3236,8 @@ impl Engine {
             }
             Op::Typeof => {
                 let value = frame.pop();
-                frame.push(Value::str(value.typeof_str(&self.heap)));
+                let text = self.typeof_text(&value);
+                frame.push(Value::Str(text));
             }
             Op::Void => {
                 frame.pop();
@@ -3331,7 +3381,7 @@ impl Engine {
     fn set_member(&mut self, object: &Value, key: &Value, value: Value) -> Result<bool, Unwind> {
         if let (Value::Object(id), Value::Number(number)) = (object, key)
             && *number as usize as f64 == *number
-            && !self.heap.sealed.contains(id)
+            && !self.heap.is_sealed(*id)
             && !self.heap.is_mapped(*id)
             && let Some(elements) = self.heap.array_mut(*id)
         {
@@ -3380,7 +3430,7 @@ impl Engine {
                 }
                 if let Some(index) = crate::value::array_index(key) {
                     let found = self.char_at(text, index);
-                    return Ok(found.map_or(Value::Undefined, character));
+                    return Ok(found.map_or(Value::Undefined, |c| Value::Str(self.unit_text(c))));
                 }
                 Proto::String.id()
             }
@@ -3390,6 +3440,43 @@ impl Engine {
             Value::Object(id) => *id,
         };
         self.get_through(start, key, object)
+    }
+
+    /// What `typeof value` gives.
+    pub(crate) fn typeof_text(&self, value: &Value) -> Text {
+        let name = value.typeof_str(&self.heap);
+        let known = TYPES.iter().position(|&(known, _)| known == name);
+        known.map_or_else(
+            || Text::from(name),
+            |at| self.known[TYPES[at].1 as usize].clone(),
+        )
+    }
+
+    /// A text of one unit; those of ASCII are made once.
+    pub(crate) fn unit_text(&mut self, unit: char) -> Text {
+        let Some(kept) = self.units.get_mut(unit as usize) else {
+            return Text::from(&*unit.encode_utf8(&mut [0; 4]));
+        };
+        kept.get_or_insert_with(|| Text::from(&*unit.encode_utf8(&mut [0; 4])))
+            .clone()
+    }
+
+    /// `left + right` of texts and numbers.
+    #[cfg(jit)]
+    pub(crate) fn jit_add(&mut self, left: Value, right: Value) -> Result<Value, Unwind> {
+        self.binary(Op::Add, left, right)
+    }
+
+    /// Whether the next value of an iterator comes from a list or an array.
+    #[cfg(jit)]
+    pub(crate) fn jit_plain_iterator(&self, id: ObjId) -> bool {
+        match self.heap.get(id) {
+            Some(Object::Iterator(IterState::Items(_) | IterState::Done)) => true,
+            Some(Object::Iterator(IterState::Array(array, ..))) => {
+                matches!(self.heap.get(*array), Some(Object::Array(_)))
+            }
+            _ => false,
+        }
     }
 
     /// The characters of a text. The last one is kept: loops ask for the same.
@@ -3567,7 +3654,7 @@ impl Engine {
             return;
         };
         let generator = proto.is_generator;
-        if props.props.get("prototype").is_some()
+        if props.get("prototype").is_some()
             || (!generator && (proto.is_arrow || proto.is_async || home.is_some()))
         {
             return;
@@ -3801,7 +3888,7 @@ impl Engine {
         let Some(Object::Native { props, .. }) = self.heap.get(id) else {
             return None;
         };
-        let field = |key| props.props.get(key).map(|(_, value, _)| value.clone());
+        let field = |key| props.get(key).map(|(_, value, _)| value.clone());
         let Value::Object(first) = field("$args")? else {
             return None;
         };
@@ -3859,7 +3946,7 @@ impl Engine {
                 Some(Object::Native {
                     function, props, ..
                 }) => {
-                    if props.props.get("$args").is_some()
+                    if props.get("$args").is_some()
                         && let Some((target, bound_this)) = self.unbind(id, &mut args)
                     {
                         self.count()?;
@@ -3868,7 +3955,7 @@ impl Engine {
                     }
                     // A native with state of its own receives itself; one
                     // without must see `toString.call(null)` as it is.
-                    let own = &props.props;
+                    let own = props;
                     // Its state is in `$` names; a redefined `length` is none.
                     let stateful = own.get("$target").is_some()
                         || (this.is_nullish()
@@ -3928,7 +4015,7 @@ impl Engine {
         if !chunk.simple || proto.is_class || proto.rest.is_some() || proto.itself.is_some() {
             return Ok(None);
         }
-        let (chunk, parent, home) = (chunk.clone(), env.clone(), *home);
+        let (chunk, parent, home) = (chunk.clone(), env.clone(), home.get());
         let (arrow, strict) = (proto.is_arrow, proto.strict);
         // Sloppy code sees a primitive receiver wrapped, which `activate` does.
         if method
@@ -4001,13 +4088,20 @@ impl Engine {
     /// Among the running functions, for the stack of an error.
     #[cfg(jit)]
     #[inline(always)]
-    pub(crate) fn jit_begin(&mut self, chunk: &Rc<Chunk>) {
+    pub(crate) fn jit_begin(&mut self, chunk: &Rc<Chunk>, ctx: *const crate::jit::JitContext) {
         self.trace.push(chunk.clone());
+        self.jit_goes_on(ctx);
+    }
+
+    #[cfg(jit)]
+    pub(crate) fn jit_goes_on(&mut self, ctx: *const crate::jit::JitContext) {
+        self.jit_runs.push((self.trace.len(), ctx));
     }
 
     #[cfg(jit)]
     #[inline(always)]
     pub(crate) fn jit_end(&mut self) {
+        self.jit_runs.pop();
         self.trace.pop();
     }
 
@@ -4118,6 +4212,22 @@ impl Engine {
         ))
     }
 
+    /// What `new` gives to the function `id`.
+    #[cfg(jit)]
+    pub(crate) fn jit_new_object(&mut self, id: ObjId) -> Option<ObjId> {
+        let callee = Value::Object(id);
+        if !self.jit_can_alloc() || !self.is_constructor(&callee) {
+            return None;
+        }
+        let prototype = match self.get_known(&callee, Known::Prototype).ok()? {
+            Value::Object(id) if !matches!(self.heap.get(id), Some(Object::Symbol { .. })) => id,
+            _ => Proto::Object.id(),
+        };
+        let object = self.heap.alloc_plain();
+        self.heap.set_prototype(object, prototype);
+        Some(object)
+    }
+
     /// The same for `new`: a function or a class that extends nothing.
     #[cfg(jit)]
     pub(crate) fn jit_constructor_raw(
@@ -4153,8 +4263,8 @@ impl Engine {
         self.heap.alloc(Object::Function {
             proto: proto.clone(),
             env: Some(env),
-            home: None,
-            props: PlainObject::default(),
+            home: Link::NONE,
+            props: Fields::default(),
         })
     }
 
@@ -4219,7 +4329,7 @@ impl Engine {
         else {
             return None;
         };
-        if id == self.call_id || id == self.apply_id || props.props.iter().next().is_some() {
+        if id == self.call_id || id == self.apply_id || props.iter().next().is_some() {
             return None;
         }
         Some(*function)
@@ -4258,7 +4368,7 @@ impl Engine {
     #[cfg(jit)]
     pub(crate) fn jit_env(&mut self, id: ObjId, chunk: &Chunk) -> Rc<ScopeEnv> {
         let (parent, home) = match self.heap.get(id) {
-            Some(Object::Function { env, home, .. }) => (env.clone(), *home),
+            Some(Object::Function { env, home, .. }) => (env.clone(), home.get()),
             _ => (None, None),
         };
         let mut env = self.jit_envs.pop();
@@ -4303,7 +4413,7 @@ impl Engine {
             if !arrow {
                 env.set(0, this);
             }
-            for (slot, value) in registers.iter().enumerate().skip(1) {
+            for (slot, value) in registers.iter().enumerate().skip((!arrow).into()) {
                 // The other slots of a function without closures are parameters.
                 if chunk.registers.binary_search(&(slot as u16)).is_err()
                     && !matches!(value, Value::Undefined | Value::Tdz)
@@ -4595,7 +4705,7 @@ impl Engine {
         else {
             return Err(type_error("not a function"));
         };
-        let (mut proto, parent, home) = (proto.clone(), env.clone(), *home);
+        let (mut proto, parent, home) = (proto.clone(), env.clone(), home.get());
         if let Some(lazy) = &proto.lazy {
             let full = match lazy.compiled.get() {
                 Some(full) => full.clone(),
@@ -4673,9 +4783,9 @@ impl Engine {
         match self.heap.get(*id) {
             // A built-in class is a native with a `prototype` (`Proxy` has
             // none); a bound function is what its target is.
-            Some(Object::Native { name, props, .. }) => match props.props.get("$target") {
+            Some(Object::Native { name, props, .. }) => match props.get("$target") {
                 Some((_, target, _)) => self.is_constructor(target),
-                None => props.props.get("prototype").is_some() || name == "Proxy",
+                None => props.get("prototype").is_some() || &**name == "Proxy",
             },
             Some(Object::Function { proto, home, .. }) => {
                 proto.is_class
@@ -4810,7 +4920,7 @@ impl Engine {
         self.heap
             .define(class, "prototype", Value::Object(prototype), fixed);
         if let Some(Object::Function { home, .. }) = self.heap.get_mut(class) {
-            *home = Some(prototype);
+            *home = prototype.into();
         }
         Ok(())
     }
@@ -5281,7 +5391,7 @@ impl Engine {
         self.check_memory()?;
         if let Value::Str(text) = source {
             let items: Vec<Value> = text.chars().map(character).collect();
-            let state = IterState::Items(items.into_iter());
+            let state = IterState::Items(Box::new(items.into_iter()));
             return Ok(self.heap.alloc(Object::Iterator(state)));
         }
         if let Value::Object(id) = source
@@ -5304,7 +5414,7 @@ impl Engine {
             }
             _ => {
                 let next = self.get_known(&iterator, Known::Next)?;
-                IterState::Object(iterator, next)
+                IterState::Object(Box::new((iterator, next)))
             }
         };
         Ok(self.heap.alloc(Object::Iterator(state)))
@@ -5400,8 +5510,8 @@ impl Engine {
                 let (value, done) = self.generator_step(generator, input)?;
                 (!done).then_some(value)
             }
-            IterState::Object(iterator, next) => {
-                let (iterator, next) = (iterator.clone(), next.clone());
+            IterState::Object(parts) => {
+                let (iterator, next) = (**parts).clone();
                 let result = self.call_value(next, iterator, Vec::new())?;
                 let (value, done) = self.open_result(&result)?;
                 (!done).then_some(value)
@@ -5430,7 +5540,7 @@ impl Engine {
             // A page's own `next` is called, for arrays and all.
             let iterator = self.open_iterator(&source)?;
             let next = self.get_known(&iterator, Known::Next)?;
-            let state = IterState::Object(iterator, next);
+            let state = IterState::Object(Box::new((iterator, next)));
             return Ok(Value::Object(self.heap.alloc(Object::Iterator(state))));
         }
         if let Value::Object(id) = source
@@ -5462,7 +5572,7 @@ impl Engine {
                 let input = Resume::Return(Value::Undefined);
                 return self.generator_step(*generator, input).map(|_| ());
             }
-            Some(Object::Iterator(IterState::Object(iterator, _))) => iterator.clone(),
+            Some(Object::Iterator(IterState::Object(parts))) => parts.0.clone(),
             _ => return Ok(()),
         };
         // Once: a `return()` that throws must not be called again.
@@ -5537,7 +5647,7 @@ impl Engine {
 
     /// An iterator over `items`, as `values()` and the like return.
     pub(crate) fn iterator_over(&mut self, items: Vec<Value>) -> Value {
-        let state = IterState::Items(items.into_iter());
+        let state = IterState::Items(Box::new(items.into_iter()));
         Value::Object(self.heap.alloc(Object::Iterator(state)))
     }
 
@@ -5714,7 +5824,7 @@ impl Engine {
     }
 
     /// Only an own, writable data property: nothing runs when it is written.
-    fn release_property(&mut self, object: ObjId, name: &str, old: &Text) -> bool {
+    pub(crate) fn release_property(&mut self, object: ObjId, name: &str, old: &Text) -> bool {
         let held = matches!(
             self.heap.own(object, name),
             Some(Slot::Data(Value::Str(text))) if Text::ptr_eq(&text, old)
@@ -5947,7 +6057,7 @@ impl Engine {
     // of the call; needs a table from instructions to source.
     pub(crate) fn call_trace(&self) -> String {
         let mut out = String::new();
-        for chunk in self.trace.iter().rev().take(10) {
+        for chunk in self.running().take(10) {
             let name = chunk.name.as_deref().unwrap_or("<anonymous>");
             out.push_str(&alloc::format!(
                 "\n    at {name} ({}:1:{})",

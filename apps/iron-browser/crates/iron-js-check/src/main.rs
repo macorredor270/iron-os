@@ -2,7 +2,7 @@
 //!
 //!   iron-js-check [part of a name]    every test, each in a process of its own
 //!   iron-js-check --bench [workload]  the workloads of `tests/bench.rs`
-//!   iron-js-check --eval FILE         what the script in a file answers
+//!   iron-js-check --eval FILE...      what the scripts in files answer
 //!
 //! `build.rs` takes the tests from `iron-js/tests`; `iron-js/tests/suite.sh`
 //! builds this and runs it in QEMU.
@@ -123,11 +123,8 @@ fn bench(only: &str) -> i32 {
     0
 }
 
-fn eval(path: &str) -> i32 {
-    let Ok(fd) = sys::openat(sys::AT_FDCWD, path, sys::O_RDONLY, 0) else {
-        print!("cannot open {path}\n");
-        return 1;
-    };
+fn read(path: &str) -> Option<Vec<u8>> {
+    let fd = sys::openat(sys::AT_FDCWD, path, sys::O_RDONLY, 0).ok()?;
     let (mut data, mut chunk) = (Vec::new(), [0u8; 4096]);
     while let Ok(n) = sys::read(fd, &mut chunk) {
         if n == 0 {
@@ -135,25 +132,43 @@ fn eval(path: &str) -> i32 {
         }
         data.extend_from_slice(&chunk[..n]);
     }
-    let mut engine = Engine::new(free());
-    match engine.eval(&String::from_utf8_lossy(&data)) {
-        Ok(value) => {
-            let text = value.to_js_string(engine.heap());
-            print!("{text}\nSUITE eval done\n");
-            0
-        }
-        Err(error) => {
-            print!("BAD {}\n", error.message);
-            1
+    let _ = sys::close(fd);
+    Some(data)
+}
+
+/// The scripts in the files of the command line, each in its own process.
+fn eval() -> i32 {
+    for path in iron_rt::args().skip(2) {
+        let Some(data) = read(path) else {
+            print!("BAD {path}: cannot read it\n");
+            continue;
+        };
+        let result = passes(|| {
+            let mut engine = Engine::new(free());
+            let start = millis();
+            let result = engine.eval(&String::from_utf8_lossy(&data));
+            let ms = millis() - start;
+            match result {
+                Ok(value) => {
+                    let text = value.to_js_string(engine.heap());
+                    print!("EVAL {path} {ms:.2} ms {text}\n");
+                }
+                Err(error) => print!("BAD {path}: {}\n", error.message),
+            }
+        });
+        if let Err(why) = result {
+            print!("BAD {path}: {why}\n");
         }
     }
+    print!("SUITE eval done\n");
+    0
 }
 
 fn main() -> i32 {
     let argument = iron_rt::arg(2).unwrap_or("");
     match iron_rt::arg(1).unwrap_or("") {
         "--bench" => bench(argument),
-        "--eval" => eval(argument),
+        "--eval" => eval(),
         only => suite(only),
     }
 }

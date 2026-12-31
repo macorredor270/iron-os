@@ -193,6 +193,16 @@ enum Hint {
     Ordered,
 }
 
+/// A 64-bit load or store with an offset.
+#[derive(Clone, Copy)]
+struct Single {
+    at: usize,
+    op: u32,
+    rt: u32,
+    base: u32,
+    disp: i32,
+}
+
 pub struct Asm {
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
@@ -211,6 +221,10 @@ pub struct Asm {
     settled: usize,
     /// Bytes from `SP` up to the frame pointer; 0 outside of the frame.
     frame: i32,
+    /// The same for what comes after a way out.
+    made: i32,
+    /// The last load or store, if it can become one of a pair.
+    single: Option<Single>,
     /// `ONE` is set.
     pinned: bool,
 }
@@ -229,6 +243,8 @@ impl Asm {
             bound_at: 0,
             settled: 0,
             frame: 0,
+            made: 0,
+            single: None,
             pinned: false,
         }
     }
@@ -334,6 +350,14 @@ impl Asm {
         if base == Reg::Rbp.x() && disp < 0 && disp >= -self.frame {
             (base, disp) = (SP, disp + self.frame);
         }
+        let end = self.code.len();
+        if let Some(last) = self.single.take()
+            && last.at + 4 == end
+            && self.bound_at != end
+            && self.pair(last, op, rt, base, disp)
+        {
+            return;
+        }
         // The size field, except that `D` registers reuse 0b11 like `X`.
         let scale = op >> 30;
         let step = 1i32 << scale;
@@ -347,6 +371,43 @@ impl Asm {
             op | 0x0020_6800 | OFF << 16
         };
         self.word(word | base << 5 | rt);
+        if op >> 30 == 3 && self.code.len() == end + 4 {
+            self.single = Some(Single {
+                at: end,
+                op,
+                rt,
+                base,
+                disp,
+            });
+        }
+    }
+
+    /// Makes one instruction of two that load or store neighbours, if it can.
+    fn pair(&mut self, first: Single, op: u32, rt: u32, base: u32, disp: i32) -> bool {
+        let load = op == LDR_X || op == LDR_D;
+        let float = op == LDR_D || op == STR_D;
+        let (low, high) = match disp - first.disp {
+            8 => ((first.disp, first.rt), rt),
+            -8 => ((disp, rt), first.rt),
+            _ => return false,
+        };
+        // The second load must not need what the first one brings.
+        if op != first.op
+            || base != first.base
+            || low.0 % 8 != 0
+            || !(-512..=504).contains(&low.0)
+            || load && (rt == first.rt || !float && first.rt == base)
+        {
+            return false;
+        }
+        let mut word = if float { 0x6D00_0000 } else { 0xA900_0000 };
+        if load {
+            word |= 0x0040_0000;
+        }
+        word |= (low.0 as u32 / 8 & 0x7f) << 15 | high << 10 | base << 5 | low.1;
+        self.code.truncate(first.at);
+        self.word(word);
+        true
     }
 
     /// `rd = rn + value`, setting the flags when `flags` (never with `SP`).
@@ -406,6 +467,7 @@ impl Asm {
 
     pub fn ret(&mut self) {
         self.word(0xD65F_03C0);
+        self.frame = self.made;
     }
 
     pub fn jmp(&mut self, label: Label) {
@@ -679,6 +741,7 @@ impl Asm {
             // Makes the frame, just below the frame pointer; 16-byte aligned.
             self.frame = (imm + 15) & !15;
             self.add(SP, SP, -self.frame, false);
+            self.made = self.frame;
             self.pinned = true;
             self.imm(ONE, 1);
         } else {
@@ -701,6 +764,10 @@ impl Asm {
     pub fn cmp8_mem_imm(&mut self, base: Reg, disp: i32, imm: u8) {
         self.compared(false);
         self.mem(LDR_B, VAL, base.x(), disp);
+        if imm == 0 {
+            self.zero(VAL, false);
+            return;
+        }
         // subs wzr, w15, #imm
         self.word(0x7100_0000 | u32::from(imm) << 10 | VAL << 5 | ZR);
     }
@@ -708,6 +775,50 @@ impl Asm {
     pub fn cmp_rr(&mut self, a: Reg, b: Reg) {
         self.compared(false);
         self.rrr(0xEB00_0000, ZR, a.x(), b.x());
+    }
+
+    pub fn cmp32_rr(&mut self, a: Reg, b: Reg) {
+        self.compared(false);
+        self.rrr(0x6B00_0000, ZR, a.x(), b.x());
+    }
+
+    /// `dst += src * by`, an address and a `src` whose upper half is clear.
+    pub fn add_scaled(&mut self, dst: Reg, src: Reg, by: u32) {
+        if by.is_power_of_two() {
+            let place = src.x() << 16 | dst.x() << 5 | dst.x();
+            self.word(0x8B00_0000 | by.trailing_zeros() << 10 | place);
+        } else {
+            // madd dst, src, x17, dst
+            self.imm(OFF, by.into());
+            self.word(0x9B00_0000 | OFF << 16 | dst.x() << 10 | src.x() << 5 | dst.x());
+        }
+    }
+
+    pub fn add_ptr(&mut self, dst: Reg, src: Reg) {
+        self.rrr(0x8B00_0000, dst.x(), dst.x(), src.x());
+    }
+
+    pub fn mov_r_ptr(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.mov_r_mem(dst, base, disp);
+    }
+
+    pub fn mov_ptr_r(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.mov_mem_r(base, disp, src);
+    }
+
+    pub fn mov_r_address(&mut self, dst: Reg, address: usize) {
+        self.mov_r_imm64(dst, address as u64);
+    }
+
+    pub fn scale32(&mut self, dst: Reg, by: u32) {
+        if by.is_power_of_two() {
+            // `lsl w, w, #n` is `ubfm w, w, #(-n % 32), #(31 - n)`.
+            let n = by.trailing_zeros();
+            let bits = ((32 - n) % 32) << 16 | (31 - n) << 10;
+            self.word(0x5300_0000 | bits | dst.x() << 5 | dst.x());
+        } else {
+            self.imul32_r_r_imm32(dst, dst, by as i32);
+        }
     }
 
     pub fn cmp32_r_imm(&mut self, r: Reg, imm: i32) {
@@ -1054,6 +1165,30 @@ mod tests {
             a.mov_r_imm64(Rdx, value);
         }
         a.add_r_imm32(Rsi, -8192);
+        a.cmp32_rr(Rcx, Rax);
+        a.add_ptr(Rdx, Rsi);
+        a.mov_r_ptr(Rcx, R8, 16);
+        a.mov_ptr_r(R8, 24, Rcx);
+        a.mov_r_address(Rcx, 0x0123_4567_89ab_cdef);
+        for by in [1, 16, 32, 24] {
+            a.scale32(Rcx, by);
+            a.add_scaled(Rdx, Rcx, by);
+        }
+        a.cmp8_mem_imm(R8, 0, 0);
+        a.jcc(Cond::Ne, top);
+        // Pairs, and what is none.
+        a.mov_mem_imm32(Rdi, 8, 0);
+        a.mov_mem_imm32(Rdi, 16, 0);
+        a.mov_mem_imm32(Rdi, 24, 0);
+        a.mov_r_mem(Rcx, Rdi, -8);
+        a.mov_r_mem(Rdx, Rdi, -16);
+        a.mov_r_mem(Rdi, Rdi, 0);
+        a.mov_r_mem(Rdx, Rdi, 8);
+        a.movsd_x_mem(Xmm::Xmm0, Rsi, 0);
+        a.movsd_x_mem(Xmm::Xmm1, Rsi, 8);
+        a.movsd_mem_x(Rsi, 16, Xmm::Xmm8);
+        a.movsd_mem_x(Rsi, 24, Xmm::Xmm1);
+        a.mov_mem_r(Rsi, 32, Rax);
         a.test32_rr(Rax, Rax);
         a.jcc(Cond::E, top);
         a.jcc(Cond::L, top);
