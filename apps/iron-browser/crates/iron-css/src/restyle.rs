@@ -1,7 +1,8 @@
 //! What a change to the document can restyle: what the selectors in force
 //! depend on, and the elements whose style may differ from last time.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -28,8 +29,9 @@ pub(crate) struct Deps {
     of: Names,
     has: BTreeSet<Has>,
     /// What the style of the elements below depends on: names asked of another
-    /// element than the subject, or read from above it.
-    above: Names,
+    /// element than the subject, or read from above it, each with a name of the
+    /// subjects; `None` if one of those has none.
+    above: BTreeMap<(u8, String), Option<Names>>,
     /// A name of each such element that looks at its siblings or position.
     positional: Names,
     /// One of those has no name: it may be any element.
@@ -139,7 +141,8 @@ fn names(c: &Compound, out: &mut Names) {
 impl Deps {
     pub(crate) fn add(&mut self, selector: &Selector) {
         self.add_inside(selector, None);
-        self.add_above(selector, false);
+        let subject = selector.parts.first().and_then(|(_, c)| key(c));
+        self.add_above(selector, false, subject.as_ref());
         self.add_forward(selector);
     }
 
@@ -277,12 +280,26 @@ impl Deps {
         }
     }
 
-    fn add_above(&mut self, selector: &Selector, outer: bool) {
+    fn note_above(&mut self, c: &Compound, subject: Option<&(u8, String)>) {
+        let mut found = Names::new();
+        names(c, &mut found);
+        for name in found {
+            let subjects = self.above.entry(name).or_insert_with(|| Some(Names::new()));
+            match (subject, subjects.as_mut()) {
+                (Some(subject), Some(all)) => drop(all.insert(subject.clone())),
+                (None, _) => *subjects = None,
+                _ => {}
+            }
+        }
+    }
+
+    /// `subject` is a name of the element that the whole selector is about.
+    fn add_above(&mut self, selector: &Selector, outer: bool, subject: Option<&(u8, String)>) {
         // The subject comes first.
         for (i, (_, c)) in selector.parts.iter().enumerate() {
             let above = outer || i > 0;
             if above {
-                names(c, &mut self.above);
+                self.note_above(c, subject);
                 let sibling = selector
                     .parts
                     .get(i + 1)
@@ -297,10 +314,10 @@ impl Deps {
             for p in &c.pseudos {
                 // States and languages may come from an ancestor.
                 if matches!(p, PseudoClass::State(_) | PseudoClass::Lang(_)) {
-                    names(c, &mut self.above);
+                    self.note_above(c, subject);
                 }
                 for s in nested(p) {
-                    self.add_above(s, above);
+                    self.add_above(s, above, subject);
                 }
             }
         }
@@ -470,6 +487,8 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
     if unchanged(old, new) {
         return Some((dirty, deep));
     }
+    // Names of the elements to style again under some that changed.
+    let mut below: BTreeMap<usize, Names> = BTreeMap::new();
     for node in new.descendants(Document::ROOT) {
         let element = new.element(node);
         if element.is_none() && node != Document::ROOT {
@@ -501,8 +520,17 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
             let names = changed(was, is);
             // The parts of a table read its attributes.
             // Those of a shadow tree read its host, and it styles the parts.
-            deep[node.0] |= !names.is_disjoint(&deps.above)
-                || new.hosted(node) != 0
+            let mut asked = Names::new();
+            for subjects in names.iter().filter_map(|name| deps.above.get(name)) {
+                match subjects {
+                    Some(subjects) => asked.extend(subjects.iter().cloned()),
+                    None => deep[node.0] = true,
+                }
+            }
+            if !asked.is_empty() {
+                below.insert(node.0, asked);
+            }
+            deep[node.0] |= new.hosted(node) != 0
                 || matches!(is.tag.as_str(), "table" | "colgroup" | "col" | "tr");
             let (was, is) = (own_names(was), own_names(is));
             let hit = |h: &Has| {
@@ -583,7 +611,48 @@ pub(crate) fn dirty(old: &Document, new: &Document, deps: &Deps) -> Option<(Vec<
             }
         }
     }
+    if !below.is_empty() {
+        let mut asked: Vec<Option<Rc<Keys>>> = alloc::vec![None; new.len()];
+        for node in new.descendants(Document::ROOT) {
+            let from = new.parent(node).and_then(|p| asked[p.0].clone());
+            if let (Some(keys), Some(e)) = (&from, new.element(node)) {
+                dirty[node.0] |= keys.any_of(e);
+            }
+            asked[node.0] = match below.remove(&node.0) {
+                Some(names) => {
+                    let mut keys = from.as_deref().cloned().unwrap_or_default();
+                    for (kind, name) in names {
+                        keys.0[usize::from(kind)].insert(name);
+                    }
+                    Some(Rc::new(keys))
+                }
+                None => from,
+            };
+        }
+    }
     Some((dirty, deep))
+}
+
+/// Names to look for in elements, by kind.
+#[derive(Default, Clone)]
+struct Keys([BTreeSet<String>; 4]);
+
+impl Keys {
+    /// Whether `e` has any of them.
+    fn any_of(&self, e: &ElementData) -> bool {
+        let has = |kind: u8, name: &str| {
+            let set = &self.0[usize::from(kind)];
+            !set.is_empty()
+                && match name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    true => set.contains(&lower(name)),
+                    false => set.contains(name),
+                }
+        };
+        has(TAG, &e.tag)
+            || (e.attr("class").unwrap_or("").split_ascii_whitespace()).any(|c| has(CLASS, c))
+            || e.id().is_some_and(|id| has(ID, id))
+            || e.attributes.iter().any(|a| has(ATTR, &a.name))
+    }
 }
 
 #[cfg(test)]
@@ -698,31 +767,94 @@ mod tests {
         }
     }
 
-    #[test]
-    fn matches_a_full_cascade_after_mutations() {
-        let sheets = [
-            ".a{color:red} .a .b{margin-left:3px} .c > p{padding:2px} [data-k='1']{width:5px} \
+    const SHEETS: [&str; 8] = [
+        ".a{color:red} .a .b{margin-left:3px} .c > p{padding:2px} [data-k='1']{width:5px} \
              #x span{height:4px} :root{--g:1px} .d{--h:var(--g);margin:var(--g)} \
              p::before{content:'-'} :lang(es){font-style:italic}",
-            ".a + p{color:blue} .b ~ .c span{width:7px} li:nth-child(2){color:green} \
+        ".a + p{color:blue} .b ~ .c span{width:7px} li:nth-child(2){color:green} \
              div:empty{height:9px} :empty + li{width:1px} \
              span:nth-last-child(odd of .e){margin-top:1px} .d:first-child{width:3px}",
-            "div:has(.e){border:1px solid} ul:has(> li.a) span{color:red} .a:not(.b .c){height:2px}",
-            "li:first-child span{width:11px} .e:empty ~ p b{width:12px} p + div span{height:13px} \
+        "div:has(.e){border:1px solid} ul:has(> li.a) span{color:red} .a:not(.b .c){height:2px}",
+        "li:first-child span{width:11px} .e:empty ~ p b{width:12px} p + div span{height:13px} \
              .a:nth-child(2) > .b{width:14px} :disabled span{width:15px} .c{font-size:20px} \
              html.d p{width:2rem} :root.e{font-size:30px}",
-            "div:has(> :first-child){width:8px} p:has(+ .a){color:red} \
+        "div:has(> :first-child){width:8px} p:has(+ .a){color:red} \
              ol{counter-reset:n} li{counter-increment:n} li::after{content:counter(n)}",
-            "div{container-type:inline-size} .a{width:10cqw} @container (min-width:300px){.b{color:red}}",
-            ":root:has(.a[data-k='1']) p{width:4px} :has(> .b:not([lang=es]) span.c){height:5px} \
+        "div{container-type:inline-size} .a{width:10cqw} @container (min-width:300px){.b{color:red}}",
+        ":root:has(.a[data-k='1']) p{width:4px} :has(> .b:not([lang=es]) span.c){height:5px} \
              :has(> [data-k]:not(.d) .e) p{margin-left:6px} .a:has(.e){border:2px solid} ul:not(:has(> li)) p{width:2px} .d:has(~ .b) span{color:red} \
              p:is(.c:has(span)){height:3px} .b:has(:empty) + p{width:9px} \
              .c > :has(.e){margin-top:2px} #x :has(~ span) p{height:6px} \
              :has(> [data-k='1']) > .d{height:7px} [lang=es] ~ p{width:6px}",
-            "li:last-child{color:red} .a:nth-last-child(2) + p{width:4px} .c > :last-child{height:1px} \
+        "li:last-child{color:red} .a:nth-last-child(2) + p{width:4px} .c > :last-child{height:1px} \
              div:only-child span{width:3px} :is(.b:last-of-type .e){margin-top:5px} \
              .d:nth-last-child(2) ~ span{height:8px} ul:last-child > li{width:9px}",
+    ];
+
+    /// Sheets come and go while the document changes.
+    #[test]
+    fn matches_a_full_cascade_after_other_sheets() {
+        let agent = parse_stylesheet(USER_AGENT_CSS);
+        let env = Environment {
+            width: 800,
+            height: 600,
+            reduced_motion: false,
+        };
+        let extra = [
+            "@layer a{.a{color:blue}} @layer b{.a{color:green}}",
+            "@layer b{p{margin:9px}} .b{margin-left:1px!important}",
+            "@property --g{syntax:'*';inherits:false;initial-value:2px}",
+            "@media (max-width:300px){p{color:red}} html{font-size:18px} li{margin:1rem}",
+            "p::after{content:'+'} .c{--g:7px} span:not(.a){height:1px}",
         ];
+        let texts: Vec<&str> = SHEETS.into_iter().chain(extra).collect();
+        let mut reused = 0;
+        for seed in 1..150 {
+            let mut random = Random(seed * 0x9e37_79b9);
+            let mut dom = Document::new();
+            let html = dom.append_element(Document::ROOT, "html", Vec::new());
+            let body = dom.append_element(html, "body", Vec::new());
+            for i in 0..40 {
+                let all = dom.descendants(body);
+                let parent = all[random.below(all.len())];
+                dom.append_element(parent, TAGS[i % 5], Vec::new());
+            }
+            let mut on = alloc::vec![random.below(texts.len()), random.below(texts.len())];
+            let mut page = crate::PageSheets::default();
+            let sizes = BTreeMap::new();
+            let mut last: Option<(Document, StyleMap, crate::PageSheets)> = None;
+            for step in 0..60 {
+                match random.below(4) {
+                    0 | 1 => on.insert(random.below(on.len() + 1), random.below(texts.len())),
+                    2 if on.len() > 1 => drop(on.remove(random.below(on.len()))),
+                    _ => {}
+                }
+                for _ in 0..random.below(3) {
+                    mutate(&mut dom, &mut random);
+                }
+                let css: Vec<&str> = on.iter().map(|&i| texts[i]).collect();
+                page.update(&css.join("\u{1}"));
+                let change = last.as_ref().and_then(|l| page.since(&l.2));
+                let previous = (last.as_ref()).filter(|_| change.is_some());
+                let previous = previous.map(|l| (&l.0, &l.1));
+                let change = change.unwrap_or_default();
+                let mut cache = RuleCache::default();
+                let author = page.sheets();
+                let next = crate::cascade_after(
+                    &dom, &agent, author, &env, &sizes, previous, &change, &mut cache,
+                );
+                let full = crate::cascade_sized(&dom, &agent, author, &env, &sizes);
+                assert_same(&dom, &next, &full, &format!("{seed} {step} {on:?}"));
+                reused += next.reused;
+                last = Some((dom.clone(), next, page.clone()));
+            }
+        }
+        assert!(reused > 10_000, "{reused}");
+    }
+
+    #[test]
+    fn matches_a_full_cascade_after_mutations() {
+        let sheets = SHEETS;
         let agent = parse_stylesheet(USER_AGENT_CSS);
         let env = Environment {
             width: 800,
@@ -757,8 +889,16 @@ mod tests {
                     sizes.insert(at, (100 + random.below(400) as i32, 100));
                 }
                 let previous = Some((&old, &map));
-                let next =
-                    crate::cascade_after(&dom, &agent, &author, &env, &sizes, previous, &mut cache);
+                let next = crate::cascade_after(
+                    &dom,
+                    &agent,
+                    &author,
+                    &env,
+                    &sizes,
+                    previous,
+                    &Default::default(),
+                    &mut cache,
+                );
                 let full = crate::cascade_sized(&dom, &agent, &author, &env, &sizes);
                 assert_same(&dom, &next, &full, &format!("{mask} {seed} {step}"));
                 reused += next.reused;
@@ -795,8 +935,16 @@ mod tests {
             sizes.insert(div.0, (width, 10));
             let copy = dom.clone();
             let previous = Some((&copy, &map));
-            let next =
-                crate::cascade_after(&dom, &agent, &sheet, &env, &sizes, previous, &mut cache);
+            let next = crate::cascade_after(
+                &dom,
+                &agent,
+                &sheet,
+                &env,
+                &sizes,
+                previous,
+                &Default::default(),
+                &mut cache,
+            );
             let full = crate::cascade_sized(&dom, &agent, &sheet, &env, &sizes);
             assert_same(&dom, &next, &full, &format!("{width}"));
             assert!(next.reused > 0);

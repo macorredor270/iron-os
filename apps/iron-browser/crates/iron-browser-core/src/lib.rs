@@ -217,7 +217,16 @@ pub(crate) fn lay_out(
         let styles = first.take().unwrap_or_else(|| {
             let same = last.is_some() || before.as_ref().is_some_and(|b| b.same_rules);
             let previous = old.filter(|_| same);
-            iron_css::cascade_after(dom, ua, author, &env, known, previous, &mut cache)
+            iron_css::cascade_after(
+                dom,
+                ua,
+                author,
+                &env,
+                known,
+                previous,
+                &Default::default(),
+                &mut cache,
+            )
         });
         // Styles that are given have been followed already.
         if !given {
