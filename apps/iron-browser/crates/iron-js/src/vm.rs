@@ -4355,7 +4355,7 @@ impl Engine {
             if !arrow {
                 env.set(0, this);
             }
-            for (slot, value) in registers.iter().enumerate().skip(1) {
+            for (slot, value) in registers.iter().enumerate().skip((!arrow).into()) {
                 // The other slots of a function without closures are parameters.
                 if chunk.registers.binary_search(&(slot as u16)).is_err()
                     && !matches!(value, Value::Undefined | Value::Tdz)
