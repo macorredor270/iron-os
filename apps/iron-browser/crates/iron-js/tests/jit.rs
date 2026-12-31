@@ -413,6 +413,7 @@ fn calls_with_lists_of_arguments_are_compiled() {
 
 /// IRON OS gives a program 1 MiB of stack: compiled calls with many variables
 /// and operands, one inside another, also through natives, end in an error.
+#[cfg(not(feature = "gc-stress"))] // Collecting all the way down takes minutes.
 #[test]
 fn deep_recursion_of_big_functions_fits_a_small_stack() {
     let vars: String = (0..80).map(|i| format!("var v{i} = n + {i};")).collect();
@@ -420,7 +421,6 @@ fn deep_recursion_of_big_functions_fits_a_small_stack() {
     let args: String = (0..70).map(|i| format!("v{i}, ")).collect();
     let source = format!(
         "(function () {{
-            function last() {{ return arguments[arguments.length - 1] }}
             function big(n) {{ {vars} return n <= 0 ? 0 : [{args} big(n - 1)].length + (0{sum}) * 0 }}
             function through(n) {{ {vars} return n <= 0 ? 0 : [{args} [n].map(k => through(k - 1))[0]].length + (0{sum}) * 0 }}
             function plain(n) {{ return n <= 0 ? 0 : 1 + plain(n - 1) }}
