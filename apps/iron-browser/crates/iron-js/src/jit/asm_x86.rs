@@ -211,6 +211,13 @@ struct Target {
     state: Option<u32>,
 }
 
+/// What the scratch registers hold at a label, and a set of those that are read
+/// after it before they are written.
+struct State {
+    vals: [Val; SCRATCH.len()],
+    read: u16,
+}
+
 struct Fixup {
     at: usize,
     label: Label,
@@ -219,7 +226,14 @@ struct Fixup {
 pub struct Asm {
     code: Vec<u8>,
     labels: Vec<Target>,
-    states: Vec<[Val; SCRATCH.len()]>,
+    states: Vec<State>,
+    /// What a loop holds each time it goes back to one of `states`.
+    loops: Vec<(u32, [Val; SCRATCH.len()])>,
+    /// The states of the labels bound so far.
+    passed: Vec<u32>,
+    /// By register, how many of `passed` are known to need what it holds, or
+    /// came before it was set.
+    since: [u32; 16],
     fixups: Vec<Fixup>,
     /// Bytes the compiler reserved below `ebp`.
     frame: i32,
@@ -272,6 +286,9 @@ impl Asm {
             code: Vec::with_capacity(1024),
             labels: Vec::new(),
             states: Vec::new(),
+            loops: Vec::new(),
+            passed: Vec::new(),
+            since: [0; 16],
             fixups: Vec::new(),
             frame: 0,
             pushed: 0,
@@ -313,7 +330,8 @@ impl Asm {
         }
         let target = &mut self.labels[label.0];
         target.at = Some(self.code.len());
-        let state = target.state.map(|state| self.states[state as usize]);
+        let state = target.state.map(|state| self.states[state as usize].vals);
+        self.passed.extend(target.state);
         self.reachable |= target.fresh || state.is_some();
         let state = state.unwrap_or([Val::Dead; SCRATCH.len()]);
         for (r, val) in SCRATCH.into_iter().zip(state) {
@@ -323,6 +341,14 @@ impl Asm {
     }
 
     pub fn finish(mut self) -> Option<Vec<u8>> {
+        self.reachable = true;
+        for (state, now) in core::mem::take(&mut self.loops) {
+            let there = &self.states[state as usize];
+            let lost = |at: usize| there.read & 1 << at != 0 && there.vals[at] != now[at];
+            if (0..now.len()).any(lost) {
+                self.fail("a loop changes what a register holds");
+            }
+        }
         if self.failed {
             return None;
         }
@@ -463,6 +489,17 @@ impl Asm {
             self.settle_result();
         }
         self.vals[r as usize] = val;
+        self.since[r as usize] = self.passed.len() as u32;
+    }
+
+    /// Notes that what `r` holds is needed.
+    fn read(&mut self, r: Reg) {
+        let since = core::mem::replace(&mut self.since[r as usize], self.passed.len() as u32);
+        if let Some(at) = SCRATCH.iter().position(|s| *s == r) {
+            for state in self.passed.get(since as usize..).unwrap_or_default() {
+                self.states[*state as usize].read |= 1 << at;
+            }
+        }
     }
 
     fn settle_result(&mut self) {
@@ -554,6 +591,7 @@ impl Asm {
 
     /// A physical register with the low 32 bits of `r`, only to be read.
     fn low(&mut self, r: Reg) -> u8 {
+        self.read(r);
         let val = self.val(r);
         let p = match (val, own(r)) {
             (Val::Same(p), _) => p,
@@ -578,6 +616,7 @@ impl Asm {
 
     /// The address `r + disp` as a physical register and what to add.
     fn base(&mut self, r: Reg, disp: i32) -> (u8, i32) {
+        self.read(r);
         match self.val(r) {
             Val::Imm(at) => (NONE, (at as i32).wrapping_add(disp)),
             Val::Frame(at) => (EBP, at + disp),
@@ -588,6 +627,7 @@ impl Asm {
     /// Where the low 32 bits of `r` can be read and written. Its upper half is
     /// zero from here on.
     fn place(&mut self, r: Reg) -> Loc {
+        self.read(r);
         let val = self.val(r);
         if let Val::Same(p) = val
             && pinned(r).is_some()
@@ -691,16 +731,10 @@ impl Asm {
         let now = SCRATCH.map(|r| self.vals[r as usize]);
         let bound = self.labels[label.0].at.is_some();
         match self.labels[label.0].state {
-            Some(state) if bound => {
-                let there = self.states[state as usize];
-                let kept = |(there, now)| there == Val::Dead || there == now;
-                if !there.into_iter().zip(now).all(kept) {
-                    self.fail("a loop changes what a register holds");
-                }
-            }
+            Some(state) if bound => self.loops.push((state, now)),
             None if bound => self.fail("a loop that nothing got to"),
             Some(state) => {
-                for (there, now) in self.states[state as usize].iter_mut().zip(now) {
+                for (there, now) in self.states[state as usize].vals.iter_mut().zip(now) {
                     if *there != now {
                         *there = Val::Dead;
                     }
@@ -708,7 +742,7 @@ impl Asm {
             }
             None => {
                 self.labels[label.0].state = Some(self.states.len() as u32);
-                self.states.push(now);
+                self.states.push(State { vals: now, read: 0 });
             }
         }
     }
@@ -811,6 +845,7 @@ impl Asm {
         let mut at = 0;
         for arg in [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8] {
             let val = self.val(arg);
+            self.read(arg);
             match val {
                 Val::Dead => break,
                 Val::Wide => {
@@ -880,6 +915,7 @@ impl Asm {
             // The homes are gone. Only `RAX` matters now.
             return;
         }
+        self.read(src);
         let val = self.val(src);
         if pinned(dst).is_some() || dst == Reg::R14 || dst == Reg::R15 {
             let p = self.out(dst);
@@ -947,6 +983,7 @@ impl Asm {
     }
 
     pub fn mov_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.read(src);
         let (base, disp) = self.base(base, disp);
         match self.val(src) {
             Val::Xmm(x) => self.xstore(x, base, disp),
@@ -989,6 +1026,7 @@ impl Asm {
     }
 
     pub fn mov32_mem_r(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.read(src);
         if let Val::Imm(imm) = self.val(src) {
             return self.mov32_mem_imm(base, disp, imm);
         }
@@ -1073,6 +1111,7 @@ impl Asm {
     }
 
     pub fn mov_sib_r(&mut self, base: Reg, index: Reg, scale: u8, disp: i32, src: Reg) {
+        self.read(src);
         let at = [self.low(base), self.low(index)];
         let x = match self.val(src) {
             Val::Xmm(x) => x,
@@ -1099,6 +1138,7 @@ impl Asm {
 
     /// The 64 bits of `r` in its home.
     fn to_home(&mut self, r: Reg) {
+        self.read(r);
         let home = self.home(r);
         match self.val(r) {
             Val::Wide => {}
@@ -1200,6 +1240,7 @@ impl Asm {
     }
 
     pub fn cmp32_r_imm(&mut self, r: Reg, imm: i32) {
+        self.read(r);
         if self.val(r) == Val::Wide {
             self.arith_imm(7, Loc::Frame(self.home(r)), imm);
         } else {
@@ -1222,6 +1263,7 @@ impl Asm {
         if a != b {
             self.fail("test of two registers");
         }
+        self.read(a);
         if self.val(a).narrow() {
             self.test32_rr(a, a);
             self.flags = Flags::Equal;
@@ -1371,6 +1413,7 @@ impl Asm {
     /// `RDX` = the upper half of `RAX * src`, for a narrow `RAX` and a constant:
     /// the one use is a remainder by its reciprocal. The lower half is lost.
     pub fn mul64(&mut self, src: Reg) {
+        self.read(src);
         let Val::Imm64(by) = self.val(src) else {
             return self.fail("mul by something else than a constant");
         };
@@ -1481,6 +1524,7 @@ impl Asm {
 
     /// Puts the 64 bits of `r` in the physical `x`, which was claimed.
     fn xload(&mut self, x: u8, r: Reg) {
+        self.read(r);
         match self.val(r) {
             Val::Xmm(from) => self.xcopy(x, from),
             Val::Wide => self.xfetch(x, EBP, self.home(r)),
