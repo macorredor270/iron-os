@@ -2397,7 +2397,10 @@ impl Engine {
         };
         // Bound functions, `call`, `apply` and natives that receive
         // themselves are `begin`'s.
-        if id == self.call_id || id == self.apply_id || props.iter().next().is_some() {
+        // Bound functions, and those that settle a promise, are the call they
+        // stand for.
+        let stands_for = props.iter().any(|(name, ..)| name.starts_with('$'));
+        if id == self.call_id || id == self.apply_id || stands_for {
             return Ok(false);
         }
         let function = *function;
@@ -4226,6 +4229,26 @@ impl Engine {
         let object = self.heap.alloc_plain();
         self.heap.set_prototype(object, prototype);
         Some(object)
+    }
+
+    /// Runs the getter that a read of compiled code met.
+    #[cfg(jit)]
+    pub(crate) fn jit_getter(&mut self, getter: Value, this: Value) -> Result<Value, Unwind> {
+        let prev = core::mem::replace(&mut self.collectable, false);
+        let res = self.call_value(getter, this, Vec::new());
+        self.collectable = prev;
+        res
+    }
+
+    /// The `prototype` of a function, made if it was not needed before.
+    #[cfg(jit)]
+    pub(crate) fn jit_prototype_of(&mut self, id: ObjId) -> Option<Value> {
+        let function = matches!(
+            self.heap.get(id)?,
+            Object::Function { .. } | Object::Native { .. }
+        );
+        let function = function.then_some(Value::Object(id))?;
+        self.get_known(&function, Known::Prototype).ok()
     }
 
     /// The same for `new`: a function or a class that extends nothing.
